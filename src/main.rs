@@ -21,8 +21,8 @@ mod wayland;
 
 use audio::AudioEngine;
 use config::{
-    AuxBinding, BatteryPack, Config, FlightMode, HdmiResolution, RatesPreset, StickOverlay,
-    ThrottleMode, UiTheme, VisualTheme,
+    AuxBinding, BatteryPack, Config, FlightMode, HdmiResolution, RatesPreset, RenderStyle,
+    StickOverlay, ThrottleMode, UiTheme, VisualTheme,
 };
 use display::{DisplayManager, SCREEN_H, SCREEN_W};
 use input::{FlightControlSource, InputManager};
@@ -63,14 +63,19 @@ fn run_benchmark() {
 
     const FRAMES: usize = 600;
     let cases = [
-        (HdmiResolution::Native320, StickOverlay::Dot),
-        (HdmiResolution::Native320, StickOverlay::Trails),
-        (HdmiResolution::Hd640, StickOverlay::Trails),
-        (HdmiResolution::Qhd960, StickOverlay::Trails),
+        (HdmiResolution::Native320, RenderStyle::Classic, StickOverlay::Trails),
+        (HdmiResolution::Native320, RenderStyle::CelShaded, StickOverlay::Trails),
+        (HdmiResolution::Native320, RenderStyle::ComicInk, StickOverlay::Trails),
+        (HdmiResolution::Hd640, RenderStyle::Classic, StickOverlay::Trails),
+        (HdmiResolution::Hd640, RenderStyle::CelShaded, StickOverlay::Trails),
+        (HdmiResolution::Hd640, RenderStyle::ComicInk, StickOverlay::Trails),
+        (HdmiResolution::Qhd960, RenderStyle::CelShaded, StickOverlay::Trails),
+        (HdmiResolution::Qhd960, RenderStyle::ComicInk, StickOverlay::Trails),
     ];
-    for (res, overlay) in cases {
+    for (res, style, overlay) in cases {
         let (w, h) = res.dimensions();
         renderer.set_size(w, h);
+        cfg.render_style = style;
         cfg.stick_overlay = overlay;
         renderer.reset_stick_trail();
         let t0 = Instant::now();
@@ -91,8 +96,8 @@ fn run_benchmark() {
         let ms_per_frame = elapsed.as_secs_f64() * 1000.0 / (FRAMES as f64);
         let fps = 1000.0 / ms_per_frame;
         println!(
-            "StickZero benchmark [{:3}x{:<3} | Stick OSD: {:8}] ({} frames Z-buf + 240Hz): {:.3} ms/frame ({:.0} FPS)",
-            w, h, overlay.name(), FRAMES, ms_per_frame, fps
+            "StickZero benchmark [{:3}x{:<3} | Style: {:10} | OSD: {:6}] ({} frames Z-buf + 240Hz): {:.3} ms/frame ({:.0} FPS)",
+            w, h, style.name(), overlay.name(), FRAMES, ms_per_frame, fps
         );
     }
 }
@@ -298,7 +303,74 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.render_controller_warning(&cfg, &input, None);
     png::save_rgb565_png(&dir.join("controller-required-warning.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
-    println!("Saved 7 CardputerZero 320x170 preview PNGs to {}", dir.display());
+    // 8. Settings -> System tab focused on Gfx Style (live 3D Cel-Shaded backdrop)
+    cfg.theme = VisualTheme::Summer;
+    cfg.render_style = RenderStyle::ComicInk;
+    cfg.track_index = 0;
+    renderer.render_settings_menu(&cfg, SettingsTab::System, 1, false, false, Some("720p"), 0.8);
+    png::save_rgb565_png(&dir.join("settings-system-gfx-style.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
+    // 9. Meadow Summer comparisons (Analog FX OFF to inspect crisp shading & ink at 320x170 and 640x360)
+    cfg.analog_filter = false;
+    cfg.game_mode = config::GameMode::Race;
+    let mut qm = QuadState::spawn(meadow, &cfg);
+    qm.pos = Vec3::new(-1.2, 2.4, 8.0);
+    qm.vel = Vec3::new(1.0, 0.2, 16.5);
+    qm.on_ground = false;
+    qm.rot = Quat::from_axis_angle(Vec3::FORWARD, -0.18).mul(Quat::from_axis_angle(Vec3::RIGHT, 0.12));
+    qm.lap_time = 12.48;
+    qm.flight_time = 44.0;
+    qm.mah_used = 128.0;
+    qm.throttle_pct = 54;
+    qm.cell_voltage = 3.94;
+    let st_m = StickInput { throttle: 0.54, yaw: 0.12, pitch: 0.28, roll: 0.22 };
+
+    for (style, tag) in [
+        (RenderStyle::Classic, "classic"),
+        (RenderStyle::CelShaded, "cel"),
+        (RenderStyle::ComicInk, "comic"),
+    ] {
+        cfg.render_style = style;
+        renderer.set_size(SCREEN_W, SCREEN_H);
+        seed_demo_stick_trail(&mut renderer, st_m);
+        renderer.render_flight(&qm, &cfg, meadow, st_m, 60, 0.8);
+        png::save_rgb565_png(&dir.join(format!("meadow-summer-{tag}-320.png")), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
+        renderer.set_size(640, 360);
+        seed_demo_stick_trail(&mut renderer, st_m);
+        renderer.render_flight(&qm, &cfg, meadow, st_m, 60, 1.4);
+        png::save_rgb565_png(&dir.join(format!("meadow-summer-{tag}-640.png")), 640, 360, &*renderer.fb)?;
+    }
+
+    // 10. Evening Meadow & Bando Comic Ink at 640x360
+    cfg.render_style = RenderStyle::ComicInk;
+    cfg.theme = VisualTheme::Evening;
+    renderer.set_size(640, 360);
+    seed_demo_stick_trail(&mut renderer, st_m);
+    renderer.render_flight(&qm, &cfg, meadow, st_m, 60, 1.4);
+    png::save_rgb565_png(&dir.join("meadow-evening-comic-640.png"), 640, 360, &*renderer.fb)?;
+
+    cfg.theme = VisualTheme::Summer;
+    cfg.track_index = 3;
+    cfg.game_mode = config::GameMode::Freestyle;
+    let bando = &TRACKS[3];
+    let mut qb = QuadState::spawn(bando, &cfg);
+    qb.pos = Vec3::new(-4.5, 4.2, 6.0);
+    qb.vel = Vec3::new(1.5, 0.4, 15.0);
+    qb.on_ground = false;
+    qb.rot = Quat::from_axis_angle(Vec3::UP, 0.14)
+        .mul(Quat::from_axis_angle(Vec3::FORWARD, -0.14))
+        .mul(Quat::from_axis_angle(Vec3::RIGHT, 0.06));
+    qb.score = 1250;
+    qb.flight_time = 64.0;
+    qb.mah_used = 188.0;
+    qb.throttle_pct = 58;
+    qb.cell_voltage = 3.84;
+    seed_demo_stick_trail(&mut renderer, st_m);
+    renderer.render_flight(&qb, &cfg, bando, st_m, 60, 1.4);
+    png::save_rgb565_png(&dir.join("bando-summer-comic-640.png"), 640, 360, &*renderer.fb)?;
+
+    println!("Saved CardputerZero preview PNGs to {}", dir.display());
     Ok(())
 }
 
@@ -779,13 +851,20 @@ fn main() {
 
                                 // SYSTEM tab
                                 (SettingsTab::System, 0) => cfg.ui_theme = cfg.ui_theme.toggle(),
-                                (SettingsTab::System, 1) => cfg.detail_high = !cfg.detail_high,
-                                (SettingsTab::System, 2) => cfg.sky_detail = !cfg.sky_detail,
-                                (SettingsTab::System, 3) => {
+                                (SettingsTab::System, 1) => {
+                                    cfg.render_style = if act.left {
+                                        cfg.render_style.prev()
+                                    } else {
+                                        cfg.render_style.next()
+                                    };
+                                }
+                                (SettingsTab::System, 2) => cfg.detail_high = !cfg.detail_high,
+                                (SettingsTab::System, 3) => cfg.sky_detail = !cfg.sky_detail,
+                                (SettingsTab::System, 4) => {
                                     cfg.sound_on = !cfg.sound_on;
                                     audio.set_enabled(cfg.sound_on);
                                 }
-                                (SettingsTab::System, 4) => {
+                                (SettingsTab::System, 5) => {
                                     cfg.display_output = if act.left {
                                         cfg.display_output.prev()
                                     } else {
@@ -795,7 +874,7 @@ fn main() {
                                     let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
                                     renderer.set_size(rw, rh);
                                 }
-                                (SettingsTab::System, 5) => {
+                                (SettingsTab::System, 6) => {
                                     cfg.hdmi_resolution = if act.left {
                                         cfg.hdmi_resolution.prev()
                                     } else {
@@ -804,7 +883,7 @@ fn main() {
                                     let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
                                     renderer.set_size(rw, rh);
                                 }
-                                (SettingsTab::System, 6) => {
+                                (SettingsTab::System, 7) => {
                                     cfg.hdmi_lcd_backlight = if act.left {
                                         cfg.hdmi_lcd_backlight.prev()
                                     } else {

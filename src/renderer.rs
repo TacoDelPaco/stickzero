@@ -103,7 +103,7 @@ impl SettingsTab {
             Self::Flight => 4,
             Self::Rates => 4,
             Self::Camera => 5,
-            Self::System => 7,
+            Self::System => 8,
         }
     }
 }
@@ -298,6 +298,250 @@ fn palette(theme: VisualTheme) -> ThemePalette {
             active_gate_hi: rgb565(255, 242, 75),
             idle_gate: rgb565(235, 165, 45),
             wireframe: true,
+        },
+    }
+}
+
+/// Comic / Cel-Shaded world palette (Borderlands / WebFPVSimulator inspired):
+/// posterized sky & ground bands, crisp near-black ink, directional light vector,
+/// flat cast ground shadows, hard-edged cumulus clouds, and vibrant gates.
+#[derive(Copy, Clone)]
+struct CelPalette {
+    sun_dir: Vec3,
+    sky_bands: [u16; 4],    // [horizon, lower, mid, zenith]
+    ground_bands: [u16; 3], // [far, mid, near]
+    horizon_line: u16,
+    grid_line: u16,
+    ground_shadow: u16,
+    ink: u16,
+    rim_light: u16,
+    cloud_lit: u16,
+    cloud_shade: u16,
+    cloud_ink: u16,
+    active_gate: u16,
+    active_gate_hi: u16,
+    idle_gate: u16,
+    idle_gate_hi: u16,
+}
+
+fn cel_palette(theme: VisualTheme) -> CelPalette {
+    match theme {
+        VisualTheme::Summer | VisualTheme::Wireframe => CelPalette {
+            sun_dir: Vec3::new(0.46, 0.56, 0.69),
+            sky_bands: [
+                rgb565(202, 236, 255), // Bright sunny horizon band
+                rgb565(112, 194, 248), // Crisp azure lower sky
+                rgb565(56, 148, 234),  // Vibrant comic cerulean
+                rgb565(28, 96, 204),   // Deep cobalt zenith
+            ],
+            ground_bands: [
+                rgb565(104, 168, 92),  // Sunlit warm distant meadow
+                rgb565(64, 140, 58),   // Vivid comic grass mid
+                rgb565(46, 116, 48),   // Rich deep foreground turf
+            ],
+            horizon_line: rgb565(232, 248, 255),
+            grid_line: rgb565(82, 156, 72),
+            ground_shadow: rgb565(26, 68, 40),
+            ink: rgb565(14, 16, 24),
+            rim_light: rgb565(255, 248, 212),
+            cloud_lit: rgb565(252, 252, 246),
+            cloud_shade: rgb565(172, 204, 232),
+            cloud_ink: rgb565(34, 52, 82),
+            active_gate: rgb565(255, 112, 16),
+            active_gate_hi: rgb565(255, 232, 54),
+            idle_gate: rgb565(224, 234, 246),
+            idle_gate_hi: rgb565(126, 206, 248),
+        },
+        VisualTheme::Evening => CelPalette {
+            sun_dir: Vec3::new(0.40, 0.34, 0.85),
+            sky_bands: [
+                rgb565(255, 188, 86),  // Golden amber horizon
+                rgb565(242, 116, 72),  // Comic coral sunset
+                rgb565(142, 64, 118),  // Twilight magenta-violet
+                rgb565(44, 34, 96),    // Deep indigo zenith
+            ],
+            ground_bands: [
+                rgb565(128, 86, 62),
+                rgb565(80, 64, 48),
+                rgb565(52, 52, 40),
+            ],
+            horizon_line: rgb565(255, 226, 128),
+            grid_line: rgb565(118, 98, 72),
+            ground_shadow: rgb565(28, 26, 42),
+            ink: rgb565(18, 12, 24),
+            rim_light: rgb565(255, 214, 120),
+            cloud_lit: rgb565(255, 206, 128),
+            cloud_shade: rgb565(162, 82, 108),
+            cloud_ink: rgb565(42, 24, 52),
+            active_gate: rgb565(255, 204, 24),
+            active_gate_hi: rgb565(255, 250, 178),
+            idle_gate: rgb565(198, 174, 208),
+            idle_gate_hi: rgb565(244, 184, 152),
+        },
+        VisualTheme::Night => CelPalette {
+            sun_dir: Vec3::new(-0.44, 0.58, 0.68),
+            sky_bands: [
+                rgb565(44, 72, 144),
+                rgb565(24, 44, 104),
+                rgb565(14, 26, 70),
+                rgb565(6, 12, 38),
+            ],
+            ground_bands: [
+                rgb565(30, 52, 56),
+                rgb565(20, 38, 38),
+                rgb565(14, 28, 26),
+            ],
+            horizon_line: rgb565(96, 170, 255),
+            grid_line: rgb565(44, 132, 122),
+            ground_shadow: rgb565(8, 14, 22),
+            ink: rgb565(4, 6, 14),
+            rim_light: rgb565(168, 224, 255),
+            cloud_lit: rgb565(74, 106, 166),
+            cloud_shade: rgb565(30, 46, 90),
+            cloud_ink: rgb565(10, 16, 36),
+            active_gate: rgb565(0, 255, 176),
+            active_gate_hi: rgb565(184, 255, 246),
+            idle_gate: rgb565(106, 150, 242),
+            idle_gate_hi: rgb565(168, 208, 255),
+        },
+    }
+}
+
+/// 3-band toon material ramp `(top_lit, side_lit, mid_shade, deep_shadow)` tuned per theme,
+/// using warm/cool hue shifts so faces read immediately under comic ink outlines.
+fn cel_struct_ramp(color: StructureColor, theme: VisualTheme) -> (u16, u16, u16, u16) {
+    match theme {
+        VisualTheme::Evening => match color {
+            StructureColor::Concrete => (
+                rgb565(228, 192, 158),
+                rgb565(214, 174, 142),
+                rgb565(138, 110, 122),
+                rgb565(70, 56, 86),
+            ),
+            StructureColor::Steel => (
+                rgb565(174, 148, 160),
+                rgb565(150, 126, 146),
+                rgb565(92, 84, 118),
+                rgb565(46, 42, 74),
+            ),
+            StructureColor::RedWhite => (
+                rgb565(255, 226, 182),
+                rgb565(245, 74, 46),
+                rgb565(174, 38, 54),
+                rgb565(94, 20, 44),
+            ),
+            StructureColor::Wood => (
+                rgb565(234, 152, 74),
+                rgb565(216, 134, 62),
+                rgb565(148, 84, 48),
+                rgb565(82, 42, 38),
+            ),
+            StructureColor::DarkWood => (
+                rgb565(168, 98, 54),
+                rgb565(150, 84, 46),
+                rgb565(100, 54, 38),
+                rgb565(56, 28, 32),
+            ),
+            StructureColor::Foliage => (
+                rgb565(146, 178, 60),
+                rgb565(118, 154, 52),
+                rgb565(64, 112, 48),
+                rgb565(30, 60, 46),
+            ),
+            StructureColor::Hay => (
+                rgb565(255, 198, 70),
+                rgb565(242, 176, 56),
+                rgb565(196, 124, 42),
+                rgb565(120, 70, 36),
+            ),
+        },
+        VisualTheme::Night => match color {
+            StructureColor::Concrete => (
+                rgb565(126, 148, 178),
+                rgb565(108, 130, 160),
+                rgb565(70, 88, 116),
+                rgb565(36, 46, 70),
+            ),
+            StructureColor::Steel => (
+                rgb565(90, 130, 174),
+                rgb565(76, 112, 154),
+                rgb565(48, 72, 110),
+                rgb565(24, 36, 64),
+            ),
+            StructureColor::RedWhite => (
+                rgb565(184, 202, 224),
+                rgb565(196, 54, 70),
+                rgb565(126, 32, 54),
+                rgb565(66, 18, 38),
+            ),
+            StructureColor::Wood => (
+                rgb565(140, 108, 82),
+                rgb565(122, 92, 70),
+                rgb565(84, 62, 52),
+                rgb565(46, 34, 36),
+            ),
+            StructureColor::DarkWood => (
+                rgb565(98, 74, 58),
+                rgb565(84, 62, 48),
+                rgb565(58, 42, 38),
+                rgb565(32, 22, 28),
+            ),
+            StructureColor::Foliage => (
+                rgb565(56, 140, 86),
+                rgb565(44, 118, 74),
+                rgb565(26, 82, 60),
+                rgb565(14, 46, 42),
+            ),
+            StructureColor::Hay => (
+                rgb565(174, 158, 90),
+                rgb565(152, 136, 76),
+                rgb565(112, 98, 56),
+                rgb565(64, 54, 36),
+            ),
+        },
+        _ => match color {
+            StructureColor::Concrete => (
+                rgb565(218, 214, 202),
+                rgb565(198, 196, 190),
+                rgb565(138, 148, 164),
+                rgb565(82, 92, 114),
+            ),
+            StructureColor::Steel => (
+                rgb565(136, 172, 208),
+                rgb565(112, 146, 184),
+                rgb565(72, 100, 138),
+                rgb565(40, 58, 90),
+            ),
+            StructureColor::RedWhite => (
+                rgb565(248, 244, 232),
+                rgb565(238, 62, 52),
+                rgb565(184, 38, 44),
+                rgb565(112, 24, 42),
+            ),
+            StructureColor::Wood => (
+                rgb565(222, 162, 88),
+                rgb565(202, 142, 74),
+                rgb565(154, 98, 50),
+                rgb565(94, 56, 36),
+            ),
+            StructureColor::DarkWood => (
+                rgb565(158, 106, 62),
+                rgb565(140, 90, 52),
+                rgb565(102, 64, 38),
+                rgb565(62, 36, 26),
+            ),
+            StructureColor::Foliage => (
+                rgb565(104, 206, 74),
+                rgb565(82, 182, 64),
+                rgb565(44, 138, 52),
+                rgb565(22, 84, 46),
+            ),
+            StructureColor::Hay => (
+                rgb565(252, 218, 78),
+                rgb565(236, 194, 62),
+                rgb565(198, 148, 42),
+                rgb565(132, 90, 32),
+            ),
         },
     }
 }
@@ -722,6 +966,166 @@ impl Renderer {
         }
     }
 
+    /// Ultra-fast flat-filled triangle without Z-test/Z-write (used for unified cel ground shadows & sky clouds).
+    fn fill_tri_flat(&mut self, v0: ScreenVert, v1: ScreenVert, v2: ScreenVert, color: u16) {
+        let mut v = [v0, v1, v2];
+        if v[0].y > v[1].y { v.swap(0, 1); }
+        if v[1].y > v[2].y { v.swap(1, 2); }
+        if v[0].y > v[1].y { v.swap(0, 1); }
+
+        let total_h = v[2].y - v[0].y;
+        if total_h < 0.25 {
+            return;
+        }
+
+        let w = self.w();
+        let h = self.h();
+        let stride = self.width;
+        let y_start = (v[0].y.ceil() as i32).max(0);
+        let y_end = (v[2].y.floor() as i32).min(h - 1);
+        if y_start > y_end {
+            return;
+        }
+
+        let inv_total_h = 1.0 / total_h;
+        let h_top = v[1].y - v[0].y;
+        let h_bot = v[2].y - v[1].y;
+        let inv_h_top = if h_top > 1e-4 { 1.0 / h_top } else { 0.0 };
+        let inv_h_bot = if h_bot > 1e-4 { 1.0 / h_bot } else { 0.0 };
+
+        for y in y_start..=y_end {
+            let fy = y as f32;
+            let alpha = (fy - v[0].y) * inv_total_h;
+            let mut xa = v[0].x + (v[2].x - v[0].x) * alpha;
+            let mut xb = if fy < v[1].y && h_top > 1e-4 {
+                let beta = (fy - v[0].y) * inv_h_top;
+                v[0].x + (v[1].x - v[0].x) * beta
+            } else if h_bot > 1e-4 {
+                let beta = (fy - v[1].y) * inv_h_bot;
+                v[1].x + (v[2].x - v[1].x) * beta
+            } else {
+                continue;
+            };
+
+            if xa > xb {
+                std::mem::swap(&mut xa, &mut xb);
+            }
+
+            let x_start = (xa.ceil() as i32).max(0);
+            let x_end = (xb.floor() as i32).min(w - 1);
+            if x_start > x_end {
+                continue;
+            }
+            let row = (y as usize) * stride;
+            self.fb[row + (x_start as usize)..=row + (x_end as usize)].fill(color);
+        }
+    }
+
+    /// Z-buffered triangle rasterizer with comic pen hatching (`hatch_mode`: 1 = single `/`, 2 = cross `/` + `\`).
+    /// Strokes automatically drop out past ~63m (`zu < 165`) so distant geometry stays clean and shimmer-free.
+    fn fill_tri_z_hatched(
+        &mut self,
+        v0: ScreenVert,
+        v1: ScreenVert,
+        v2: ScreenVert,
+        color: u16,
+        hatch_color: u16,
+        hatch_mode: u8,
+    ) {
+        if hatch_mode == 0 {
+            self.fill_tri_z(v0, v1, v2, color);
+            return;
+        }
+        let mut v = [v0, v1, v2];
+        if v[0].y > v[1].y { v.swap(0, 1); }
+        if v[1].y > v[2].y { v.swap(1, 2); }
+        if v[0].y > v[1].y { v.swap(0, 1); }
+
+        let total_h = v[2].y - v[0].y;
+        if total_h < 0.25 {
+            return;
+        }
+
+        let w = self.w();
+        let h = self.h();
+        let stride = self.width;
+        let y_start = (v[0].y.ceil() as i32).max(0);
+        let y_end = (v[2].y.floor() as i32).min(h - 1);
+        if y_start > y_end {
+            return;
+        }
+
+        let inv_total_h = 1.0 / total_h;
+        let h_top = v[1].y - v[0].y;
+        let h_bot = v[2].y - v[1].y;
+        let inv_h_top = if h_top > 1e-4 { 1.0 / h_top } else { 0.0 };
+        let inv_h_bot = if h_bot > 1e-4 { 1.0 / h_bot } else { 0.0 };
+        let cross = hatch_mode >= 2;
+
+        for y in y_start..=y_end {
+            let fy = y as f32;
+            let alpha = (fy - v[0].y) * inv_total_h;
+            let mut xa = v[0].x + (v[2].x - v[0].x) * alpha;
+            let mut iza = v[0].iz + (v[2].iz - v[0].iz) * alpha;
+
+            let (mut xb, mut izb) = if fy < v[1].y && h_top > 1e-4 {
+                let beta = (fy - v[0].y) * inv_h_top;
+                (
+                    v[0].x + (v[1].x - v[0].x) * beta,
+                    v[0].iz + (v[1].iz - v[0].iz) * beta,
+                )
+            } else if h_bot > 1e-4 {
+                let beta = (fy - v[1].y) * inv_h_bot;
+                (
+                    v[1].x + (v[2].x - v[1].x) * beta,
+                    v[1].iz + (v[2].iz - v[1].iz) * beta,
+                )
+            } else {
+                continue;
+            };
+
+            if xa > xb {
+                std::mem::swap(&mut xa, &mut xb);
+                std::mem::swap(&mut iza, &mut izb);
+            }
+
+            let x_start = (xa.ceil() as i32).max(0);
+            let x_end = (xb.floor() as i32).min(w - 1);
+            if x_start > x_end {
+                continue;
+            }
+
+            let dx = xb - xa;
+            let diz_dx = if dx > 1e-4 { (izb - iza) / dx } else { 0.0 };
+            let mut iz = iza + diz_dx * (x_start as f32 - xa);
+            let row = (y as usize) * stride;
+
+            if cross {
+                for x in x_start..=x_end {
+                    let idx = row + (x as usize);
+                    let zu = (iz as i32).clamp(1, 65535) as u16;
+                    if zu > self.zbuf[idx] {
+                        self.zbuf[idx] = zu;
+                        let is_stroke = zu >= 165 && (((x + y) & 7) == 0 || ((x - y) & 7) == 0);
+                        self.fb[idx] = if is_stroke { hatch_color } else { color };
+                    }
+                    iz += diz_dx;
+                }
+            } else {
+                for x in x_start..=x_end {
+                    let idx = row + (x as usize);
+                    let zu = (iz as i32).clamp(1, 65535) as u16;
+                    if zu > self.zbuf[idx] {
+                        self.zbuf[idx] = zu;
+                        let is_stroke = zu >= 165 && ((x + y) & 7) == 0;
+                        self.fb[idx] = if is_stroke { hatch_color } else { color };
+                    }
+                    iz += diz_dx;
+                }
+            }
+        }
+    }
+
     pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u16, scale: i32, outline: bool) {
         let mut cx = x;
         let adv = (GLYPH_W + 1) * scale;
@@ -888,6 +1292,28 @@ impl Renderer {
         }
     }
 
+    /// Draw a Z-tested 3D line without writing to the Z-buffer (occluded by obstacles,
+    /// but excluded from the post-pass cel silhouette ink outline).
+    fn draw_3d_line_z_tested(&mut self, a: Vec3, b: Vec3, cam_pos: Vec3, cam_inv: Quat, color: u16) {
+        let mut ca = Self::world_to_cam(a, cam_pos, cam_inv);
+        let mut cb = Self::world_to_cam(b, cam_pos, cam_inv);
+        if ca.z < NEAR_Z && cb.z < NEAR_Z {
+            return;
+        }
+        if ca.z < NEAR_Z {
+            let t = (NEAR_Z - ca.z) / (cb.z - ca.z);
+            ca = ca.add(cb.sub(ca).scale(t));
+        } else if cb.z < NEAR_Z {
+            let t = (NEAR_Z - cb.z) / (ca.z - cb.z);
+            cb = cb.add(ca.sub(cb).scale(t));
+        }
+        let sa = self.project_sv(ca);
+        let sb = self.project_sv(cb);
+        if let Some((x0, y0, iz0, x1, y1, iz1)) = self.clip_line_2d_z(sa.x, sa.y, sa.iz, sb.x, sb.y, sb.iz) {
+            self.draw_line_z(x0, y0, iz0, x1, y1, iz1, color, false);
+        }
+    }
+
     /// Sutherland-Hodgman clip a 3D quad against `z >= NEAR_Z` and project to screen vertices.
     fn clip_project_quad(
         &self,
@@ -951,6 +1377,32 @@ impl Renderer {
         if let Some((_, sv, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
             for k in 1..(count - 1) {
                 self.fill_tri_z(sv[0], sv[k], sv[k + 1], fill);
+            }
+        }
+    }
+
+    /// Fill a 3D quad without Z-test/Z-write (used for unified cel ground shadows & sky clouds).
+    fn draw_3d_quad_flat(&mut self, verts: [Vec3; 4], cam_pos: Vec3, cam_inv: Quat, fill: u16) {
+        if let Some((_, sv, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
+            for k in 1..(count - 1) {
+                self.fill_tri_flat(sv[0], sv[k], sv[k + 1], fill);
+            }
+        }
+    }
+
+    /// Cel-shaded Pass 1: Fill a 3D quad into framebuffer + Z-buffer with optional comic pen hatching.
+    fn draw_3d_quad_fill_z_cel(
+        &mut self,
+        verts: [Vec3; 4],
+        cam_pos: Vec3,
+        cam_inv: Quat,
+        fill: u16,
+        hatch_col: u16,
+        hatch_mode: u8,
+    ) {
+        if let Some((_, sv, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
+            for k in 1..(count - 1) {
+                self.fill_tri_z_hatched(sv[0], sv[k], sv[k + 1], fill, hatch_col, hatch_mode);
             }
         }
     }
@@ -1227,6 +1679,496 @@ impl Renderer {
         }
     }
 
+    /// Posterized cel-shaded sky (4 stepped comic bands) & ground (3 stepped turf bands)
+    /// using the exact same zero-float 16.16 fixed-point scanline LUT at every roll angle (0-360 deg).
+    fn draw_cel_sky_and_ground(&mut self, cam_rot: Quat, cp: CelPalette, detail_high: bool) {
+        let sw = self.width;
+        let sh = self.height;
+        let w = self.w();
+        let half_w = self.half_w();
+        let half_h = self.half_h();
+        let (cam_right, cam_up, cam_fwd) = cam_rot.basis();
+        let ux = cam_right.y;
+        let uy = cam_up.y;
+        let uz = cam_fwd.y * self.focal;
+        let inv_f = 1.0 / self.focal;
+
+        if !detail_high {
+            if ux.abs() < 0.002 {
+                let mut prev_sky: Option<bool> = None;
+                for y in 0..sh {
+                    let ry = half_h - (y as f32);
+                    let is_sky = (uy * ry + uz) >= 0.0;
+                    let row = y * sw;
+                    self.fb[row..row + sw].fill(if is_sky { cp.sky_bands[2] } else { cp.ground_bands[1] });
+                    if let Some(was_sky) = prev_sky {
+                        if was_sky != is_sky {
+                            self.fb[row..row + sw].fill(cp.horizon_line);
+                        }
+                    }
+                    prev_sky = Some(is_sky);
+                }
+            } else {
+                let inv_ux = 1.0 / ux;
+                let sky_on_right = ux > 0.0;
+                for y in 0..sh {
+                    let ry = half_h - (y as f32);
+                    let x_hor = half_w - (uy * ry + uz) * inv_ux;
+                    let x_split = (x_hor.round() as i32).clamp(0, w) as usize;
+                    let row = y * sw;
+                    let (left_col, right_col) = if sky_on_right {
+                        (cp.ground_bands[1], cp.sky_bands[2])
+                    } else {
+                        (cp.sky_bands[2], cp.ground_bands[1])
+                    };
+                    if x_split > 0 {
+                        self.fb[row..row + x_split].fill(left_col);
+                    }
+                    if x_split < sw {
+                        self.fb[row + x_split..row + sw].fill(right_col);
+                    }
+                    let x_hor_next = half_w - (uy * (ry - 1.0) + uz) * inv_ux;
+                    let lx = x_hor.min(x_hor_next).round() as i32;
+                    let rx = x_hor.max(x_hor_next).round() as i32;
+                    if rx >= 0 && lx < w {
+                        self.draw_hline(lx.max(0), rx.min(w - 1), y as i32, cp.horizon_line);
+                    }
+                }
+            }
+            return;
+        }
+
+        const LUT_SCALE: f32 = 112.0;
+        let mut lut = [0u16; 128];
+        for i in 0..64 {
+            let elev = (i as f32 - 64.0) / LUT_SCALE;
+            let t = (-elev * 2.2).min(1.0);
+            lut[i] = if t < 0.24 {
+                cp.ground_bands[0]
+            } else if t < 0.58 {
+                cp.ground_bands[1]
+            } else {
+                cp.ground_bands[2]
+            };
+        }
+        for i in 64..128 {
+            let elev = (i as f32 - 64.0) / LUT_SCALE;
+            let t = (elev * 1.8).min(1.0);
+            lut[i] = if t < 0.16 {
+                cp.sky_bands[0]
+            } else if t < 0.42 {
+                cp.sky_bands[1]
+            } else if t < 0.72 {
+                cp.sky_bands[2]
+            } else {
+                cp.sky_bands[3]
+            };
+        }
+
+        let step_fp: i32 = (ux * inv_f * LUT_SCALE * 65536.0).round() as i32;
+        let step_total = step_fp * ((sw - 1) as i32);
+        let rolled = ux.abs() >= 0.002;
+        let inv_ux = if rolled { 1.0 / ux } else { 0.0 };
+        let mut prev_sky: Option<bool> = None;
+
+        for y in 0..sh {
+            let ry = half_h - (y as f32);
+            let base = uy * ry + uz;
+            let row = y * sw;
+            let e_left = (ux * (-half_w) + base) * inv_f;
+            let mut acc: i32 = ((64.0 + e_left * LUT_SCALE) * 65536.0) as i32;
+            let acc_right = acc + step_total;
+
+            if step_fp == 0 {
+                let idx = (acc >> 16).clamp(0, 127) as usize;
+                self.fb[row..row + sw].fill(lut[idx]);
+            } else if acc <= 0 && acc_right <= 0 {
+                self.fb[row..row + sw].fill(lut[0]);
+            } else if acc >= (127 << 16) && acc_right >= (127 << 16) {
+                self.fb[row..row + sw].fill(lut[127]);
+            } else {
+                for px in &mut self.fb[row..row + sw] {
+                    let idx = (acc >> 16).clamp(0, 127) as usize;
+                    *px = lut[idx];
+                    acc += step_fp;
+                }
+            }
+
+            if !rolled {
+                let is_sky = base >= 0.0;
+                if let Some(was_sky) = prev_sky {
+                    if was_sky != is_sky {
+                        self.fb[row..row + sw].fill(cp.horizon_line);
+                    }
+                }
+                prev_sky = Some(is_sky);
+            } else {
+                let x0 = half_w - base * inv_ux;
+                let x1 = half_w - (uy * (ry - 1.0) + uz) * inv_ux;
+                let lx = x0.min(x1).round() as i32;
+                let rx = x0.max(x1).round() as i32;
+                if rx >= 0 && lx < w {
+                    self.draw_hline(lx.max(0), rx.min(w - 1), y as i32, cp.horizon_line);
+                }
+            }
+        }
+    }
+
+    /// Hard-edged comic cumulus clouds (true 3D sky-dome orientation that banks/inverts with camera),
+    /// stylized stepped comic sun/moon disc, and Night stars.
+    fn draw_cel_sky_detail(&mut self, cam_inv: Quat, theme: VisualTheme, cp: CelPalette) {
+        let s = self.ui_scale();
+
+        // 1. Comic Sun / Moon disc (stepped octagon + crisp rim)
+        let sun_spec = match theme {
+            VisualTheme::Summer => Some((
+                Vec3::new(0.45, 0.48, 0.75),
+                rgb565(255, 254, 224),
+                rgb565(255, 226, 92),
+                rgb565(255, 198, 72),
+            )),
+            VisualTheme::Evening => Some((
+                Vec3::new(0.35, 0.18, 0.92),
+                rgb565(255, 240, 148),
+                rgb565(255, 168, 56),
+                rgb565(235, 102, 52),
+            )),
+            VisualTheme::Night => Some((
+                Vec3::new(-0.40, 0.52, 0.75),
+                rgb565(242, 248, 255),
+                rgb565(146, 182, 242),
+                cp.ink,
+            )),
+            VisualTheme::Wireframe => None,
+        };
+        if let Some((sun_dir, core_col, mid_col, outer_col)) = sun_spec {
+            let sc = cam_inv.rotate(sun_dir);
+            if sc.z > 0.15 {
+                let p = self.project_sv(sc);
+                let sx = p.x as i32;
+                let sy = p.y as i32;
+                // Stepped comic octagon halo
+                self.fill_rect(sx - 7 * s, sy - 4 * s, 15 * s, 9 * s, outer_col);
+                self.fill_rect(sx - 4 * s, sy - 7 * s, 9 * s, 15 * s, outer_col);
+                self.fill_rect(sx - 5 * s, sy - 3 * s, 11 * s, 7 * s, mid_col);
+                self.fill_rect(sx - 3 * s, sy - 5 * s, 7 * s, 11 * s, mid_col);
+                self.fill_rect(sx - 3 * s, sy - 2 * s, 7 * s, 5 * s, core_col);
+                self.fill_rect(sx - 2 * s, sy - 3 * s, 5 * s, 7 * s, core_col);
+            }
+        }
+
+        // 2. Night starfield (drawn before clouds so clouds cleanly occlude stars)
+        if theme == VisualTheme::Night {
+            const STARS: [Vec3; 20] = [
+                Vec3::new(0.60, 0.50, 0.60),
+                Vec3::new(-0.70, 0.40, 0.55),
+                Vec3::new(0.20, 0.75, 0.62),
+                Vec3::new(-0.25, 0.65, -0.70),
+                Vec3::new(0.75, 0.35, -0.55),
+                Vec3::new(-0.65, 0.55, -0.50),
+                Vec3::new(0.10, 0.45, -0.88),
+                Vec3::new(-0.85, 0.30, 0.42),
+                Vec3::new(0.42, 0.68, -0.60),
+                Vec3::new(-0.15, 0.32, 0.93),
+                Vec3::new(0.05, 0.95, 0.15),
+                Vec3::new(-0.45, 0.80, 0.35),
+                Vec3::new(0.50, 0.78, -0.30),
+                Vec3::new(-0.88, 0.25, -0.38),
+                Vec3::new(0.88, 0.28, 0.32),
+                Vec3::new(0.28, 0.25, 0.92),
+                Vec3::new(-0.32, 0.22, -0.90),
+                Vec3::new(0.62, 0.22, -0.74),
+                Vec3::new(-0.55, 0.62, 0.55),
+                Vec3::new(0.35, 0.58, 0.73),
+            ];
+            let star_col = rgb565(225, 240, 255);
+            for (idx, &st) in STARS.iter().enumerate() {
+                let c = cam_inv.rotate(st);
+                if c.z > 0.2 {
+                    let p = self.project_sv(c);
+                    let px = p.x as i32;
+                    let py = p.y as i32;
+                    if s == 1 {
+                        self.put_pixel(px, py, star_col);
+                        if idx % 3 == 0 {
+                            self.put_pixel(px + 1, py, star_col);
+                        }
+                    } else {
+                        let w_star = if idx % 3 == 0 { s + 1 } else { s };
+                        self.fill_rect(px, py, w_star, s, star_col);
+                    }
+                }
+            }
+        }
+
+        // 3. Hard-edged inked cumulus clouds fixed on the 3D sky dome
+        //    Each entry: (direction, width, height) at dome radius R = 100.
+        const CLOUDS: [(Vec3, f32, f32); 8] = [
+            (Vec3::new(-0.36, 0.23, 0.90), 25.0, 7.8),
+            (Vec3::new(0.14, 0.18, 0.97), 18.0, 5.8),
+            (Vec3::new(0.76, 0.26, 0.60), 22.0, 7.2),
+            (Vec3::new(-0.84, 0.26, 0.48), 24.0, 7.6),
+            (Vec3::new(0.94, 0.21, -0.28), 21.0, 6.6),
+            (Vec3::new(-0.92, 0.22, -0.34), 23.0, 7.2),
+            (Vec3::new(0.42, 0.25, -0.87), 24.0, 7.5),
+            (Vec3::new(-0.48, 0.20, -0.85), 20.0, 6.2),
+        ];
+
+        for &(raw_dir, cw, ch) in &CLOUDS {
+            let dir = raw_dir.normalized();
+            // Quick hemisphere cull before building quads
+            let c_cam = cam_inv.rotate(dir);
+            if c_cam.z < 0.08 {
+                continue;
+            }
+            let center = dir.scale(100.0);
+            let right = Vec3::new(dir.z, 0.0, -dir.x).normalized();
+            let up = dir.cross(right).normalized();
+            let make_quad = |u0: f32, u1: f32, v0: f32, v1: f32| -> [Vec3; 4] {
+                let p00 = center.add(right.scale(u0 * cw)).add(up.scale(v0 * ch));
+                let p10 = center.add(right.scale(u1 * cw)).add(up.scale(v0 * ch));
+                let p11 = center.add(right.scale(u1 * cw)).add(up.scale(v1 * ch));
+                let p01 = center.add(right.scale(u0 * cw)).add(up.scale(v1 * ch));
+                [p00, p10, p11, p01]
+            };
+
+            let pad_u = 0.028;
+            let pad_v = 0.085;
+            // Layer A: Unified outer ink outline (drawn first so interior seams are overwritten)
+            self.draw_3d_quad_flat(make_quad(-0.50 - pad_u, 0.50 + pad_u, 0.0 - pad_v, 0.40 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
+            self.draw_3d_quad_flat(make_quad(-0.36 - pad_u, 0.06 + pad_u, 0.22 - pad_v, 0.80 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
+            self.draw_3d_quad_flat(make_quad(-0.08 - pad_u, 0.38 + pad_u, 0.24 - pad_v, 1.00 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
+
+            // Layer B: Flat shaded cumulus underside
+            self.draw_3d_quad_flat(make_quad(-0.50, 0.50, 0.0, 0.30), Vec3::ZERO, cam_inv, cp.cloud_shade);
+
+            // Layer C: Crisp sunlit cumulus puff heads
+            self.draw_3d_quad_flat(make_quad(-0.50, 0.50, 0.22, 0.40), Vec3::ZERO, cam_inv, cp.cloud_lit);
+            self.draw_3d_quad_flat(make_quad(-0.36, 0.06, 0.24, 0.80), Vec3::ZERO, cam_inv, cp.cloud_lit);
+            self.draw_3d_quad_flat(make_quad(-0.08, 0.38, 0.26, 1.00), Vec3::ZERO, cam_inv, cp.cloud_lit);
+        }
+    }
+
+    /// Project flat unified hard-edged cel-shaded shadows onto the `y = 0` ground plane along the sun vector.
+    fn draw_cel_ground_shadows(&mut self, cam_pos: Vec3, cam_inv: Quat, track: &Track, cp: CelPalette) {
+        let sy = cp.sun_dir.y.max(0.25);
+        let sx = -cp.sun_dir.x / sy;
+        let sz = -cp.sun_dir.z / sy;
+
+        for s in track.structures {
+            let c = s.center();
+            let hx = (s.max.x - s.min.x) * 0.5;
+            let hy = (s.max.y - s.min.y) * 0.5;
+            let hz = (s.max.z - s.min.z) * 0.5;
+            let rad = (hx * hx + hy * hy + hz * hz).sqrt() + 9.0;
+            let rel = cam_inv.rotate(c.sub(cam_pos));
+            if rel.z + rad < 0.05 || rel.z - rad > 140.0 {
+                continue;
+            }
+            if rel.z > 0.0 && rel.x.abs() - rad > rel.z * 1.65 {
+                continue;
+            }
+
+            let (x0, y0, z0) = (s.min.x, s.min.y, s.min.z);
+            let (x1, y1, z1) = (s.max.x, s.max.y, s.max.z);
+            let h_eff = y1.min(9.5);
+            let mut dx = sx * h_eff;
+            let mut dz = sz * h_eff;
+            let len = (dx * dx + dz * dz).sqrt();
+            if len > 9.5 {
+                let scale = 9.5 / len;
+                dx *= scale;
+                dz *= scale;
+            }
+
+            if y0 > 0.25 {
+                // Elevated structure (tree canopy, catwalk, bridge): cast clean footprint shadow
+                let h_mid = ((y0 + y1) * 0.5).min(9.5);
+                let mut mdx = sx * h_mid;
+                let mut mdz = sz * h_mid;
+                let mlen = (mdx * mdx + mdz * mdz).sqrt();
+                if mlen > 9.5 {
+                    let scale = 9.5 / mlen;
+                    mdx *= scale;
+                    mdz *= scale;
+                }
+                self.draw_3d_quad_flat(
+                    [
+                        Vec3::new(x0 + mdx, 0.0, z0 + mdz),
+                        Vec3::new(x1 + mdx, 0.0, z0 + mdz),
+                        Vec3::new(x1 + mdx, 0.0, z1 + mdz),
+                        Vec3::new(x0 + mdx, 0.0, z1 + mdz),
+                    ],
+                    cam_pos,
+                    cam_inv,
+                    cp.ground_shadow,
+                );
+            } else {
+                // Grounded structure: extrude the two shadow-side base edges along (dx, dz)
+                if dx < -0.02 {
+                    self.draw_3d_quad_flat(
+                        [
+                            Vec3::new(x0, 0.0, z0),
+                            Vec3::new(x0, 0.0, z1),
+                            Vec3::new(x0 + dx, 0.0, z1 + dz),
+                            Vec3::new(x0 + dx, 0.0, z0 + dz),
+                        ],
+                        cam_pos,
+                        cam_inv,
+                        cp.ground_shadow,
+                    );
+                } else if dx > 0.02 {
+                    self.draw_3d_quad_flat(
+                        [
+                            Vec3::new(x1, 0.0, z0),
+                            Vec3::new(x1, 0.0, z1),
+                            Vec3::new(x1 + dx, 0.0, z1 + dz),
+                            Vec3::new(x1 + dx, 0.0, z0 + dz),
+                        ],
+                        cam_pos,
+                        cam_inv,
+                        cp.ground_shadow,
+                    );
+                }
+                if dz < -0.02 {
+                    self.draw_3d_quad_flat(
+                        [
+                            Vec3::new(x0, 0.0, z0),
+                            Vec3::new(x1, 0.0, z0),
+                            Vec3::new(x1 + dx, 0.0, z0 + dz),
+                            Vec3::new(x0 + dx, 0.0, z0 + dz),
+                        ],
+                        cam_pos,
+                        cam_inv,
+                        cp.ground_shadow,
+                    );
+                } else if dz > 0.02 {
+                    self.draw_3d_quad_flat(
+                        [
+                            Vec3::new(x0, 0.0, z1),
+                            Vec3::new(x1, 0.0, z1),
+                            Vec3::new(x1 + dx, 0.0, z1 + dz),
+                            Vec3::new(x0 + dx, 0.0, z1 + dz),
+                        ],
+                        cam_pos,
+                        cam_inv,
+                        cp.ground_shadow,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Single-pass integer-only Z-buffer outer silhouette ink pass (zero allocations).
+    /// Paints near-black comic ink onto the farther/background pixel across every depth jump
+    /// so thin foreground features (gate posts, trunks, distant pillars) stay 100% vibrant
+    /// while gaining crisp distance-weighted Borderlands/WebFPV-style outer silhouettes.
+    fn apply_cel_silhouette_ink(&mut self, ink_col: u16, detail_high: bool) {
+        let w = self.width;
+        let h = self.height;
+        if w < 3 || h < 3 {
+            return;
+        }
+        let s = self.ui_scale().max(1) as usize;
+        // Distance threshold for heavier near-camera silhouette ink (~14m: iz = 10400/14 ≈ 740)
+        let near_z: u16 = 740;
+        let extra_px: usize = if detail_high { s.min(2) } else { 0 };
+        let zbuf = &self.zbuf;
+        let fb = &mut self.fb;
+
+        // Horizontal depth discontinuities
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..(w - 1) {
+                let i = row + x;
+                let z0 = zbuf[i];
+                let z1 = zbuf[i + 1];
+                if (z0 | z1) == 0 {
+                    continue;
+                }
+                if z0 > z1 {
+                    let diff = z0 - z1;
+                    let thr = (z0 >> 2).max(22);
+                    if z1 == 0 || diff > thr {
+                        fb[i + 1] = ink_col;
+                        if extra_px > 0 && z0 >= near_z {
+                            for k in 1..=extra_px {
+                                let nx = x + 1 + k;
+                                if nx < w && zbuf[row + nx] <= z1 {
+                                    fb[row + nx] = ink_col;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else if z1 > z0 {
+                    let diff = z1 - z0;
+                    let thr = (z1 >> 2).max(22);
+                    if z0 == 0 || diff > thr {
+                        fb[i] = ink_col;
+                        if extra_px > 0 && z1 >= near_z {
+                            for k in 1..=extra_px {
+                                if x >= k && zbuf[i - k] <= z0 {
+                                    fb[i - k] = ink_col;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Vertical depth discontinuities
+        for y in 0..(h - 1) {
+            let row = y * w;
+            let next_row = row + w;
+            for x in 0..w {
+                let i0 = row + x;
+                let i1 = next_row + x;
+                let z0 = zbuf[i0];
+                let z1 = zbuf[i1];
+                if (z0 | z1) == 0 {
+                    continue;
+                }
+                if z0 > z1 {
+                    let diff = z0 - z1;
+                    let thr = (z0 >> 2).max(22);
+                    if z1 == 0 || diff > thr {
+                        fb[i1] = ink_col;
+                        if extra_px > 0 && z0 >= near_z {
+                            for k in 1..=extra_px {
+                                let ny = y + 1 + k;
+                                if ny < h && zbuf[ny * w + x] <= z1 {
+                                    fb[ny * w + x] = ink_col;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else if z1 > z0 {
+                    let diff = z1 - z0;
+                    let thr = (z1 >> 2).max(22);
+                    if z0 == 0 || diff > thr {
+                        fb[i0] = ink_col;
+                        if extra_px > 0 && z1 >= near_z {
+                            for k in 1..=extra_px {
+                                if y >= k && zbuf[(y - k) * w + x] <= z0 {
+                                    fb[(y - k) * w + x] = ink_col;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Render the 3D world (sky, ground grid, Z-buffered structures & gates) from an arbitrary camera.
     fn render_world_scene(
         &mut self,
@@ -1237,6 +2179,10 @@ impl Renderer {
         active_gate: Option<usize>,
     ) {
         let pal = palette(cfg.theme);
+        let cel_on = cfg.render_style.is_cel() && !pal.wireframe;
+        let cel_hatch = cfg.render_style.has_hatching() && cel_on;
+        let cp = cel_palette(cfg.theme);
+
         let half_fov_rad = ((cfg.fov_deg as f32).clamp(70.0, 115.0) * 0.5).to_radians();
         self.focal = self.half_w() / half_fov_rad.tan();
 
@@ -1245,13 +2191,21 @@ impl Renderer {
 
         let cam_inv = cam_rot.conjugate();
 
-        // 1. Sky & Ground + Horizon Line + Sun/Moon/Stars
-        self.draw_sky_and_ground(cam_rot, pal, cfg.detail_high);
-        if cfg.sky_detail || cfg.theme == VisualTheme::Night || cfg.theme == VisualTheme::Wireframe {
-            self.draw_sky_detail(cam_inv, cfg.theme);
+        // 1. Sky & Ground + Horizon Line + Sun/Moon/Clouds/Stars
+        if cel_on {
+            self.draw_cel_sky_and_ground(cam_rot, cp, cfg.detail_high);
+            if cfg.sky_detail || cfg.theme == VisualTheme::Night {
+                self.draw_cel_sky_detail(cam_inv, cfg.theme, cp);
+            }
+        } else {
+            self.draw_sky_and_ground(cam_rot, pal, cfg.detail_high);
+            if cfg.sky_detail || cfg.theme == VisualTheme::Night || cfg.theme == VisualTheme::Wireframe {
+                self.draw_sky_detail(cam_inv, cfg.theme);
+            }
         }
 
         // 2. Crisp 8m ground orientation grid (drawn before 3D geometry with Z=0)
+        let grid_col = if cel_on { cp.grid_line } else { pal.grid_line };
         let step = if cfg.detail_high { 8 } else { 16 };
         let half_cnt = if cfg.detail_high { 5 } else { 3 };
         let span = (half_cnt * step) as f32;
@@ -1264,7 +2218,7 @@ impl Renderer {
                 Vec3::new(x, 0.0, gz0 as f32 + span),
                 cam_pos,
                 cam_inv,
-                pal.grid_line,
+                grid_col,
             );
             let z = (gz0 + i * step) as f32;
             self.draw_ground_line(
@@ -1272,8 +2226,13 @@ impl Renderer {
                 Vec3::new(gx0 as f32 + span, 0.0, z),
                 cam_pos,
                 cam_inv,
-                pal.grid_line,
+                grid_col,
             );
+        }
+
+        // 2B. Hard-edged cel-shaded ground drop shadows (flat unified shadow color, zero Z-write)
+        if cel_on && cfg.detail_high {
+            self.draw_cel_ground_shadows(cam_pos, cam_inv, track, cp);
         }
 
         // 3. Structures — Two-pass Z-buffered hidden-line rendering:
@@ -1390,48 +2349,135 @@ impl Renderer {
         };
 
         // Pass 3A: Rasterize all visible structure faces into framebuffer + Z-buffer
-        for s in track.structures {
-            if !struct_in_frustum(s) {
-                continue;
+        if cel_on {
+            // Directional 3-band toon shading using the theme's sun/moon light vector:
+            //   band 2 = sunlit (clean), band 1 = mid-shade (single hatch), band 0 = deep shadow (cross hatch)
+            let sun = cp.sun_dir;
+            let side_band = |ndotl: f32| -> u8 {
+                if ndotl > 0.25 {
+                    2
+                } else if ndotl > -0.18 {
+                    1
+                } else {
+                    0
+                }
+            };
+            let b_neg_z = side_band(-sun.z);
+            let b_pos_z = side_band(sun.z);
+            let b_neg_x = side_band(-sun.x);
+            let b_pos_x = side_band(sun.x);
+
+            for s in track.structures {
+                if !struct_in_frustum(s) {
+                    continue;
+                }
+                let (c_top, c_lit, c_mid, c_shd) = cel_struct_ramp(s.color, cfg.theme);
+                let pick = |band: u8| -> (u16, u16, u8) {
+                    let col = match band {
+                        2 => c_lit,
+                        1 => c_mid,
+                        _ => c_shd,
+                    };
+                    let hm = if !cel_hatch {
+                        0
+                    } else if band == 1 {
+                        1
+                    } else if band == 0 {
+                        2
+                    } else {
+                        0
+                    };
+                    let hcol = if hm > 0 { blend_rgb565(col, cp.ink, 3) } else { col };
+                    (col, hcol, hm)
+                };
+                let (x0, y0, z0) = (s.min.x, s.min.y, s.min.z);
+                let (x1, y1, z1) = (s.max.x, s.max.y, s.max.z);
+                if cam_pos.y > y1 {
+                    self.draw_3d_quad_fill_z(
+                        [Vec3::new(x0, y1, z0), Vec3::new(x1, y1, z0), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1)],
+                        cam_pos, cam_inv, c_top,
+                    );
+                }
+                if cam_pos.y < y0 {
+                    let (col, hcol, hm) = pick(0);
+                    self.draw_3d_quad_fill_z_cel(
+                        [Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x0, y0, z1)],
+                        cam_pos, cam_inv, col, hcol, hm,
+                    );
+                }
+                if cam_pos.z < z0 {
+                    let (col, hcol, hm) = pick(b_neg_z);
+                    self.draw_3d_quad_fill_z_cel(
+                        [Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y1, z0), Vec3::new(x0, y1, z0)],
+                        cam_pos, cam_inv, col, hcol, hm,
+                    );
+                }
+                if cam_pos.z > z1 {
+                    let (col, hcol, hm) = pick(b_pos_z);
+                    self.draw_3d_quad_fill_z_cel(
+                        [Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1)],
+                        cam_pos, cam_inv, col, hcol, hm,
+                    );
+                }
+                if cam_pos.x < x0 {
+                    let (col, hcol, hm) = pick(b_neg_x);
+                    self.draw_3d_quad_fill_z_cel(
+                        [Vec3::new(x0, y0, z0), Vec3::new(x0, y0, z1), Vec3::new(x0, y1, z1), Vec3::new(x0, y1, z0)],
+                        cam_pos, cam_inv, col, hcol, hm,
+                    );
+                }
+                if cam_pos.x > x1 {
+                    let (col, hcol, hm) = pick(b_pos_x);
+                    self.draw_3d_quad_fill_z_cel(
+                        [Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x1, y1, z0)],
+                        cam_pos, cam_inv, col, hcol, hm,
+                    );
+                }
             }
-            let (c_top, c_side_a, c_side_b, _) = struct_colors(s.color, pal.wireframe);
-            let (x0, y0, z0) = (s.min.x, s.min.y, s.min.z);
-            let (x1, y1, z1) = (s.max.x, s.max.y, s.max.z);
-            if cam_pos.y > y1 {
-                self.draw_3d_quad_fill_z(
-                    [Vec3::new(x0, y1, z0), Vec3::new(x1, y1, z0), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1)],
-                    cam_pos, cam_inv, c_top,
-                );
-            }
-            if cam_pos.y < y0 {
-                self.draw_3d_quad_fill_z(
-                    [Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x0, y0, z1)],
-                    cam_pos, cam_inv, c_side_b,
-                );
-            }
-            if cam_pos.z < z0 {
-                self.draw_3d_quad_fill_z(
-                    [Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y1, z0), Vec3::new(x0, y1, z0)],
-                    cam_pos, cam_inv, c_side_a,
-                );
-            }
-            if cam_pos.z > z1 {
-                self.draw_3d_quad_fill_z(
-                    [Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1)],
-                    cam_pos, cam_inv, c_side_a,
-                );
-            }
-            if cam_pos.x < x0 {
-                self.draw_3d_quad_fill_z(
-                    [Vec3::new(x0, y0, z0), Vec3::new(x0, y0, z1), Vec3::new(x0, y1, z1), Vec3::new(x0, y1, z0)],
-                    cam_pos, cam_inv, c_side_b,
-                );
-            }
-            if cam_pos.x > x1 {
-                self.draw_3d_quad_fill_z(
-                    [Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x1, y1, z0)],
-                    cam_pos, cam_inv, c_side_b,
-                );
+        } else {
+            for s in track.structures {
+                if !struct_in_frustum(s) {
+                    continue;
+                }
+                let (c_top, c_side_a, c_side_b, _) = struct_colors(s.color, pal.wireframe);
+                let (x0, y0, z0) = (s.min.x, s.min.y, s.min.z);
+                let (x1, y1, z1) = (s.max.x, s.max.y, s.max.z);
+                if cam_pos.y > y1 {
+                    self.draw_3d_quad_fill_z(
+                        [Vec3::new(x0, y1, z0), Vec3::new(x1, y1, z0), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1)],
+                        cam_pos, cam_inv, c_top,
+                    );
+                }
+                if cam_pos.y < y0 {
+                    self.draw_3d_quad_fill_z(
+                        [Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x0, y0, z1)],
+                        cam_pos, cam_inv, c_side_b,
+                    );
+                }
+                if cam_pos.z < z0 {
+                    self.draw_3d_quad_fill_z(
+                        [Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y1, z0), Vec3::new(x0, y1, z0)],
+                        cam_pos, cam_inv, c_side_a,
+                    );
+                }
+                if cam_pos.z > z1 {
+                    self.draw_3d_quad_fill_z(
+                        [Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1)],
+                        cam_pos, cam_inv, c_side_a,
+                    );
+                }
+                if cam_pos.x < x0 {
+                    self.draw_3d_quad_fill_z(
+                        [Vec3::new(x0, y0, z0), Vec3::new(x0, y0, z1), Vec3::new(x0, y1, z1), Vec3::new(x0, y1, z0)],
+                        cam_pos, cam_inv, c_side_b,
+                    );
+                }
+                if cam_pos.x > x1 {
+                    self.draw_3d_quad_fill_z(
+                        [Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x1, y1, z0)],
+                        cam_pos, cam_inv, c_side_b,
+                    );
+                }
             }
         }
 
@@ -1440,10 +2486,31 @@ impl Renderer {
             if !struct_in_frustum(s) {
                 continue;
             }
-            let (_, _, _, c_edge) = struct_colors(s.color, pal.wireframe);
+            let c_edge = if cel_on {
+                cp.ink
+            } else {
+                struct_colors(s.color, pal.wireframe).3
+            };
             let (x0, y0, z0) = (s.min.x, s.min.y, s.min.z);
             let (x1, y1, z1) = (s.max.x, s.max.y, s.max.z);
             if cam_pos.y > y1 {
+                // Subtle comic sunlit bevel highlight inset inside top face perimeter (WebFPV edge-lip style)
+                if cel_on && cfg.detail_high && (x1 - x0) > 0.7 && (z1 - z0) > 0.7 {
+                    let (c_top, _, _, _) = cel_struct_ramp(s.color, cfg.theme);
+                    let rim_col = blend_rgb565(c_top, cp.rim_light, 4);
+                    let inset = 0.08_f32.min((x1 - x0) * 0.12).min((z1 - z0) * 0.12);
+                    self.draw_3d_quad_edges_z(
+                        [
+                            Vec3::new(x0 + inset, y1, z0 + inset),
+                            Vec3::new(x1 - inset, y1, z0 + inset),
+                            Vec3::new(x1 - inset, y1, z1 - inset),
+                            Vec3::new(x0 + inset, y1, z1 - inset),
+                        ],
+                        cam_pos,
+                        cam_inv,
+                        rim_col,
+                    );
+                }
                 self.draw_3d_quad_edges_z(
                     [Vec3::new(x0, y1, z0), Vec3::new(x1, y1, z0), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1)],
                     cam_pos, cam_inv, c_edge,
@@ -1484,14 +2551,27 @@ impl Renderer {
         // 4. Solid 3D Racing Gates (Z-buffered volume posts & beams so they never disappear!)
         for (idx, g) in track.gates.iter().enumerate() {
             let is_next = active_gate.map_or(true, |ag| idx == ag);
-            let main_col = if is_next { pal.active_gate } else { pal.idle_gate };
-            let hi_col = if is_next {
+            let main_col = if cel_on {
+                if is_next { cp.active_gate } else { cp.idle_gate }
+            } else if is_next {
+                pal.active_gate
+            } else {
+                pal.idle_gate
+            };
+            let hi_col = if cel_on {
+                if is_next { cp.active_gate_hi } else { cp.idle_gate_hi }
+            } else if is_next {
                 pal.active_gate_hi
             } else if pal.wireframe {
                 rgb565(255, 200, 80)
             } else {
                 rgb565(225, 230, 235)
             };
+            // In Cel mode, outer Z-buffer silhouette ink wraps every gate post & crossbar cleanly
+            // from the outside, so keeping beam edges vibrant prevents thin distant gates from turning black.
+            let beam_edge = if cel_on { main_col } else { hi_col };
+            let top_edge = if cel_on { hi_col } else { main_col };
+            let banner_edge = if cel_on { cp.ink } else { hi_col };
             let wf = pal.wireframe;
 
             match g.kind {
@@ -1505,22 +2585,27 @@ impl Renderer {
                     let p_tr = Vec3::new(p_br.x, g.pos.y + g.height, p_br.z);
 
                     // Left & Right vertical 3D posts
-                    self.draw_gate_beam(p_bl, p_tl, right, fwd, 0.14, cam_pos, cam_inv, main_col, hi_col, wf);
-                    self.draw_gate_beam(p_br, p_tr, right, fwd, 0.14, cam_pos, cam_inv, main_col, hi_col, wf);
+                    self.draw_gate_beam(p_bl, p_tl, right, fwd, 0.14, cam_pos, cam_inv, main_col, beam_edge, wf);
+                    self.draw_gate_beam(p_br, p_tr, right, fwd, 0.14, cam_pos, cam_inv, main_col, beam_edge, wf);
                     // Top horizontal 3D crossbar + banner
-                    self.draw_gate_beam(p_tl, p_tr, Vec3::UP, fwd, 0.18, cam_pos, cam_inv, hi_col, main_col, wf);
+                    self.draw_gate_beam(p_tl, p_tr, Vec3::UP, fwd, 0.18, cam_pos, cam_inv, hi_col, top_edge, wf);
                     if is_next && !wf {
                         let b_tl = Vec3::new(p_tl.x, p_tl.y + 0.52, p_tl.z);
                         let b_tr = Vec3::new(p_tr.x, p_tr.y + 0.52, p_tr.z);
-                        self.draw_3d_quad_z([p_tl, p_tr, b_tr, b_tl], cam_pos, cam_inv, main_col, hi_col, false);
+                        self.draw_3d_quad_z([p_tl, p_tr, b_tr, b_tl], cam_pos, cam_inv, main_col, banner_edge, false);
                     }
                     // Base line + stilts
-                    self.draw_3d_line_z(p_bl, p_br, cam_pos, cam_inv, main_col, false);
+                    if cel_on && g.pos.y <= 0.2 {
+                        self.draw_3d_line_z_tested(p_bl, p_br, cam_pos, cam_inv, main_col);
+                    } else {
+                        self.draw_3d_line_z(p_bl, p_br, cam_pos, cam_inv, main_col, false);
+                    }
                     if g.pos.y > 0.2 {
                         let g_bl = Vec3::new(p_bl.x, 0.0, p_bl.z);
                         let g_br = Vec3::new(p_br.x, 0.0, p_br.z);
-                        self.draw_3d_line_z(g_bl, p_bl, cam_pos, cam_inv, rgb565(100, 108, 120), true);
-                        self.draw_3d_line_z(g_br, p_br, cam_pos, cam_inv, rgb565(100, 108, 120), true);
+                        let stilt_col = if cel_on { rgb565(92, 102, 118) } else { rgb565(100, 108, 120) };
+                        self.draw_3d_line_z(g_bl, p_bl, cam_pos, cam_inv, stilt_col, true);
+                        self.draw_3d_line_z(g_br, p_br, cam_pos, cam_inv, stilt_col, true);
                     }
                 }
                 GateKind::Dive => {
@@ -1529,10 +2614,10 @@ impl Renderer {
                     let c1 = Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z - hw);
                     let c2 = Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z + hw);
                     let c3 = Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z + hw);
-                    self.draw_gate_beam(c0, c1, Vec3::UP, Vec3::FORWARD, 0.16, cam_pos, cam_inv, hi_col, main_col, wf);
-                    self.draw_gate_beam(c1, c2, Vec3::UP, Vec3::RIGHT, 0.16, cam_pos, cam_inv, main_col, hi_col, wf);
-                    self.draw_gate_beam(c2, c3, Vec3::UP, Vec3::FORWARD, 0.16, cam_pos, cam_inv, hi_col, main_col, wf);
-                    self.draw_gate_beam(c3, c0, Vec3::UP, Vec3::RIGHT, 0.16, cam_pos, cam_inv, main_col, hi_col, wf);
+                    self.draw_gate_beam(c0, c1, Vec3::UP, Vec3::FORWARD, 0.16, cam_pos, cam_inv, hi_col, top_edge, wf);
+                    self.draw_gate_beam(c1, c2, Vec3::UP, Vec3::RIGHT, 0.16, cam_pos, cam_inv, main_col, beam_edge, wf);
+                    self.draw_gate_beam(c2, c3, Vec3::UP, Vec3::FORWARD, 0.16, cam_pos, cam_inv, hi_col, top_edge, wf);
+                    self.draw_gate_beam(c3, c0, Vec3::UP, Vec3::RIGHT, 0.16, cam_pos, cam_inv, main_col, beam_edge, wf);
                 }
                 GateKind::Flag => {
                     let top = Vec3::new(g.pos.x, g.height, g.pos.z);
@@ -1541,6 +2626,11 @@ impl Renderer {
                     self.draw_3d_line_z(top, tip, cam_pos, cam_inv, main_col, true);
                 }
             }
+        }
+
+        // 4B. Distance-weighted Z-buffer outer silhouette ink pass (Cel-Shaded & Comic Ink)
+        if cel_on {
+            self.apply_cel_silhouette_ink(cp.ink, cfg.detail_high);
         }
     }
 
@@ -2557,13 +3647,13 @@ impl Renderer {
                     self.ui_draw_text(sx + 12, sy + 32, short, if active { ui.sel_label } else { ui.muted }, 1, false);
                 }
 
-                let cur = format!("Active: {}", cfg.theme.name());
+                let cur = format!("Theme: {} | {}", cfg.theme.name(), cfg.render_style.short_name());
                 self.ui_draw_text(cx + 6, cy + 72, &cur, ui.title, 1, false);
-                let cam = format!("Tilt: {} deg | FOV: {} deg", cfg.camera_tilt_deg, cfg.fov_deg);
-                self.ui_draw_text(cx + 6, cy + 86, &cam, ui.val, 1, false);
+                let style_s = format!("Style: {} ({})", cfg.render_style.name(), cfg.render_style.hint());
+                self.ui_draw_text(cx + 6, cy + 86, &style_s, ui.val, 1, false);
                 let fx = format!("Analog FX: {} | Sky: {}", if cfg.analog_filter { "ON" } else { "OFF" }, if cfg.sky_detail { "ON" } else { "OFF" });
                 self.ui_draw_text(cx + 6, cy + 98, &fx, ui.muted, 1, false);
-                self.ui_draw_text(cx + 6, cy + 111, "[Z/C] Cycle Env Theme", ui.sel_label, 1, false);
+                self.ui_draw_text(cx + 6, cy + 111, "[Z/C] Env | Settings: Style", ui.sel_label, 1, false);
             }
             4 => {
                 self.ui_draw_text(cx + 6, cy + 5, "SIM SETTINGS", ui.tag, 1, false);
@@ -2578,7 +3668,7 @@ impl Renderer {
                     ("FLIGHT", format!("{} / {}", cfg.game_mode.name(), fm)),
                     ("RATES ", format!("{} {}/{}", cfg.rates.name(), cfg.rate_center, cfg.rate_max)),
                     ("CAMERA", format!("{}d FOV{} FX:{}", cfg.camera_tilt_deg, cfg.fov_deg, if cfg.analog_filter { "ON" } else { "OFF" })),
-                    ("SYSTEM", format!("{} | {}", cfg.ui_theme.name(), cfg.hdmi_resolution.name())),
+                    ("SYSTEM", format!("{} | {} | {}", cfg.ui_theme.name(), cfg.render_style.short_name(), cfg.hdmi_resolution.serialize())),
                 ];
                 for (i, (k, v)) in rows.iter().enumerate() {
                     let ry = cy + 25 + (i as i32) * 20;
@@ -2850,7 +3940,8 @@ impl Renderer {
         menu_time: f32,
     ) {
         let ui = ui_colors(cfg.ui_theme);
-        self.render_menu_backdrop(cfg, menu_time, 5);
+        let dim = if tab == SettingsTab::System && !focus_tabs && row == 1 { 2 } else { 5 };
+        self.render_menu_backdrop(cfg, menu_time, dim);
 
         let right_badge = match hdmi_tag {
             Some(tag) => format!("HDMI {tag}"),
@@ -3006,7 +4097,8 @@ impl Renderer {
                 self.draw_camera_preview(202, 42, 112, 110, cfg, ui);
             }
             SettingsTab::System => {
-                self.ui_draw_panel(6, 42, UI_W - 12, 110, ui.bg, ui.muted, 7);
+                let panel_alpha = if !focus_tabs && row == 1 { 5 } else { 7 };
+                self.ui_draw_panel(6, 42, UI_W - 12, 110, ui.bg, ui.muted, panel_alpha);
                 let display_val = match (cfg.display_output, hdmi_tag) {
                     (DisplayOutput::Auto, Some(tag)) => format!("Auto [{tag}]"),
                     (DisplayOutput::Auto, None) => "Auto [LCD]".to_string(),
@@ -3016,6 +4108,7 @@ impl Renderer {
                 };
                 let labels = [
                     "UI Theme",
+                    "Gfx Style",
                     "Gfx Detail",
                     "Sky Detail",
                     "Sound",
@@ -3023,12 +4116,20 @@ impl Renderer {
                     "HDMI Res",
                     "LCD on HDMI",
                 ];
-                for (i, k) in labels.iter().enumerate() {
-                    let y = 46 + (i as i32) * 15;
+                const VISIBLE: usize = 7;
+                let total = labels.len();
+                let start = if !focus_tabs && row >= VISIBLE {
+                    (row + 1 - VISIBLE).min(total - VISIBLE)
+                } else {
+                    0
+                };
+                for (slot, i) in (start..(start + VISIBLE).min(total)).enumerate() {
+                    let k = labels[i];
+                    let y = 46 + (slot as i32) * 15;
                     let is_sel = !focus_tabs && i == row;
                     if is_sel {
-                        self.ui_fill_rect(10, y - 1, UI_W - 20, 13, ui.sel_bg);
-                        self.ui_draw_rect(10, y - 1, UI_W - 20, 13, ui.sel_border);
+                        self.ui_fill_rect(10, y - 1, UI_W - 24, 13, ui.sel_bg);
+                        self.ui_draw_rect(10, y - 1, UI_W - 24, 13, ui.sel_border);
                         self.ui_fill_rect(10, y - 1, 3, 13, ui.header_line);
                     }
                     let kcol = if is_sel { ui.sel_label } else { ui.label };
@@ -3039,37 +4140,51 @@ impl Renderer {
                         0 => {
                             let s = cfg.ui_theme.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
-                            self.ui_draw_text(126, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
                         }
                         1 => {
-                            let s = if cfg.detail_high { "High" } else { "Low" };
+                            let s = cfg.render_style.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
-                            self.ui_draw_text(126, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(224, y + 2, cfg.render_style.hint(), ui.tag, 1, false);
                         }
                         2 => {
-                            self.draw_toggle_pill(126, y, cfg.sky_detail, ui, is_sel);
-                            self.ui_draw_text(168, y + 2, "Sun/Stars", ui.muted, 1, false);
+                            let s = if cfg.detail_high { "High" } else { "Low" };
+                            let d = if is_sel { format!("< {s} >") } else { s.to_string() };
+                            self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
                         }
                         3 => {
-                            self.draw_toggle_pill(126, y, cfg.sound_on, ui, is_sel);
-                            self.ui_draw_text(168, y + 2, "Whoop Audio", ui.muted, 1, false);
+                            self.draw_toggle_pill(120, y, cfg.sky_detail, ui, is_sel);
+                            self.ui_draw_text(162, y + 2, "Clouds/Sun", ui.muted, 1, false);
                         }
                         4 => {
-                            let d = if is_sel { format!("< {display_val} >") } else { display_val.clone() };
-                            self.ui_draw_text(126, y + 2, &d, vcol, 1, false);
+                            self.draw_toggle_pill(120, y, cfg.sound_on, ui, is_sel);
+                            self.ui_draw_text(162, y + 2, "Whoop Audio", ui.muted, 1, false);
                         }
                         5 => {
+                            let d = if is_sel { format!("< {display_val} >") } else { display_val.clone() };
+                            self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                        }
+                        6 => {
                             let s = cfg.hdmi_resolution.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
-                            self.ui_draw_text(126, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
                         }
                         _ => {
                             let s = cfg.hdmi_lcd_backlight.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
-                            self.ui_draw_text(126, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
                         }
                     }
                 }
+                // Sleek 2px scrollbar thumb matching Drone Workbench
+                let sb_x = UI_W - 11;
+                let sb_y = 46;
+                let sb_h = 102;
+                self.ui_fill_rect(sb_x, sb_y, 2, sb_h, ui.header_bg);
+                let thumb_h = ((sb_h * VISIBLE as i32) / total as i32).max(16);
+                let thumb_y = sb_y + ((sb_h - thumb_h) * start as i32) / (total - VISIBLE).max(1) as i32;
+                self.ui_fill_rect(sb_x, thumb_y, 2, thumb_h, ui.tag);
             }
         }
 
@@ -3453,7 +4568,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, UiTheme, VisualTheme};
+    use crate::config::{Config, RenderStyle, UiTheme, VisualTheme};
     use crate::input::InputManager;
     use crate::physics::QuadState;
     use crate::tracks::TRACKS;
@@ -3472,7 +4587,48 @@ mod tests {
         assert_eq!(SettingsTab::Flight.row_count(), 4);
         assert_eq!(SettingsTab::Rates.row_count(), 4);
         assert_eq!(SettingsTab::Camera.row_count(), 5);
-        assert_eq!(SettingsTab::System.row_count(), 7);
+        assert_eq!(SettingsTab::System.row_count(), 8);
+    }
+
+    #[test]
+    fn test_cel_shaded_and_comic_ink_render_distinctly() {
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.analog_filter = false;
+        cfg.theme = VisualTheme::Summer;
+        let mut quad = QuadState::spawn(track, &cfg);
+        quad.pos = Vec3::new(-1.2, 2.4, 8.0);
+        quad.on_ground = false;
+        let sticks = StickInput { throttle: 0.5, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+
+        for (w, h) in [(320, 170), (640, 360)] {
+            let mut r = Renderer::with_size(w, h);
+            cfg.render_style = RenderStyle::Classic;
+            r.render_flight(&quad, &cfg, track, sticks, 60, 1.0);
+            let fb_classic = r.fb.clone();
+
+            cfg.render_style = RenderStyle::CelShaded;
+            r.render_flight(&quad, &cfg, track, sticks, 60, 1.0);
+            let fb_cel = r.fb.clone();
+
+            cfg.render_style = RenderStyle::ComicInk;
+            r.render_flight(&quad, &cfg, track, sticks, 60, 1.0);
+            let fb_comic = r.fb.clone();
+
+            assert_ne!(fb_classic, fb_cel, "Cel-Shaded must differ from Classic at {w}x{h}");
+            assert_ne!(fb_cel, fb_comic, "Comic Ink hatching must differ from Cel-Shaded at {w}x{h}");
+
+            // Ensure Evening, Night, and Wireframe all render cleanly in Cel/Comic modes without panicking
+            for th in [VisualTheme::Evening, VisualTheme::Night, VisualTheme::Wireframe] {
+                cfg.theme = th;
+                for detail in [true, false] {
+                    cfg.detail_high = detail;
+                    r.render_flight(&quad, &cfg, track, sticks, 60, 1.0);
+                }
+            }
+            cfg.theme = VisualTheme::Summer;
+            cfg.detail_high = true;
+        }
     }
 
     #[test]

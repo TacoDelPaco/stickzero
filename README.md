@@ -23,8 +23,9 @@ StickTime-Pi runs `StickTime.lua` inside an embedded Lua 5.3 interpreter (design
   - **Betaflight Actual Rates**: `Soft` (`100/480/0.20`), `Normal`, `Fast`, or fully customizable `Center Sens`, `Max Rate`, and `Rate Expo`.
 - **Per-Pixel 16-bit Z-Buffered 3D Engine & 4 Tracks**:
   - `Meadow Loop`, `Figure 8`, `Dive Tower`, and `Bando` — solid 3D gate posts & beams that never clip or vanish.
-- **4 Flight Themes + 2 Menu UI Themes**:
-  - Flight: `Summer`, `Evening`, `Night`, and two-pass hidden-line neon `Wireframe` (strictly occluded dark hologram walls with neon edges vs glowing orange/yellow gates and emerald green ground grid).
+- **3 Render Styles + 4 Flight Themes + 2 Menu UI Themes**:
+  - Render Style (`Settings → System → Gfx Style`): **`Cel-Shaded`** *(default)* (Borderlands/WebFPVSimulator-inspired 3-band directional toon lighting, distance-weighted Z-buffer outer ink silhouettes, posterized banded sky, 3D-oriented hard-edged inked cumulus clouds, and flat ground drop shadows), **`Comic Ink`** (full cel-shading + drawn diagonal pen hatching in shade & cross-hatching in deep shadow), and **`Classic`** (original flat-shaded StickZero look).
+  - Flight Themes: `Summer`, `Evening`, `Night`, and two-pass hidden-line neon `Wireframe` (strictly occluded dark hologram walls with neon edges vs glowing orange/yellow gates and emerald green ground grid).
   - Menus: **Monokai** (default) and **StickTime** UI themes toggleable in Settings.
 - **Authentic Betaflight OSD + Trailing Sticks + Post-Flight Stats**: Clean flight timer, throttle %, mAh used, cell voltage, craft name, speed/altitude, toggleable **Stick OSD** (`Off` / `On (Dot)` / `Trails`), toggleable `Debug OSD` (FPS/ms), optional NTSC/RF `Analog FX`, and Betaflight post-flight stats card on disarm or empty pack.
 - **Bluetooth & USB-C Controller Support (EdgeTX / ELRS / Gamepads)**:

@@ -370,6 +370,84 @@ impl VisualTheme {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RenderStyle {
+    /// Original StickZero flat-shaded 3D look.
+    Classic,
+    /// Cel-shaded comic look: bold ink silhouettes, 3-band directional toon lighting, banded sky, inked clouds & hard shadows.
+    CelShaded,
+    /// Full Borderlands/WebFPV-inspired comic style: Cel-Shaded + drawn diagonal shadow hatching & cross-hatching.
+    ComicInk,
+}
+
+impl RenderStyle {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::CelShaded => "Cel-Shaded",
+            Self::ComicInk => "Comic Ink",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::CelShaded => "Cel",
+            Self::ComicInk => "Comic",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Classic => "Flat",
+            Self::CelShaded => "Toon+Ink",
+            Self::ComicInk => "Ink+Hatch",
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_cel(self) -> bool {
+        matches!(self, Self::CelShaded | Self::ComicInk)
+    }
+
+    #[inline(always)]
+    pub fn has_hatching(self) -> bool {
+        self == Self::ComicInk
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Classic => Self::CelShaded,
+            Self::CelShaded => Self::ComicInk,
+            Self::ComicInk => Self::Classic,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Classic => Self::ComicInk,
+            Self::CelShaded => Self::Classic,
+            Self::ComicInk => Self::CelShaded,
+        }
+    }
+
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::CelShaded => "cel",
+            Self::ComicInk => "comic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "classic" | "flat" | "off" => Self::Classic,
+            "comic" | "comic_ink" | "hatch" => Self::ComicInk,
+            _ => Self::CelShaded,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UiTheme {
     Monokai,
     StickTime,
@@ -730,6 +808,7 @@ pub struct Config {
     pub rate_expo: u8,
     pub camera_tilt_deg: u8,
     pub theme: VisualTheme,
+    pub render_style: RenderStyle,
     pub ui_theme: UiTheme,
     pub detail_high: bool,
     pub sky_detail: bool,
@@ -779,6 +858,7 @@ impl Default for Config {
             rate_expo: 20,
             camera_tilt_deg: 25,
             theme: VisualTheme::Summer,
+            render_style: RenderStyle::CelShaded,
             ui_theme: UiTheme::Monokai,
             detail_high: true,
             sky_detail: true,
@@ -939,6 +1019,7 @@ impl Config {
                     "wireframe" => VisualTheme::Wireframe,
                     _ => VisualTheme::Summer,
                 },
+                "render_style" => cfg.render_style = RenderStyle::parse(v),
                 "ui_theme" => cfg.ui_theme = match v {
                     "sticktime" | "classic" => UiTheme::StickTime,
                     _ => UiTheme::Monokai,
@@ -1035,6 +1116,7 @@ impl Config {
             VisualTheme::Night => "night",
             VisualTheme::Wireframe => "wireframe",
         };
+        let render_style = self.render_style.serialize();
         let ui = match self.ui_theme {
             UiTheme::Monokai => "monokai",
             UiTheme::StickTime => "sticktime",
@@ -1061,7 +1143,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         let out = format!(
-            "quad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\ncamera_tilt={}\ntheme={theme}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
+            "quad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1103,6 +1185,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_render_style_cycle_and_roundtrip() {
+        let mut s = RenderStyle::Classic;
+        assert!(!s.is_cel());
+        assert!(!s.has_hatching());
+        assert_eq!(RenderStyle::parse(s.serialize()), RenderStyle::Classic);
+        s = s.next();
+        assert_eq!(s, RenderStyle::CelShaded);
+        assert!(s.is_cel());
+        assert!(!s.has_hatching());
+        assert_eq!(RenderStyle::parse(s.serialize()), RenderStyle::CelShaded);
+        s = s.next();
+        assert_eq!(s, RenderStyle::ComicInk);
+        assert!(s.is_cel());
+        assert!(s.has_hatching());
+        assert_eq!(RenderStyle::parse(s.serialize()), RenderStyle::ComicInk);
+        assert_eq!(s.next(), RenderStyle::Classic);
+        assert_eq!(s.prev(), RenderStyle::CelShaded);
+    }
 
     #[test]
     fn test_display_output_cycle_and_roundtrip() {
