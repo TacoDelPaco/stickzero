@@ -694,7 +694,9 @@ impl QuadState {
             self.on_ground && !turtle_flipping && (!self.armed || self.turtle_active || up.y < 0.25 || vertical_lift <= GRAVITY * 1.01);
 
         // 4. Rotational control (Acro / Horizon / Angle / Grounded Yaw / Turtle)
-        let (center_sens, max_rate, expo) = cfg.actual_rates();
+        let (roll_center, roll_max, roll_expo) = cfg.roll_rates.as_f32();
+        let (pitch_center, pitch_max, pitch_expo) = cfg.pitch_rates.as_f32();
+        let (yaw_center, yaw_max, yaw_expo) = cfg.yaw_rates.as_f32();
 
         if turtle_flipping {
             if self.turtle_cooldown <= 0.0 {
@@ -726,7 +728,7 @@ impl QuadState {
             let cur_roll = clampf(-right.y * target_up, -1.0, 1.0).asin();
 
             let yaw_rate = if self.armed && up.y >= 0.25 && !self.turtle_active {
-                Self::betaflight_actual(input.yaw, center_sens * 0.85, max_rate * 0.70, expo)
+                Self::betaflight_actual(input.yaw, yaw_center, yaw_max * 0.85, yaw_expo)
             } else {
                 0.0
             };
@@ -761,7 +763,7 @@ impl QuadState {
             };
 
             let yaw_cmd = if self.armed && !self.turtle_active {
-                Self::betaflight_actual(input.yaw, center_sens * 0.65, max_rate * 0.55, expo)
+                Self::betaflight_actual(input.yaw, yaw_center * 0.75, yaw_max * 0.65, yaw_expo)
             } else {
                 0.0
             };
@@ -809,9 +811,9 @@ impl QuadState {
             self.rot = self.rot.integrate_body_omega(self.omega, dt);
         } else {
             let acro_omega = Vec3::new(
-                Self::betaflight_actual(input.pitch, center_sens, max_rate, expo),
-                Self::betaflight_actual(input.yaw, center_sens * 0.85, max_rate * 0.82, expo),
-                -Self::betaflight_actual(input.roll, center_sens, max_rate, expo),
+                Self::betaflight_actual(input.pitch, pitch_center, pitch_max, pitch_expo),
+                Self::betaflight_actual(input.yaw, yaw_center, yaw_max, yaw_expo),
+                -Self::betaflight_actual(input.roll, roll_center, roll_max, roll_expo),
             );
 
             let target_omega = match cfg.flight_mode {
@@ -834,7 +836,7 @@ impl QuadState {
                     let roll_err = desired_roll - cur_roll;
                     Vec3::new(
                         clampf(pitch_err * 8.5, -7.5, 7.5),
-                        Self::betaflight_actual(input.yaw, center_sens * 0.85, max_rate * 0.75, expo),
+                        Self::betaflight_actual(input.yaw, yaw_center, yaw_max * 0.92, yaw_expo),
                         clampf(-roll_err * 8.5, -7.5, 7.5),
                     )
                 }
@@ -902,7 +904,7 @@ impl QuadState {
             let motor_resp_scale =
                 (params.motor_lag_ms as f32 / (cfg.motor_lag_ms as f32).max(5.0)).clamp(0.4, 2.5);
             let rot_resp = if self.armed {
-                (24.0 * motor_resp_scale.sqrt()) / mass_ratio.sqrt()
+                (34.0 * motor_resp_scale.sqrt()) / mass_ratio.powf(0.35)
             } else {
                 1.0
             };
@@ -960,23 +962,38 @@ impl QuadState {
                 .add(fwd_now.scale(self.vel.dot(fwd_now)));
             let speed = self.vel.len();
 
-            // Mass-scaled quadratic aerodynamic drag (square-cube area/mass scaling across
-            // quad classes + exact 1/mass_ratio inertia scaling when tuning Weight in Workbench).
-            // No syrupy linear drag term so punchouts, dives, and zero-throttle arcs carry momentum.
-            let area_to_mass = (35.0 / ref_auw_g).cbrt() / mass_ratio;
-            let k_edge = (cfg.air_drag as f32 / 100.0) * 0.048 * area_to_mass;
-            let k_axial = k_edge * 1.25;
+            // Aerodynamic drag:
+            // - Ducted tinywhoops (Air75 II, Meteor75 Pro II, 65mm Whoop) have 4 tall cylindrical
+            //   plastic prop guards + underslung battery that catch substantial edgewise air (v_plane)
+            //   so throttle-cuts scrub horizontal glide tightly, while axial air flows through the open
+            //   duct bores so zero-throttle freefall and vertical punchouts stay crisp.
+            // - Open-prop 3"/5" quads keep low sleek drag so dives & zero-throttle throws carry long momentum.
+            let is_whoop = cfg.quad.is_ducted();
+            let mass_drag_scale = if is_whoop {
+                1.0 / mass_ratio.powf(0.55)
+            } else {
+                1.0 / mass_ratio
+            };
+            let area_to_mass = (35.0 / ref_auw_g).cbrt() * mass_drag_scale;
+            let drag_coeff = (cfg.air_drag as f32 / 100.0) * 0.048 * area_to_mass;
+            let k_edge = drag_coeff * if is_whoop { 2.45 } else { 1.0 };
+            let k_axial = drag_coeff * if is_whoop { 0.85 } else { 1.25 };
+            let duct_lin = if is_whoop {
+                (cfg.air_drag as f32 / 100.0) * 0.42 * mass_drag_scale
+            } else {
+                0.0
+            };
             let drag_accel = v_plane
-                .scale(-k_edge * speed)
+                .scale(-(k_edge * speed + duct_lin))
                 .add(v_axial.scale(-k_axial * speed));
 
-            // In-plane rotor H-force scales linearly with active rotor thrust (zero at 0% throttle
-            // so coasting, turns, and zero-throttle dives never artificially air-brake) and
-            // inversely with quad inertia.
-            let active_thrust_ratio =
-                ((thrust_mag - idle_thrust_est).max(0.0) / (4.5 * GRAVITY)).clamp(0.0, 1.4);
+            // In-plane rotor momentum drag / H-force scales with sqrt(active_thrust / g) (physical
+            // rotor inflow mass-flow law: zero at 0% throttle so flips & ballistic coasts stay pure,
+            // strong cornering bite as soon as you bank and catch throttle — especially with ducts!).
+            let active_g = ((thrust_mag - idle_thrust_est).max(0.0) / GRAVITY).clamp(0.0, 10.0);
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
-            let grip_coeff = eff_grip * 0.40 * active_thrust_ratio / mass_ratio.sqrt();
+            let base_grip = if is_whoop { 1.55 } else { 1.15 };
+            let grip_coeff = eff_grip * base_grip * active_g.sqrt() / mass_ratio.powf(0.35);
             let grip_accel = v_plane.scale(-grip_coeff);
 
             let gravity_accel = Vec3::new(0.0, -GRAVITY, 0.0);
@@ -1931,5 +1948,106 @@ mod tests {
             "Punchout -> 0% throttle should carry >5m ballistic coast upward, got +{:.2}m",
             peak_y - y_at_cut
         );
+    }
+
+    #[test]
+    fn test_tinywhoop_580_680mah_throttle_cut_and_cornering_bite() {
+        use crate::config::QuadClass;
+
+        let track = &TRACKS[0];
+        let zero = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+
+        // 1. Air75 II & Meteor75 Pro II on 580mAh and 680mAh must scrub horizontal glide
+        //    decisively when throttle is cut (much tighter than a 5" open-prop quad).
+        let mut cfg_5 = Config::default();
+        cfg_5.set_quad(QuadClass::Freestyle5);
+        let mut q5 = QuadState::spawn(track, &cfg_5);
+        q5.pos = Vec3::new(0.0, 40.0, 0.0);
+        q5.vel = Vec3::new(0.0, 0.0, 12.0);
+        q5.on_ground = false;
+        for _ in 0..240 {
+            q5.step(zero, &mut cfg_5, track);
+        }
+        let coast_5 = q5.pos.z;
+
+        for quad_cls in [QuadClass::Air75II, QuadClass::Meteor75ProII] {
+            for pack in [BatteryPack::LavaII580, BatteryPack::LavaII680] {
+                let mut cfg = Config::default();
+                cfg.set_quad(quad_cls);
+                cfg.set_battery_pack(pack);
+                assert!(
+                    cfg.effective_twr() >= 4.0,
+                    "{:?} {:?} should feel lively (TWR >= 4.0:1), got {:.2}:1",
+                    quad_cls,
+                    pack,
+                    cfg.effective_twr()
+                );
+
+                // Horizontal throttle-cut glide from 12 m/s over 1.0s
+                let mut q = QuadState::spawn(track, &cfg);
+                q.pos = Vec3::new(0.0, 40.0, 0.0);
+                q.vel = Vec3::new(0.0, 0.0, 12.0);
+                q.on_ground = false;
+                for _ in 0..240 {
+                    q.step(zero, &mut cfg, track);
+                }
+                assert!(
+                    q.pos.z < coast_5 - 2.0 && q.vel.z < 6.8,
+                    "{:?} {:?} should scrub horizontal glide tightly on throttle cut (z={:.2}m vs 5\":{:.2}m, vz={:.2} m/s)",
+                    quad_cls,
+                    pack,
+                    q.pos.z,
+                    coast_5,
+                    q.vel.z
+                );
+
+                // Tight banked cornering bite: flying +Z at 10 m/s, banked 48 deg right (+X thrust) at 58% throttle
+                let mut qc = QuadState::spawn(track, &cfg);
+                qc.pos = Vec3::new(0.0, 15.0, 0.0);
+                qc.vel = Vec3::new(0.0, 0.0, 10.0);
+                qc.rot = Quat::from_axis_angle(Vec3::FORWARD, -48.0_f32.to_radians());
+                qc.on_ground = false;
+                let corner_thr = StickInput { throttle: 0.58, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+                for _ in 0..120 {
+                    qc.step(corner_thr, &mut cfg, track);
+                }
+                assert!(
+                    qc.vel.x > 6.0 && qc.vel.z < 4.5,
+                    "{:?} {:?} should cut corners sharply under throttle (vx={:.2}, vz={:.2})",
+                    quad_cls,
+                    pack,
+                    qc.vel.x,
+                    qc.vel.z
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_independent_roll_pitch_yaw_rates() {
+        use crate::config::AxisRates;
+
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.flight_mode = FlightMode::Acro;
+        cfg.roll_rates = AxisRates::new(200, 800, 0);
+        cfg.pitch_rates = AxisRates::new(100, 400, 0);
+        cfg.yaw_rates = AxisRates::new(80, 300, 0);
+
+        let mut q = QuadState::spawn(track, &cfg);
+        q.pos = Vec3::new(0.0, 40.0, 0.0);
+        q.on_ground = false;
+
+        let full_all = StickInput { throttle: 0.45, yaw: 1.0, pitch: 1.0, roll: 1.0 };
+        for _ in 0..120 {
+            q.step(full_all, &mut cfg, track);
+        }
+
+        let pitch_dps = q.omega.x.to_degrees();
+        let yaw_dps = q.omega.y.to_degrees();
+        let roll_dps = (-q.omega.z).to_degrees();
+        assert!((roll_dps - 800.0).abs() < 15.0, "roll expected ~800 d/s, got {roll_dps:.1}");
+        assert!((pitch_dps - 400.0).abs() < 15.0, "pitch expected ~400 d/s, got {pitch_dps:.1}");
+        assert!((yaw_dps - 300.0).abs() < 15.0, "yaw expected ~300 d/s, got {yaw_dps:.1}");
     }
 }

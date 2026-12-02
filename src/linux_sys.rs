@@ -95,6 +95,16 @@ pub const ABS_MAX: usize = 0x3f;
 
 // Common evdev KEY codes (keyboard + gamepad buttons)
 pub const KEY_ESC: u16 = 1;
+pub const KEY_1: u16 = 2;
+pub const KEY_2: u16 = 3;
+pub const KEY_3: u16 = 4;
+pub const KEY_4: u16 = 5;
+pub const KEY_5: u16 = 6;
+pub const KEY_6: u16 = 7;
+pub const KEY_7: u16 = 8;
+pub const KEY_8: u16 = 9;
+pub const KEY_9: u16 = 10;
+pub const KEY_0: u16 = 11;
 pub const KEY_W: u16 = 17;
 pub const KEY_E: u16 = 18;
 pub const KEY_R: u16 = 19;
@@ -119,6 +129,18 @@ pub const KEY_DOT: u16 = 52;
 pub const KEY_SLASH: u16 = 53;
 pub const KEY_ENTER: u16 = 28;
 pub const KEY_SPACE: u16 = 57;
+pub const KEY_KP7: u16 = 71;
+pub const KEY_KP8: u16 = 72;
+pub const KEY_KP9: u16 = 73;
+pub const KEY_KP4: u16 = 75;
+pub const KEY_KP5: u16 = 76;
+pub const KEY_KP6: u16 = 77;
+pub const KEY_KP1: u16 = 79;
+pub const KEY_KP2: u16 = 80;
+pub const KEY_KP3: u16 = 81;
+pub const KEY_KP0: u16 = 82;
+pub const KEY_KPDOT: u16 = 83;
+pub const KEY_KPENTER: u16 = 96;
 pub const KEY_UP: u16 = 103;
 pub const KEY_LEFT: u16 = 105;
 pub const KEY_RIGHT: u16 = 106;
@@ -190,6 +212,11 @@ pub const fn eviocgbit(ev: u32, len: usize) -> u64 {
 #[inline]
 pub const fn eviocgabs(abs: u32) -> u64 {
     (2u64 << 30) | (24u64 << 16) | ((b'E' as u64) << 8) | (0x40 + abs as u64)
+}
+
+#[inline]
+pub const fn eviocsabs(abs: u32) -> u64 {
+    (1u64 << 30) | (24u64 << 16) | ((b'E' as u64) << 8) | (0xc0 + abs as u64)
 }
 
 #[inline]

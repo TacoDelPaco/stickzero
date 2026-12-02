@@ -46,6 +46,7 @@ ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*TBS*"
 ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*Joystick*", GROUP="input", MODE="0660", TAG+="uaccess"
 ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*Gamepad*", GROUP="input", MODE="0660", TAG+="uaccess"
 ACTION=="add|change", SUBSYSTEM=="hidraw", KERNELS=="0005:*", GROUP="input", MODE="0660", TAG+="uaccess"
+ACTION=="add|change", SUBSYSTEM=="hidraw", ENV{ID_INPUT_JOYSTICK}=="1", GROUP="input", MODE="0660", TAG+="uaccess"
 ACTION=="add|change", SUBSYSTEM=="hidraw", KERNELS=="0003:*", ATTRS{name}=="*EdgeTX*", GROUP="input", MODE="0660", TAG+="uaccess"
 ACTION=="add|change", SUBSYSTEM=="hidraw", KERNELS=="0003:*", ATTRS{name}=="*OpenTX*", GROUP="input", MODE="0660", TAG+="uaccess"
 ACTION=="add|change", SUBSYSTEM=="hidraw", KERNELS=="0003:*", ATTRS{name}=="*RadioMaster*", GROUP="input", MODE="0660", TAG+="uaccess"
@@ -86,9 +87,9 @@ if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/stickzero.conf >/dev/null 2>&1 || true
 fi
 
-# 3. Tune BlueZ [LE] defaults AND already-paired BLE HID controller [ConnectionParameters]
-#    to 7.5-8.75ms (Min=6, Max=7, Latency=0, Timeout=600) — matches ExpressLRS ESP32-BLE-Gamepad
-#    and ensures 114-133 Hz drain rate so 100Hz Full never outruns the BLE connection interval.
+# 3. Lock BlueZ [LE] defaults AND already-paired BLE HID controller [ConnectionParameters]
+#    to the strict 7.50ms BLE floor (Min=6, Max=6, Latency=0, Timeout=600) + FastConnectable
+#    so Raspberry Pi CM0 drains BLE HID notifications at 133 Hz with zero slave-latency queuing.
 if command -v awk >/dev/null 2>&1; then
     BT_TMPDIR="$(mktemp -d /tmp/stickzero-bt.XXXXXX)"
     BT_CHANGED=0
@@ -96,23 +97,40 @@ if command -v awk >/dev/null 2>&1; then
     BT_CONF="/etc/bluetooth/main.conf"
     if [ -f "$BT_CONF" ]; then
         awk '
+        function flush_gen() {
+            if (!s_fc) print "FastConnectable = true"
+        }
         function flush_le() {
             if (!s_min) print "MinConnectionInterval=6"
-            if (!s_max) print "MaxConnectionInterval=7"
+            if (!s_max) print "MaxConnectionInterval=6"
             if (!s_lat) print "ConnectionLatency=0"
             if (!s_sup) print "ConnectionSupervisionTimeout=600"
         }
-        BEGIN { in_le = 0; saw_le = 0; s_min = 0; s_max = 0; s_lat = 0; s_sup = 0 }
+        BEGIN {
+            in_gen = 0; saw_gen = 0; s_fc = 0
+            in_le = 0; saw_le = 0; s_min = 0; s_max = 0; s_lat = 0; s_sup = 0
+        }
         /^\[.*\]/ {
+            if (in_gen) {
+                flush_gen()
+                in_gen = 0
+            }
             if (in_le) {
                 flush_le()
                 in_le = 0
             }
-            if ($0 ~ /^\[LE\][[:space:]]*$/) {
+            if ($0 ~ /^\[General\][[:space:]]*$/) {
+                in_gen = 1
+                saw_gen = 1
+            } else if ($0 ~ /^\[LE\][[:space:]]*$/) {
                 in_le = 1
                 saw_le = 1
             }
             print
+            next
+        }
+        in_gen && /^[[:space:]]*#?[[:space:]]*FastConnectable[[:space:]]*=/ {
+            if (!s_fc) { print "FastConnectable = true"; s_fc = 1 }
             next
         }
         in_le && /^[[:space:]]*#?[[:space:]]*MinConnectionInterval[[:space:]]*=/ {
@@ -120,7 +138,7 @@ if command -v awk >/dev/null 2>&1; then
             next
         }
         in_le && /^[[:space:]]*#?[[:space:]]*MaxConnectionInterval[[:space:]]*=/ {
-            if (!s_max) { print "MaxConnectionInterval=7"; s_max = 1 }
+            if (!s_max) { print "MaxConnectionInterval=6"; s_max = 1 }
             next
         }
         in_le && /^[[:space:]]*#?[[:space:]]*ConnectionLatency[[:space:]]*=/ {
@@ -133,6 +151,13 @@ if command -v awk >/dev/null 2>&1; then
         }
         { print }
         END {
+            if (in_gen) {
+                flush_gen()
+            } else if (!saw_gen) {
+                print ""
+                print "[General]"
+                flush_gen()
+            }
             if (in_le) {
                 flush_le()
             } else if (!saw_le) {
@@ -153,14 +178,14 @@ if command -v awk >/dev/null 2>&1; then
     INFO_IDX=0
     for INFO_FILE in /var/lib/bluetooth/*/*/info; do
         [ -f "$INFO_FILE" ] || continue
-        if grep -Eiq '(00001812-0000-1000-8000-00805f9b34fb|^AddressType=)' "$INFO_FILE" \
-           && grep -Eiq '(^Appearance=0x03c[34]|^Name=.*(ELRS|ExpressLRS|Joystick|Gamepad|Controller|Xbox|8BitDo|RadioMaster|EdgeTX|Jumper|FrSky|BetaFPV|TBS))' "$INFO_FILE"; then
+        if grep -Eiq '(00001812-0000-1000-8000-00805f9b34fb|^Appearance=0x03c[34]|^Name=.*(ELRS|ExpressLRS|Joystick|Gamepad|Controller|Xbox|8BitDo|RadioMaster|EdgeTX|Jumper|FrSky|BetaFPV|TBS))' "$INFO_FILE" \
+           && ! grep -Eiq '(^Appearance=0x03c[12]|^Name=.*(Mouse|Keyboard|Trackpad|Audio|Speaker|Headphone|AirPod|Buds))' "$INFO_FILE"; then
             INFO_IDX=$((INFO_IDX + 1))
             STAGE_INFO="$BT_TMPDIR/info_${INFO_IDX}"
             awk '
             function flush_cp() {
                 if (!s_min) print "MinInterval=6"
-                if (!s_max) print "MaxInterval=7"
+                if (!s_max) print "MaxInterval=6"
                 if (!s_lat) print "Latency=0"
                 if (!s_sup) print "Timeout=600"
             }
@@ -182,7 +207,7 @@ if command -v awk >/dev/null 2>&1; then
                 next
             }
             in_cp && /^[[:space:]]*MaxInterval[[:space:]]*=/ {
-                if (!s_max) { print "MaxInterval=7"; s_max = 1 }
+                if (!s_max) { print "MaxInterval=6"; s_max = 1 }
                 next
             }
             in_cp && /^[[:space:]]*Latency[[:space:]]*=/ {

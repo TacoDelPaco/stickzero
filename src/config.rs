@@ -62,41 +62,49 @@ impl QuadClass {
         }
     }
 
+    /// True for ducted tinywhoops whose prop shrouds add strong edgewise bluff drag and cornering bite.
+    #[inline]
+    pub const fn is_ducted(self) -> bool {
+        matches!(self, Self::Air75II | Self::Meteor75ProII | Self::Whoop65)
+    }
+
     pub fn params(self) -> QuadParams {
         match self {
             // BetaFPV Air75 II Freestyle 75mm (~21g dry + 13.5g Lava580 = 35g AUW, or 37g w/ Lava680)
+            // 0802SE 23000KV + 40mm props: ~155g static thrust (~4.4:1 TWR on 580mAh, ~4.2:1 on 680mAh)
             Self::Air75II => QuadParams {
-                thrust_g: 125,
-                air_drag: 29,     // 0.29
-                rotor_grip: 34,   // 0.34
-                motor_lag_ms: 15, // 15 ms
-                thr_mid: 38,      // 0.38
+                thrust_g: 155,
+                air_drag: 46,     // 0.46 ducted tinywhoop bluff drag
+                rotor_grip: 58,   // 0.58 shrouded duct cornering bite
+                motor_lag_ms: 12, // 12 ms crisp 23000KV response
+                thr_mid: 32,      // 0.32
                 idle_accel: 0.22,
                 dry_mass_g: 21.0,
                 ref_batt_g: 13.5,
                 mah: 450.0,
                 full_amp: 15.5,
             },
-            // BetaFPV Meteor75 Pro II 75mm (~31g dry + 13.5g Lava580 = 45g AUW, 45mm props)
+            // BetaFPV Meteor75 Pro II 75mm (~31g dry + 13.5g Lava580 = 45g AUW, 45mm 3-blade props)
+            // 1102 22000KV + 45mm props: ~205g static thrust (~4.6:1 TWR on 580mAh, ~4.4:1 on 680mAh)
             Self::Meteor75ProII => QuadParams {
-                thrust_g: 155,
-                air_drag: 26,     // 0.26
-                rotor_grip: 38,   // 0.38
-                motor_lag_ms: 17, // 17 ms
-                thr_mid: 38,      // 0.38
+                thrust_g: 205,
+                air_drag: 44,     // 0.44
+                rotor_grip: 62,   // 0.62 45mm tri-blade + duct cornering bite
+                motor_lag_ms: 14, // 14 ms
+                thr_mid: 32,      // 0.32
                 idle_accel: 0.22,
                 dry_mass_g: 31.0,
                 ref_batt_g: 13.5,
                 mah: 550.0,
                 full_amp: 17.5,
             },
-            // 65mm Indoor Whoop (~18g dry + 8.5g 300mAh = 27g AUW)
+            // 65mm Indoor Whoop (~18g dry + 8.5g 300mAh = 27g AUW, 0702 27000KV + 31mm props)
             Self::Whoop65 => QuadParams {
-                thrust_g: 90,
-                air_drag: 38,     // 0.38
-                rotor_grip: 42,   // 0.42
-                motor_lag_ms: 21, // 21 ms
-                thr_mid: 40,      // 0.40
+                thrust_g: 115,
+                air_drag: 52,     // 0.52 tight indoor duct drag
+                rotor_grip: 66,   // 0.66 ultra-tight indoor cornering
+                motor_lag_ms: 14, // 14 ms
+                thr_mid: 34,      // 0.34
                 idle_accel: 0.18,
                 dry_mass_g: 18.0,
                 ref_batt_g: 8.5,
@@ -213,8 +221,8 @@ impl BatteryPack {
     /// Returns (capacity_mah, mass_g, sag_factor) where lower sag_factor = higher C-rating.
     pub fn specs(self, quad: &QuadParams) -> (f32, f32, f32) {
         match self {
-            Self::LavaII580 => (580.0, 13.5, 0.24),
-            Self::LavaII680 => (680.0, 16.2, 0.22),
+            Self::LavaII580 => (580.0, 13.5, 0.22),
+            Self::LavaII680 => (680.0, 15.5, 0.20),
             Self::Stock => (quad.mah, quad.ref_batt_g, 0.34),
             Self::Off => (quad.mah, quad.ref_batt_g, 0.0),
         }
@@ -287,6 +295,164 @@ impl FlightMode {
     }
 }
 
+/// Betaflight Actual rates for a single rotation axis (Roll, Pitch, or Yaw).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AxisRates {
+    /// Center sensitivity in deg/s (10..=500)
+    pub center: u16,
+    /// Maximum stick rate in deg/s (100..=1500)
+    pub max: u16,
+    /// Expo percentage (0..=100 -> 0.00..=1.00)
+    pub expo: u8,
+}
+
+impl AxisRates {
+    pub const CENTER_MIN: u16 = 10;
+    pub const CENTER_MAX: u16 = 500;
+    pub const MAX_MIN: u16 = 100;
+    pub const MAX_MAX: u16 = 1500;
+    pub const EXPO_MIN: u8 = 0;
+    pub const EXPO_MAX: u8 = 100;
+
+    #[inline]
+    pub const fn new(center: u16, max: u16, expo: u8) -> Self {
+        Self { center, max, expo }
+    }
+
+    /// Return `(center_deg_s, max_deg_s, expo_0_to_1)` for Betaflight Actual rate evaluation.
+    #[inline]
+    pub fn as_f32(self) -> (f32, f32, f32) {
+        (
+            self.center as f32,
+            self.max.max(self.center) as f32,
+            (self.expo as f32) / 100.0,
+        )
+    }
+
+    /// Step a rate field cleanly by +-10 within valid bounds.
+    pub fn step_field_10(&mut self, field: RateField, increase: bool) {
+        match field {
+            RateField::Center => {
+                self.center = if increase {
+                    self.center.saturating_add(10).min(Self::CENTER_MAX)
+                } else {
+                    self.center.saturating_sub(10).max(Self::CENTER_MIN)
+                };
+                if self.max < self.center {
+                    self.max = self.center.max(Self::MAX_MIN);
+                }
+            }
+            RateField::Max => {
+                self.max = if increase {
+                    self.max.saturating_add(10).min(Self::MAX_MAX)
+                } else {
+                    self.max.saturating_sub(10).max(Self::MAX_MIN)
+                };
+                if self.center > self.max {
+                    self.center = self.max.min(Self::CENTER_MAX);
+                }
+            }
+            RateField::Expo => {
+                self.expo = if increase {
+                    self.expo.saturating_add(10).min(Self::EXPO_MAX)
+                } else {
+                    self.expo.saturating_sub(10).max(Self::EXPO_MIN)
+                };
+            }
+        }
+    }
+
+    /// Parse a manually typed numeric string and apply it to `field`.
+    /// For `Expo`, accepts both percentages (`25` -> 25%) and Betaflight decimals (`0.25` / `.25` -> 25%).
+    pub fn parse_and_set_field(&mut self, field: RateField, raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        match field {
+            RateField::Center => {
+                let Ok(v) = s.parse::<f32>() else { return false };
+                let clamped = (v.round() as i32).clamp(Self::CENTER_MIN as i32, Self::CENTER_MAX as i32) as u16;
+                self.center = clamped;
+                if self.max < self.center {
+                    self.max = self.center.max(Self::MAX_MIN);
+                }
+                true
+            }
+            RateField::Max => {
+                let Ok(v) = s.parse::<f32>() else { return false };
+                let clamped = (v.round() as i32).clamp(Self::MAX_MIN as i32, Self::MAX_MAX as i32) as u16;
+                self.max = clamped;
+                if self.center > self.max {
+                    self.center = self.max.min(Self::CENTER_MAX);
+                }
+                true
+            }
+            RateField::Expo => {
+                let Ok(v) = s.parse::<f32>() else { return false };
+                let pct = if s.contains('.') && v <= 1.0 {
+                    (v * 100.0).round() as i32
+                } else {
+                    v.round() as i32
+                };
+                self.expo = pct.clamp(Self::EXPO_MIN as i32, Self::EXPO_MAX as i32) as u8;
+                true
+            }
+        }
+    }
+}
+
+/// Axis sub-tabs inside the Settings -> Rates sub-menu.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RateAxisTab {
+    All,
+    Roll,
+    Pitch,
+    Yaw,
+}
+
+impl RateAxisTab {
+    pub const ALL: [RateAxisTab; 4] = [
+        RateAxisTab::All,
+        RateAxisTab::Roll,
+        RateAxisTab::Pitch,
+        RateAxisTab::Yaw,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Roll => 1,
+            Self::Pitch => 2,
+            Self::Yaw => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Roll => "ROLL",
+            Self::Pitch => "PITCH",
+            Self::Yaw => "YAW",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RateField {
+    Center,
+    Max,
+    Expo,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RatesPreset {
     Soft,
@@ -321,13 +487,24 @@ impl RatesPreset {
         }
     }
 
-    /// Betaflight Actual rate presets: (center_sens deg/s, max_rate deg/s, expo %)
-    pub fn defaults(self) -> (u16, u16, u8) {
+    /// Betaflight Actual rate presets: `(roll, pitch, yaw)` — all clean multiples of 10.
+    pub fn axis_defaults(self) -> (AxisRates, AxisRates, AxisRates) {
         match self {
-            Self::Soft => (100, 480, 20),
-            Self::Normal => (160, 640, 45),
-            Self::Fast => (220, 860, 55),
-            Self::Custom => (100, 480, 20),
+            Self::Soft | Self::Custom => (
+                AxisRates::new(100, 480, 20),
+                AxisRates::new(100, 480, 20),
+                AxisRates::new(90, 400, 20),
+            ),
+            Self::Normal => (
+                AxisRates::new(160, 640, 40),
+                AxisRates::new(160, 640, 40),
+                AxisRates::new(140, 520, 40),
+            ),
+            Self::Fast => (
+                AxisRates::new(220, 860, 50),
+                AxisRates::new(220, 860, 50),
+                AxisRates::new(190, 700, 50),
+            ),
         }
     }
 }
@@ -803,9 +980,9 @@ pub struct Config {
 
     pub flight_mode: FlightMode,
     pub rates: RatesPreset,
-    pub rate_center: u16,
-    pub rate_max: u16,
-    pub rate_expo: u8,
+    pub roll_rates: AxisRates,
+    pub pitch_rates: AxisRates,
+    pub yaw_rates: AxisRates,
     pub camera_tilt_deg: u8,
     pub theme: VisualTheme,
     pub render_style: RenderStyle,
@@ -841,22 +1018,23 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        let (roll_rates, pitch_rates, yaw_rates) = RatesPreset::Soft.axis_defaults();
         Self {
             quad: QuadClass::Air75II,
             battery_pack: BatteryPack::LavaII580,
             prop_wash: PropWashLevel::Stock,
             weight_g: 35,
-            thrust_g: 125,
-            air_drag: 29,
-            rotor_grip: 34,
-            motor_lag_ms: 15,
-            thr_mid: 38,
+            thrust_g: 155,
+            air_drag: 46,
+            rotor_grip: 58,
+            motor_lag_ms: 12,
+            thr_mid: 32,
             thr_expo: 25,
             flight_mode: FlightMode::Acro,
             rates: RatesPreset::Soft,
-            rate_center: 100,
-            rate_max: 480,
-            rate_expo: 20,
+            roll_rates,
+            pitch_rates,
+            yaw_rates,
             camera_tilt_deg: 25,
             theme: VisualTheme::Summer,
             render_style: RenderStyle::CelShaded,
@@ -932,20 +1110,122 @@ impl Config {
         (self.thrust_g as f32) / (self.weight_g as f32).max(15.0)
     }
 
-    pub fn apply_rate_preset(&mut self, preset: RatesPreset) {
-        self.rates = preset;
-        let (c, m, e) = preset.defaults();
-        self.rate_center = c;
-        self.rate_max = m;
-        self.rate_expo = e;
+    /// Return the representative `AxisRates` for a Rates sub-tab (`All` displays `roll_rates`).
+    #[inline]
+    pub fn rates_for_tab(&self, tab: RateAxisTab) -> AxisRates {
+        match tab {
+            RateAxisTab::All | RateAxisTab::Roll => self.roll_rates,
+            RateAxisTab::Pitch => self.pitch_rates,
+            RateAxisTab::Yaw => self.yaw_rates,
+        }
     }
 
-    pub fn actual_rates(&self) -> (f32, f32, f32) {
-        (
-            self.rate_center as f32,
-            self.rate_max as f32,
-            (self.rate_expo as f32) / 100.0,
-        )
+    /// True when viewing the `ALL` rates tab and the three axes currently differ on `field`.
+    pub fn rate_field_mixed_on_all(&self, tab: RateAxisTab, field: RateField) -> bool {
+        if tab != RateAxisTab::All {
+            return false;
+        }
+        match field {
+            RateField::Center => {
+                self.roll_rates.center != self.pitch_rates.center
+                    || self.roll_rates.center != self.yaw_rates.center
+            }
+            RateField::Max => {
+                self.roll_rates.max != self.pitch_rates.max
+                    || self.roll_rates.max != self.yaw_rates.max
+            }
+            RateField::Expo => {
+                self.roll_rates.expo != self.pitch_rates.expo
+                    || self.roll_rates.expo != self.yaw_rates.expo
+            }
+        }
+    }
+
+    /// Apply a rate preset to all axes (on `All`) or to a single axis (`Roll`/`Pitch`/`Yaw`).
+    pub fn apply_rate_preset_for(&mut self, tab: RateAxisTab, preset: RatesPreset) {
+        let (r, p, y) = preset.axis_defaults();
+        match tab {
+            RateAxisTab::All => {
+                self.roll_rates = r;
+                self.pitch_rates = p;
+                self.yaw_rates = y;
+                self.rates = preset;
+            }
+            RateAxisTab::Roll => {
+                self.roll_rates = r;
+                self.refresh_rates_preset_tag();
+            }
+            RateAxisTab::Pitch => {
+                self.pitch_rates = p;
+                self.refresh_rates_preset_tag();
+            }
+            RateAxisTab::Yaw => {
+                self.yaw_rates = y;
+                self.refresh_rates_preset_tag();
+            }
+        }
+    }
+
+    /// Adjust `field` by +-10 on the chosen axis tab (`All` steps all three axes independently).
+    pub fn step_rate_10(&mut self, tab: RateAxisTab, field: RateField, increase: bool) {
+        match tab {
+            RateAxisTab::All => {
+                self.roll_rates.step_field_10(field, increase);
+                self.pitch_rates.step_field_10(field, increase);
+                self.yaw_rates.step_field_10(field, increase);
+            }
+            RateAxisTab::Roll => self.roll_rates.step_field_10(field, increase),
+            RateAxisTab::Pitch => self.pitch_rates.step_field_10(field, increase),
+            RateAxisTab::Yaw => self.yaw_rates.step_field_10(field, increase),
+        }
+        self.refresh_rates_preset_tag();
+    }
+
+    /// Parse a manually typed number and assign it to `field` on `tab` (`All` sets all three axes).
+    pub fn set_rate_manual(&mut self, tab: RateAxisTab, field: RateField, raw: &str) -> bool {
+        let ok = match tab {
+            RateAxisTab::All => {
+                let mut probe = self.roll_rates;
+                if probe.parse_and_set_field(field, raw) {
+                    self.roll_rates.parse_and_set_field(field, raw);
+                    self.pitch_rates.parse_and_set_field(field, raw);
+                    self.yaw_rates.parse_and_set_field(field, raw);
+                    true
+                } else {
+                    false
+                }
+            }
+            RateAxisTab::Roll => self.roll_rates.parse_and_set_field(field, raw),
+            RateAxisTab::Pitch => self.pitch_rates.parse_and_set_field(field, raw),
+            RateAxisTab::Yaw => self.yaw_rates.parse_and_set_field(field, raw),
+        };
+        if ok {
+            self.refresh_rates_preset_tag();
+        }
+        ok
+    }
+
+    fn refresh_rates_preset_tag(&mut self) {
+        for preset in [RatesPreset::Soft, RatesPreset::Normal, RatesPreset::Fast] {
+            let (r, p, y) = preset.axis_defaults();
+            if self.roll_rates == r && self.pitch_rates == p && self.yaw_rates == y {
+                self.rates = preset;
+                return;
+            }
+        }
+        self.rates = RatesPreset::Custom;
+    }
+
+    /// Compact summary string of current rates for the Main Menu Settings preview card.
+    pub fn rates_summary(&self) -> String {
+        if self.roll_rates == self.pitch_rates && self.rates != RatesPreset::Custom {
+            format!("{} {}/{}", self.rates.name(), self.roll_rates.center, self.roll_rates.max)
+        } else {
+            format!(
+                "R:{} P:{} Y:{}",
+                self.roll_rates.max, self.pitch_rates.max, self.yaw_rates.max
+            )
+        }
     }
 
     fn config_path() -> PathBuf {
@@ -954,11 +1234,16 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let mut cfg = Self::default();
         let path = Self::config_path();
         let Ok(text) = fs::read_to_string(&path) else {
-            return cfg;
+            return Self::default();
         };
+        Self::parse_from_str(&text)
+    }
+
+    pub fn parse_from_str(text: &str) -> Self {
+        let mut cfg = Self::default();
+        let mut tuning_ver: u8 = 1;
         let mut custom_weight: Option<u16> = None;
         let mut custom_thrust: Option<u16> = None;
         let mut custom_drag: Option<u8> = None;
@@ -966,11 +1251,26 @@ impl Config {
         let mut custom_lag: Option<u8> = None;
         let mut custom_mid: Option<u8> = None;
 
+        let mut legacy_center: Option<u16> = None;
+        let mut legacy_max: Option<u16> = None;
+        let mut legacy_expo: Option<u8> = None;
+
+        let mut roll_c: Option<u16> = None;
+        let mut roll_m: Option<u16> = None;
+        let mut roll_e: Option<u8> = None;
+        let mut pitch_c: Option<u16> = None;
+        let mut pitch_m: Option<u16> = None;
+        let mut pitch_e: Option<u8> = None;
+        let mut yaw_c: Option<u16> = None;
+        let mut yaw_m: Option<u16> = None;
+        let mut yaw_e: Option<u8> = None;
+
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let k = k.trim();
             let v = v.trim();
             match k {
+                "tuning_ver" => if let Ok(n) = v.parse::<u8>() { tuning_ver = n; },
                 "quad" => cfg.quad = match v {
                     "air75ii" => QuadClass::Air75II,
                     "meteor75proii" | "meteor85proii" => QuadClass::Meteor75ProII,
@@ -1011,9 +1311,24 @@ impl Config {
                     "custom" => RatesPreset::Custom,
                     _ => RatesPreset::Soft,
                 },
-                "rate_center" => if let Ok(n) = v.parse::<u16>() { cfg.rate_center = n.clamp(50, 400); },
-                "rate_max" => if let Ok(n) = v.parse::<u16>() { cfg.rate_max = n.clamp(300, 1200); },
-                "rate_expo" => if let Ok(n) = v.parse::<u8>() { cfg.rate_expo = n.clamp(0, 90); },
+                "rate_center" => if let Ok(n) = v.parse::<u16>() {
+                    legacy_center = Some(n.clamp(AxisRates::CENTER_MIN, AxisRates::CENTER_MAX));
+                },
+                "rate_max" => if let Ok(n) = v.parse::<u16>() {
+                    legacy_max = Some(n.clamp(AxisRates::MAX_MIN, AxisRates::MAX_MAX));
+                },
+                "rate_expo" => if let Ok(n) = v.parse::<u8>() {
+                    legacy_expo = Some(n.clamp(AxisRates::EXPO_MIN, AxisRates::EXPO_MAX));
+                },
+                "roll_center" => if let Ok(n) = v.parse::<u16>() { roll_c = Some(n.clamp(AxisRates::CENTER_MIN, AxisRates::CENTER_MAX)); },
+                "roll_max" => if let Ok(n) = v.parse::<u16>() { roll_m = Some(n.clamp(AxisRates::MAX_MIN, AxisRates::MAX_MAX)); },
+                "roll_expo" => if let Ok(n) = v.parse::<u8>() { roll_e = Some(n.clamp(AxisRates::EXPO_MIN, AxisRates::EXPO_MAX)); },
+                "pitch_center" => if let Ok(n) = v.parse::<u16>() { pitch_c = Some(n.clamp(AxisRates::CENTER_MIN, AxisRates::CENTER_MAX)); },
+                "pitch_max" => if let Ok(n) = v.parse::<u16>() { pitch_m = Some(n.clamp(AxisRates::MAX_MIN, AxisRates::MAX_MAX)); },
+                "pitch_expo" => if let Ok(n) = v.parse::<u8>() { pitch_e = Some(n.clamp(AxisRates::EXPO_MIN, AxisRates::EXPO_MAX)); },
+                "yaw_center" => if let Ok(n) = v.parse::<u16>() { yaw_c = Some(n.clamp(AxisRates::CENTER_MIN, AxisRates::CENTER_MAX)); },
+                "yaw_max" => if let Ok(n) = v.parse::<u16>() { yaw_m = Some(n.clamp(AxisRates::MAX_MIN, AxisRates::MAX_MAX)); },
+                "yaw_expo" => if let Ok(n) = v.parse::<u8>() { yaw_e = Some(n.clamp(AxisRates::EXPO_MIN, AxisRates::EXPO_MAX)); },
                 "camera_tilt" => if let Ok(d) = v.parse::<u8>() { cfg.camera_tilt_deg = d.clamp(0, 55); },
                 "theme" => cfg.theme = match v {
                     "evening" => VisualTheme::Evening,
@@ -1065,24 +1380,77 @@ impl Config {
             }
         }
 
-        // Initialize baseline real-unit specs from the loaded quad & battery pack, then apply any saved custom values
+        // Resolve per-axis rates: start from preset defaults, apply legacy shared keys if present,
+        // then apply independent roll/pitch/yaw keys.
+        let (dr, dp, dy) = cfg.rates.axis_defaults();
+        cfg.roll_rates = dr;
+        cfg.pitch_rates = dp;
+        cfg.yaw_rates = dy;
+        let has_per_axis = roll_c.is_some()
+            || roll_m.is_some()
+            || roll_e.is_some()
+            || pitch_c.is_some()
+            || pitch_m.is_some()
+            || pitch_e.is_some()
+            || yaw_c.is_some()
+            || yaw_m.is_some()
+            || yaw_e.is_some();
+        if !has_per_axis && (legacy_center.is_some() || legacy_max.is_some() || legacy_expo.is_some()) {
+            let c = legacy_center.unwrap_or(dr.center);
+            let m = legacy_max.unwrap_or(dr.max).max(c);
+            let e = legacy_expo.unwrap_or(dr.expo);
+            cfg.roll_rates = AxisRates::new(c, m, e);
+            cfg.pitch_rates = AxisRates::new(c, m, e);
+            // Preserve prior ~0.85x/0.82x yaw feel rounded to clean 10s when migrating legacy single-rate configs
+            let yc = (((c as f32 * 0.85) / 10.0).round() as u16 * 10)
+                .clamp(AxisRates::CENTER_MIN, AxisRates::CENTER_MAX);
+            let ym = (((m as f32 * 0.82) / 10.0).round() as u16 * 10)
+                .clamp(AxisRates::MAX_MIN, AxisRates::MAX_MAX)
+                .max(yc);
+            cfg.yaw_rates = AxisRates::new(yc, ym, e);
+        } else {
+            if let Some(v) = roll_c { cfg.roll_rates.center = v; }
+            if let Some(v) = roll_m { cfg.roll_rates.max = v.max(cfg.roll_rates.center); }
+            if let Some(v) = roll_e { cfg.roll_rates.expo = v; }
+            if let Some(v) = pitch_c { cfg.pitch_rates.center = v; }
+            if let Some(v) = pitch_m { cfg.pitch_rates.max = v.max(cfg.pitch_rates.center); }
+            if let Some(v) = pitch_e { cfg.pitch_rates.expo = v; }
+            if let Some(v) = yaw_c { cfg.yaw_rates.center = v; }
+            if let Some(v) = yaw_m { cfg.yaw_rates.max = v.max(cfg.yaw_rates.center); }
+            if let Some(v) = yaw_e { cfg.yaw_rates.expo = v; }
+        }
+        cfg.refresh_rates_preset_tag();
+
+        // Initialize baseline real-unit specs from the loaded quad & battery pack, then apply saved custom values.
+        // Migrate untouched v1 stock tinywhoop values to the v2 crisp ducted tinywhoop baseline automatically.
         let saved_expo = cfg.thr_expo;
         cfg.reset_drone_tuning();
         cfg.thr_expo = saved_expo;
-        if let Some(w) = custom_weight { cfg.weight_g = w; }
-        if let Some(t) = custom_thrust { cfg.thrust_g = t; }
-        if let Some(d) = custom_drag { cfg.air_drag = d; }
-        if let Some(g) = custom_grip { cfg.rotor_grip = g; }
-        if let Some(l) = custom_lag { cfg.motor_lag_ms = l; }
-        if let Some(m) = custom_mid { cfg.thr_mid = m; }
+        let is_legacy_stock_whoop = tuning_ver < 2
+            && match cfg.quad {
+                QuadClass::Air75II => {
+                    custom_thrust == Some(125) && custom_drag == Some(29) && custom_grip == Some(34)
+                }
+                QuadClass::Meteor75ProII => {
+                    custom_thrust == Some(155) && custom_drag == Some(26) && custom_grip == Some(38)
+                }
+                QuadClass::Whoop65 => {
+                    custom_thrust == Some(90) && custom_drag == Some(38) && custom_grip == Some(42)
+                }
+                _ => false,
+            };
+        if !is_legacy_stock_whoop {
+            if let Some(w) = custom_weight { cfg.weight_g = w; }
+            if let Some(t) = custom_thrust { cfg.thrust_g = t; }
+            if let Some(d) = custom_drag { cfg.air_drag = d; }
+            if let Some(g) = custom_grip { cfg.rotor_grip = g; }
+            if let Some(l) = custom_lag { cfg.motor_lag_ms = l; }
+            if let Some(m) = custom_mid { cfg.thr_mid = m; }
+        }
         cfg
     }
 
-    pub fn save(&self) {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+    pub fn serialize_to_string(&self) -> String {
         let quad = match self.quad {
             QuadClass::Air75II => "air75ii",
             QuadClass::Meteor75ProII => "meteor75proii",
@@ -1145,8 +1513,8 @@ impl Config {
             ThrottleMode::GamepadCenter => "pad",
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
-        let out = format!(
-            "quad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
+        format!(
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1154,9 +1522,18 @@ impl Config {
             self.motor_lag_ms,
             self.thr_mid,
             self.thr_expo,
-            self.rate_center,
-            self.rate_max,
-            self.rate_expo,
+            self.roll_rates.center,
+            self.roll_rates.max,
+            self.roll_rates.expo,
+            self.roll_rates.center,
+            self.roll_rates.max,
+            self.roll_rates.expo,
+            self.pitch_rates.center,
+            self.pitch_rates.max,
+            self.pitch_rates.expo,
+            self.yaw_rates.center,
+            self.yaw_rates.max,
+            self.yaw_rates.expo,
             self.camera_tilt_deg,
             self.detail_high as u8,
             self.sky_detail as u8,
@@ -1181,8 +1558,15 @@ impl Config {
             self.best_laps_ms[1],
             self.best_laps_ms[2],
             self.best_laps_ms[3],
-        );
-        let _ = fs::write(path, out);
+        )
+    }
+
+    pub fn save(&self) {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, self.serialize_to_string());
     }
 }
 
@@ -1253,5 +1637,49 @@ mod tests {
         assert_eq!(HdmiLcdBacklight::parse(b.serialize()), HdmiLcdBacklight::KeepOn);
         assert_eq!(b.next(), HdmiLcdBacklight::Dim);
         assert_eq!(b.prev(), HdmiLcdBacklight::Off);
+    }
+
+    #[test]
+    fn test_independent_axis_rates_step_10_manual_entry_and_persistence() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.roll_rates, AxisRates::new(100, 480, 20));
+        assert_eq!(cfg.pitch_rates, AxisRates::new(100, 480, 20));
+        assert_eq!(cfg.yaw_rates, AxisRates::new(90, 400, 20));
+
+        // Step Roll independently by +10 across all three fields
+        cfg.step_rate_10(RateAxisTab::Roll, RateField::Center, true);
+        cfg.step_rate_10(RateAxisTab::Roll, RateField::Max, true);
+        cfg.step_rate_10(RateAxisTab::Roll, RateField::Expo, true);
+        assert_eq!(cfg.roll_rates, AxisRates::new(110, 490, 30));
+        assert_eq!(cfg.pitch_rates, AxisRates::new(100, 480, 20));
+        assert_eq!(cfg.yaw_rates, AxisRates::new(90, 400, 20));
+        assert_eq!(cfg.rates, RatesPreset::Custom);
+        assert!(cfg.rate_field_mixed_on_all(RateAxisTab::All, RateField::Max));
+
+        // Manual entry on Pitch (integer) and Yaw (decimal expo)
+        assert!(cfg.set_rate_manual(RateAxisTab::Pitch, RateField::Center, "135"));
+        assert!(cfg.set_rate_manual(RateAxisTab::Pitch, RateField::Max, "725"));
+        assert!(cfg.set_rate_manual(RateAxisTab::Pitch, RateField::Expo, "35"));
+        assert!(cfg.set_rate_manual(RateAxisTab::Yaw, RateField::Max, "540"));
+        assert!(cfg.set_rate_manual(RateAxisTab::Yaw, RateField::Expo, "0.25"));
+        assert_eq!(cfg.pitch_rates, AxisRates::new(135, 725, 35));
+        assert_eq!(cfg.yaw_rates, AxisRates::new(90, 540, 25));
+
+        // Roundtrip serialize -> parse preserves independent per-axis rates
+        let serialized = cfg.serialize_to_string();
+        let reloaded = Config::parse_from_str(&serialized);
+        assert_eq!(reloaded.roll_rates, cfg.roll_rates);
+        assert_eq!(reloaded.pitch_rates, cfg.pitch_rates);
+        assert_eq!(reloaded.yaw_rates, cfg.yaw_rates);
+
+        // Legacy v1 stock Air75II config auto-migrates to v2 crisp tinywhoop baseline
+        let legacy = "quad=air75ii\nbattery_pack=lava680\nweight_g=37\nthrust_g=125\nair_drag=29\nrotor_grip=34\nrate_center=160\nrate_max=640\nrate_expo=45\n";
+        let migrated = Config::parse_from_str(legacy);
+        assert_eq!(migrated.thrust_g, 155);
+        assert_eq!(migrated.air_drag, 46);
+        assert_eq!(migrated.rotor_grip, 58);
+        assert_eq!(migrated.roll_rates, AxisRates::new(160, 640, 45));
+        assert_eq!(migrated.pitch_rates, AxisRates::new(160, 640, 45));
+        assert_eq!(migrated.yaw_rates.max, 520);
     }
 }

@@ -35,18 +35,29 @@ pub struct AxisCal {
 }
 
 impl AxisCal {
-    /// Returns normalized value in -1.0 ..= +1.0 with 4% center deadzone.
-    pub fn norm(&self) -> f32 {
+    /// Returns normalized value in -1.0 ..= +1.0 with smooth linear rescaling outside `deadzone`.
+    /// Eliminates the hard jump and sluggish center lag caused by unscaled deadbands.
+    #[inline]
+    pub fn norm_with_deadzone(&self, deadzone: f32) -> f32 {
         if !self.present || self.max <= self.min {
             return 0.0;
         }
         let span = (self.max - self.min) as f32;
-        let v = ((self.value - self.min) as f32 / span) * 2.0 - 1.0;
-        let v = clampf(v, -1.0, 1.0);
-        if v.abs() < 0.04 { 0.0 } else { v }
+        let v = clampf(((self.value - self.min) as f32 / span) * 2.0 - 1.0, -1.0, 1.0);
+        let dz = clampf(deadzone, 0.0, 0.25);
+        if dz <= 0.0 {
+            return v;
+        }
+        let av = v.abs();
+        if av <= dz {
+            0.0
+        } else {
+            ((av - dz) / (1.0 - dz)).copysign(v)
+        }
     }
 
-    /// Raw normalized value without deadzone (used for calibration & switch detection).
+    /// Raw normalized value without deadzone (used for calibration, throttle, & switch detection).
+    #[inline]
     pub fn raw_norm(&self) -> f32 {
         if !self.present || self.max <= self.min {
             return 0.0;
@@ -137,12 +148,58 @@ fn resync_device_state(
     }
 }
 
-/// Best-effort one-shot helper to stop lingering BlueZ discovery scans when a Bluetooth
-/// controller connects. On Raspberry Pi CM0 / CardputerZero's shared 2.4 GHz radio, an
-/// active BLE scan left on after pairing periodically stalls BLE HID packets for 100–500 ms.
-fn stop_bt_discovery_async() {
+/// Zero out Linux `evdev` per-axis `fuzz` and `flat` hysteresis filters via `EVIOCSABS`.
+/// Linux `hid-input` defaults `fuzz = (max - min) >> 8`, which applies an exponential moving
+/// average (`input_defuzz_abs_event`) that adds perceptible stick sluggishness whenever raw
+/// `/dev/hidraw*` direct decoding isn't active. Requires `O_RDWR` access on `/dev/input/event*`.
+fn clear_evdev_fuzz(fd: i32, axes: &[AxisCal; ABS_MAX + 1]) -> bool {
+    let mut touched = 0usize;
+    let mut all_ok = true;
+    for code in 0..=ABS_MAX {
+        if !axes[code].present || is_hat_axis(code) {
+            continue;
+        }
+        let mut info = InputAbsInfo::default();
+        if unsafe { ioctl(fd, eviocgabs(code as u32), &mut info) } < 0 {
+            continue;
+        }
+        touched += 1;
+        if info.fuzz != 0 || info.flat != 0 {
+            info.fuzz = 0;
+            info.flat = 0;
+            if unsafe { ioctl(fd, eviocsabs(code as u32), &info) } < 0 {
+                all_ok = false;
+            }
+        }
+    }
+    touched > 0 && all_ok
+}
+
+/// Returns true when the HID device backing `/dev/input/eventN` uses the standard `hid-generic`
+/// driver (meaning its HID Report Descriptor usages map 1-to-1 with Linux `evdev` axes, unlike
+/// custom console drivers such as `hid-playstation` or `hid-nintendo`).
+fn is_hid_generic_event(event_path: &str) -> bool {
+    let Some(event_name) = Path::new(event_path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let drv_link = format!("/sys/class/input/{event_name}/device/device/driver");
+    fs::read_link(&drv_link)
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s == "hid-generic"))
+        .unwrap_or(false)
+}
+
+/// Best-effort one-shot Bluetooth low-latency tuner run off the flight thread when a BT controller
+/// connects:
+/// 1. Stops lingering BlueZ discovery scans (`bluetoothctl scan off`) that stall CYW4343x 2.4 GHz.
+/// 2. Best-effort tightens kernel `hci0` debugfs default LE interval to 7.50 ms (`min=6`, `max=6`,
+///    `latency=0`) when writable.
+/// 3. Best-effort issues `hcitool lecup --handle <H> --min 6 --max 6 --latency 0 --timeout 600` on
+///    any active LE connection handle reported by `hcitool con` so an already-connected BLE radio
+///    drops to 7.50 ms immediately without needing a Bluetooth restart.
+fn tune_bt_link_async() {
     let _ = thread::Builder::new()
-        .name("bt-scan-off".to_string())
+        .name("bt-link-tune".to_string())
         .spawn(|| {
             let _ = Command::new("bluetoothctl")
                 .args(["scan", "off"])
@@ -150,6 +207,44 @@ fn stop_bt_discovery_async() {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+
+            // Write min before max so kernel hci_debugfs range validation (min <= max) succeeds
+            let _ = fs::write("/sys/kernel/debug/bluetooth/hci0/conn_min_interval", "6\n");
+            let _ = fs::write("/sys/kernel/debug/bluetooth/hci0/conn_max_interval", "6\n");
+            let _ = fs::write("/sys/kernel/debug/bluetooth/hci0/conn_latency", "0\n");
+
+            if let Ok(out) = Command::new("hcitool")
+                .arg("con")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if !line.contains("LE") {
+                        continue;
+                    }
+                    let mut parts = line.split_whitespace();
+                    while let Some(tok) = parts.next() {
+                        if tok == "handle" {
+                            if let Some(h) = parts.next() {
+                                if h.chars().all(|c| c.is_ascii_digit()) {
+                                    let _ = Command::new("hcitool")
+                                        .args([
+                                            "lecup", "--handle", h, "--min", "6", "--max", "6",
+                                            "--latency", "0", "--timeout", "600",
+                                        ])
+                                        .stdin(Stdio::null())
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status();
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
         });
 }
 
@@ -160,15 +255,33 @@ pub struct BtLinkStats {
     pub pkt_hz: u16,
     /// Peak active inter-packet gap (ms) during the last window (idle gaps >= 500ms ignored).
     pub max_gap_ms: u16,
-    /// Peak number of reports drained in a single poll() wakeup (1-2 normal; >=4 indicates BLE bursts).
+    /// Peak number of reports drained in a single poll() wakeup (1-2 normal; >=3 indicates BLE bursts).
     pub max_burst: u8,
     /// True when primary stick axes decode directly from zero-fuzz `/dev/hidraw*`.
     pub hidraw_direct: bool,
+    /// True when Linux `evdev` per-axis `fuzz`/`flat` filters are verified zero (`EVIOCSABS`).
+    pub evdev_fuzz_cleared: bool,
+    /// True when running via `/dev/input/js*` joydev fallback.
+    pub is_joydev: bool,
 }
 
 impl BtLinkStats {
+    /// Short active input backend tag for Controller Raw Diagnostics (`RAW` / `EV0` / `EVD` / `JS`).
+    #[inline]
+    pub fn backend_tag(&self) -> &'static str {
+        if self.hidraw_direct {
+            "RAW"
+        } else if self.is_joydev {
+            "JS"
+        } else if self.evdev_fuzz_cleared {
+            "EV0"
+        } else {
+            "EVD"
+        }
+    }
+
     /// True when the transmitter is sending faster than a 7.5-8.75ms BLE link can sustainably drain
-    /// (e.g. ExpressLRS left at 150/250/333/500Hz instead of 100Hz Full or 50Hz).
+    /// (e.g. ExpressLRS left at 150/250/333/500Hz instead of 50Hz or 100Hz Full).
     #[inline]
     pub fn is_rate_too_high(&self) -> bool {
         self.pkt_hz > 130
@@ -177,7 +290,7 @@ impl BtLinkStats {
     /// True when BLE packets are stalling and arriving in queued catch-up bursts.
     #[inline]
     pub fn is_bursty_lag(&self) -> bool {
-        self.max_gap_ms >= 45 && self.max_burst >= 4
+        self.max_gap_ms >= 35 && self.max_burst >= 3
     }
 }
 
@@ -191,7 +304,7 @@ struct BtLinkTracker {
 }
 
 impl BtLinkTracker {
-    fn new(hidraw_direct: bool) -> Self {
+    fn new(hidraw_direct: bool, evdev_fuzz_cleared: bool, is_joydev: bool) -> Self {
         Self {
             window_start: Instant::now(),
             last_pkt: None,
@@ -200,6 +313,8 @@ impl BtLinkTracker {
             win_max_burst: 0,
             published: BtLinkStats {
                 hidraw_direct,
+                evdev_fuzz_cleared,
+                is_joydev,
                 ..BtLinkStats::default()
             },
         }
@@ -270,6 +385,7 @@ struct GamepadLiveState {
 fn gamepad_reader_thread(
     fd: i32,
     mut hidraw: Option<HidrawSidecar>,
+    evdev_fuzz_cleared: bool,
     mut local_axes: [AxisCal; ABS_MAX + 1],
     mut local_keys_down: [u64; MAX_KEY_CODE / 64],
     shared: Arc<Mutex<GamepadLiveState>>,
@@ -282,7 +398,11 @@ fn gamepad_reader_thread(
 
     let mut local_pressed: Vec<u16> = Vec::with_capacity(16);
     let mut dropping = false;
-    let mut tracker = BtLinkTracker::new(hidraw.as_ref().map(|h| h.direct_sticks).unwrap_or(false));
+    let mut tracker = BtLinkTracker::new(
+        hidraw.as_ref().map(|h| h.direct_sticks).unwrap_or(false),
+        evdev_fuzz_cleared,
+        false,
+    );
 
     while !stop.load(Ordering::Relaxed) {
         let mut pfds = [
@@ -481,7 +601,7 @@ fn gamepad_reader_thread(
             }
         }
 
-        let wakeup_pkts = if hidraw.is_some() { hidraw_pkts } else { evdev_pkts };
+        let wakeup_pkts = if hidraw_pkts > 0 { hidraw_pkts } else { evdev_pkts };
         let stats_updated = tracker.record(Instant::now(), wakeup_pkts);
 
         // 3. Publish latest drained snapshot in a single sub-microsecond critical section
@@ -596,7 +716,7 @@ fn joydev_reader_thread(
     let ev_size = std::mem::size_of::<JsEvent>();
     let buf_bytes = ev_buf.len() * ev_size;
     let mut local_pressed: Vec<u16> = Vec::with_capacity(16);
-    let mut tracker = BtLinkTracker::new(false);
+    let mut tracker = BtLinkTracker::new(false, false, true);
 
     while !stop.load(Ordering::Relaxed) {
         let mut pfd = PollFd {
@@ -742,12 +862,18 @@ impl GamepadDevice {
         let clk = CLOCK_MONOTONIC;
         let _ = unsafe { ioctl(fd, eviocsclockid(), &clk) };
 
+        // Clear kernel evdev per-axis fuzz/flat hysteresis filters whenever writable (O_RDWR)
+        // so even controllers without direct hidraw decoding get zero-EMA stick response.
+        let evdev_fuzz_cleared = clear_evdev_fuzz(fd, &axes);
+
         // Probe sibling /dev/hidraw* to:
         // 1. Recover duplicate/dropped HID axes (e.g. ELRS BLE CH8 -> A7+), AND
-        // 2. On Bluetooth RC radios, decode all 8 channels directly from raw BLE packets
-        //    to bypass Linux `hid-input`'s default `(max-min)>>8` fuzz EMA lag filter.
-        let direct_bt_radio = bustype == BUS_BLUETOOTH && kind == ControllerKind::RcRadio;
-        let hidraw = probe_hidraw_sidecar(&path, &axes, direct_bt_radio);
+        // 2. On Bluetooth RC radios and standard `hid-generic` Bluetooth gamepads, decode all
+        //    primary axes directly from raw BLE packets to bypass Linux `hid-input`'s default
+        //    `(max-min)>>8` fuzz EMA filter and measure exact raw packet Hz.
+        let direct_bt_hid = bustype == BUS_BLUETOOTH
+            && (kind == ControllerKind::RcRadio || is_hid_generic_event(&path));
+        let hidraw = probe_hidraw_sidecar(&path, &axes, direct_bt_hid);
         let (recovered_mask, direct_sticks) = if let Some(ref sidecar) = hidraw {
             for ax in &sidecar.axes {
                 if !axes[ax.evdev_code].present {
@@ -768,11 +894,13 @@ impl GamepadDevice {
         resync_device_state(fd, &mut axes, &mut keys_down, recovered_mask);
 
         if bustype == BUS_BLUETOOTH {
-            stop_bt_discovery_async();
+            tune_bt_link_async();
         }
 
         let bt_stats = BtLinkStats {
             hidraw_direct: direct_sticks,
+            evdev_fuzz_cleared,
+            is_joydev: false,
             ..BtLinkStats::default()
         };
 
@@ -791,7 +919,15 @@ impl GamepadDevice {
         let bg_shared = Arc::clone(&shared);
         let bg_stop = Arc::clone(&stop);
         let reader = thread::spawn(move || {
-            gamepad_reader_thread(fd, hidraw, axes, keys_down, bg_shared, bg_stop)
+            gamepad_reader_thread(
+                fd,
+                hidraw,
+                evdev_fuzz_cleared,
+                axes,
+                keys_down,
+                bg_shared,
+                bg_stop,
+            )
         });
 
         Self {
@@ -822,10 +958,13 @@ impl GamepadDevice {
     ) -> Self {
         let keys_down = [0u64; MAX_KEY_CODE / 64];
         if bustype == BUS_BLUETOOTH {
-            stop_bt_discovery_async();
+            tune_bt_link_async();
         }
 
-        let bt_stats = BtLinkStats::default();
+        let bt_stats = BtLinkStats {
+            is_joydev: true,
+            ..BtLinkStats::default()
+        };
         let shared = Arc::new(Mutex::new(GamepadLiveState {
             axes,
             keys_down,
@@ -894,6 +1033,8 @@ pub struct MenuActions {
     pub right: bool,
     pub select: bool,
     pub back: bool,
+    pub backspace: bool,
+    pub typed_char: Option<char>,
     pub tab_prev: bool,
     pub tab_next: bool,
     pub respawn: bool,
@@ -1175,10 +1316,12 @@ impl InputManager {
             };
         }
         let demo_bt_stats = BtLinkStats {
-            pkt_hz: 100,
-            max_gap_ms: 10,
+            pkt_hz: 50,
+            max_gap_ms: 20,
             max_burst: 1,
             hidraw_direct: true,
+            evdev_fuzz_cleared: true,
+            is_joydev: false,
         };
         mgr.gamepad = Some(GamepadDevice {
             shared: Arc::new(Mutex::new(GamepadLiveState {
@@ -1646,7 +1789,7 @@ impl InputManager {
                 }
             }
 
-            let Some(fd) = Self::open_nonblock(&path) else { continue };
+            let Some(fd) = Self::open_controller_nonblock(&path) else { continue };
 
             let mut name_buf = [0u8; 128];
             let r = unsafe { ioctl(fd, eviocgname(name_buf.len()), name_buf.as_mut_ptr()) };
@@ -1904,6 +2047,16 @@ impl InputManager {
         if fd >= 0 { Some(fd) } else { None }
     }
 
+    fn open_controller_nonblock(path: &str) -> Option<i32> {
+        let cpath = CString::new(path).ok()?;
+        let fd = unsafe { open(cpath.as_ptr(), O_RDWR | O_NONBLOCK) };
+        if fd >= 0 {
+            return Some(fd);
+        }
+        let fd = unsafe { open(cpath.as_ptr(), O_RDONLY | O_NONBLOCK) };
+        if fd >= 0 { Some(fd) } else { None }
+    }
+
     fn is_bound_button(cfg: &Config, code: u16) -> bool {
         matches!(cfg.aux_arm, AuxBinding::Button { code: c } if c == code)
             || matches!(cfg.aux_mode, AuxBinding::Button { code: c } if c == code)
@@ -2143,7 +2296,7 @@ impl InputManager {
                 self.kb_r_right = held;
             }
             // Menu / Flight utility keys
-            KEY_ENTER => {
+            KEY_ENTER | KEY_KPENTER => {
                 if pressed { self.pending.select = true; }
             }
             KEY_SPACE => {
@@ -2156,8 +2309,23 @@ impl InputManager {
                 }
             }
             KEY_BACKSPACE => {
-                if pressed { self.pending.back = true; }
+                if pressed {
+                    self.pending.backspace = true;
+                    self.pending.back = true;
+                }
             }
+            // Numeric typing in menus (manual rate entry on CardputerZero / USB keyboard)
+            KEY_0 | KEY_KP0 if pressed && in_menu => self.pending.typed_char = Some('0'),
+            KEY_1 | KEY_KP1 if pressed && in_menu => self.pending.typed_char = Some('1'),
+            KEY_2 | KEY_KP2 if pressed && in_menu => self.pending.typed_char = Some('2'),
+            KEY_3 | KEY_KP3 if pressed && in_menu => self.pending.typed_char = Some('3'),
+            KEY_4 | KEY_KP4 if pressed && in_menu => self.pending.typed_char = Some('4'),
+            KEY_5 | KEY_KP5 if pressed && in_menu => self.pending.typed_char = Some('5'),
+            KEY_6 | KEY_KP6 if pressed && in_menu => self.pending.typed_char = Some('6'),
+            KEY_7 | KEY_KP7 if pressed && in_menu => self.pending.typed_char = Some('7'),
+            KEY_8 | KEY_KP8 if pressed && in_menu => self.pending.typed_char = Some('8'),
+            KEY_9 | KEY_KP9 if pressed && in_menu => self.pending.typed_char = Some('9'),
+            KEY_DOT | KEY_KPDOT if pressed && in_menu => self.pending.typed_char = Some('.'),
             KEY_R => {
                 if pressed { self.pending.respawn = true; }
             }
@@ -2335,9 +2503,21 @@ impl InputManager {
                 || cfg.axis_pit.is_some()
                 || cfg.axis_rol.is_some();
 
-            let read_axis = |opt: Option<u16>, fallback: usize, default_inv: bool, user_inv: bool| -> f32 {
+            let stick_dz = if gp.kind == ControllerKind::RcRadio { 0.005 } else { 0.03 };
+            let thr_dz = match cfg.throttle_mode {
+                ThrottleMode::RcFull => 0.0,
+                ThrottleMode::GamepadCenter => stick_dz,
+            };
+            let swap_mode1 = !manual && cfg.stick_mode == StickMode::Mode1;
+            let (thr_code, thr_dinv, pit_code, pit_dinv) = if swap_mode1 {
+                (auto_codes[2], auto_inv[2], auto_codes[0], auto_inv[0])
+            } else {
+                (auto_codes[0], auto_inv[0], auto_codes[2], auto_inv[2])
+            };
+
+            let read_axis = |opt: Option<u16>, fallback: usize, default_inv: bool, user_inv: bool, dz: f32| -> f32 {
                 let code = opt.map(|c| c as usize).unwrap_or(fallback).min(ABS_MAX);
-                let mut v = gp.axes[code].norm();
+                let mut v = gp.axes[code].norm_with_deadzone(dz);
                 let inv = if manual { user_inv } else { default_inv ^ user_inv };
                 if inv {
                     v = -v;
@@ -2345,14 +2525,10 @@ impl InputManager {
                 v
             };
 
-            let mut raw_thr = read_axis(cfg.axis_thr, auto_codes[0], auto_inv[0], cfg.invert_throttle);
-            let yaw = read_axis(cfg.axis_yaw, auto_codes[1], auto_inv[1], cfg.invert_yaw);
-            let mut pitch = read_axis(cfg.axis_pit, auto_codes[2], auto_inv[2], cfg.invert_pitch);
-            let roll = read_axis(cfg.axis_rol, auto_codes[3], auto_inv[3], cfg.invert_roll);
-
-            if !manual && cfg.stick_mode == StickMode::Mode1 {
-                std::mem::swap(&mut raw_thr, &mut pitch);
-            }
+            let raw_thr = read_axis(cfg.axis_thr, thr_code, thr_dinv, cfg.invert_throttle, thr_dz);
+            let yaw = read_axis(cfg.axis_yaw, auto_codes[1], auto_inv[1], cfg.invert_yaw, stick_dz);
+            let pitch = read_axis(cfg.axis_pit, pit_code, pit_dinv, cfg.invert_pitch, stick_dz);
+            let roll = read_axis(cfg.axis_rol, auto_codes[3], auto_inv[3], cfg.invert_roll, stick_dz);
 
             let throttle = match cfg.throttle_mode {
                 ThrottleMode::RcFull => clampf((raw_thr + 1.0) * 0.5, 0.0, 1.0),
@@ -2641,7 +2817,7 @@ mod tests {
     #[test]
     fn test_bt_link_tracker_detects_flooding_and_burst_lag() {
         let t0 = Instant::now();
-        let mut tr = BtLinkTracker::new(true);
+        let mut tr = BtLinkTracker::new(true, true, false);
         tr.window_start = t0;
 
         // 1. Clean 100 Hz BLE link (1 packet every 10 ms) -> healthy!
@@ -2652,8 +2828,14 @@ mod tests {
         assert_eq!(tr.published.max_gap_ms, 10);
         assert_eq!(tr.published.max_burst, 1);
         assert!(tr.published.hidraw_direct);
+        assert_eq!(tr.published.backend_tag(), "RAW");
         assert!(!tr.published.is_rate_too_high());
         assert!(!tr.published.is_bursty_lag());
+
+        // Backend tags reflect active driver mode accurately
+        assert_eq!(BtLinkStats { evdev_fuzz_cleared: true, ..Default::default() }.backend_tag(), "EV0");
+        assert_eq!(BtLinkStats::default().backend_tag(), "EVD");
+        assert_eq!(BtLinkStats { is_joydev: true, ..Default::default() }.backend_tag(), "JS");
 
         // 2. ExpressLRS left at 250 Hz -> rate_too_high warning fires!
         let t1 = t0 + Duration::from_millis(1000);
@@ -2671,6 +2853,49 @@ mod tests {
         assert!(tr.published.max_gap_ms >= 80);
         assert!(tr.published.max_burst >= 6);
         assert!(tr.published.is_bursty_lag());
+    }
+
+    #[test]
+    fn test_numeric_rate_typing_and_smooth_rc_deadzone() {
+        // 1. Digit, numpad, decimal dot, keypad enter, and backspace decoding in menus
+        let mut mgr = InputManager::new();
+        mgr.gamepad = None;
+        mgr.process_key_event(KEY_6, 1, true);
+        assert_eq!(mgr.take_menu_actions().typed_char, Some('6'));
+        mgr.process_key_event(KEY_KP5, 1, true);
+        assert_eq!(mgr.take_menu_actions().typed_char, Some('5'));
+        mgr.process_key_event(KEY_DOT, 1, true);
+        assert_eq!(mgr.take_menu_actions().typed_char, Some('.'));
+        mgr.process_key_event(KEY_KPENTER, 1, true);
+        assert!(mgr.take_menu_actions().select);
+        mgr.process_key_event(KEY_BACKSPACE, 1, true);
+        let bk = mgr.take_menu_actions();
+        assert!(bk.backspace && bk.back);
+
+        // Digit presses outside menus do not emit typed_char
+        mgr.process_key_event(KEY_5, 1, false);
+        assert_eq!(mgr.take_menu_actions().typed_char, None);
+
+        // 2. Smooth RC gimbal deadzone (0.5%) preserves fine 2% stick micro-movements
+        //    that the old hard 4% deadband used to swallow completely.
+        let ax = AxisCal {
+            present: true,
+            min: 0,
+            max: 2048,
+            value: 1044, // ~+1.95% off center
+        };
+        let rc_val = ax.norm_with_deadzone(0.005);
+        assert!(rc_val > 0.01 && rc_val < 0.02, "expected smooth small deflection, got {rc_val}");
+        assert_eq!(ax.norm_with_deadzone(0.03), 0.0); // Gamepad 3% deadzone still filters drift
+
+        // Full-range RC throttle uses 0.0 deadzone so bottom/mid/top stay strictly linear
+        let thr_mid = AxisCal {
+            present: true,
+            min: 0,
+            max: 2048,
+            value: 1044,
+        };
+        assert!((thr_mid.norm_with_deadzone(0.0) - thr_mid.raw_norm()).abs() < 1e-6);
     }
 
     #[test]

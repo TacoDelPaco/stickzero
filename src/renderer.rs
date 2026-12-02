@@ -3,8 +3,8 @@
 //! authentic Betaflight OSD + post-flight statistics, and CardputerZero 1.9" menus.
 
 use crate::config::{
-    AuxBinding, BatteryPack, Config, DisplayOutput, GameMode, HdmiLcdBacklight, StickOverlay,
-    UiTheme, VisualTheme,
+    AuxBinding, AxisRates, BatteryPack, Config, DisplayOutput, GameMode, HdmiLcdBacklight,
+    RateAxisTab, RateField, StickOverlay, UiTheme, VisualTheme,
 };
 use crate::display::{SCREEN_H, SCREEN_W};
 use crate::font::{glyph, GLYPH_H, GLYPH_W};
@@ -101,7 +101,7 @@ impl SettingsTab {
     pub fn row_count(self) -> usize {
         match self {
             Self::Flight => 4,
-            Self::Rates => 4,
+            Self::Rates => 5,
             Self::Camera => 5,
             Self::System => 8,
         }
@@ -3388,15 +3388,46 @@ impl Renderer {
         self.ui_draw_rect(sp_x - 3, sp_y - 3, 6, 6, ui.tag);
     }
 
-    /// Live Betaflight Actual Rates response curve (`0..100%` stick -> `deg/s`).
-    fn draw_rates_curve(&mut self, x: i32, y: i32, w: i32, h: i32, cfg: &Config, ui: UiColors) {
+    fn rate_axis_color(tab: RateAxisTab, ui: UiColors) -> u16 {
+        match tab {
+            RateAxisTab::All => ui.sel_border,
+            RateAxisTab::Roll => rgb565(255, 105, 130),
+            RateAxisTab::Pitch => rgb565(145, 235, 90),
+            RateAxisTab::Yaw => rgb565(100, 215, 255),
+        }
+    }
+
+    /// Live 3-axis Betaflight Actual Rates response curve (`0..100%` stick -> `deg/s`).
+    fn draw_rates_curve(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        cfg: &Config,
+        rate_axis: RateAxisTab,
+        ui: UiColors,
+    ) {
         self.ui_draw_panel(x, y, w, h, ui.header_bg, ui.muted, 7);
-        self.ui_draw_text(x + 5, y + 4, "ACTUAL CURVE", ui.tag, 1, false);
+        self.ui_draw_text(x + 5, y + 4, "ACTUAL", ui.tag, 1, false);
+
+        // Compact R / P / Y axis color legend in top-right of curve card
+        let legend = [
+            (RateAxisTab::Roll, "R", x + w - 34),
+            (RateAxisTab::Pitch, "P", x + w - 23),
+            (RateAxisTab::Yaw, "Y", x + w - 12),
+        ];
+        for (ax, lbl, lx) in legend {
+            let active = rate_axis == RateAxisTab::All || rate_axis == ax;
+            let col = Self::rate_axis_color(ax, ui);
+            let draw_col = if active { col } else { blend_rgb565(ui.header_bg, col, 3) };
+            self.ui_draw_text(lx, y + 4, lbl, draw_col, 1, false);
+        }
 
         let gx = x + 6;
-        let gy = y + 16;
+        let gy = y + 15;
         let gw = w - 12;
-        let gh = h - 38;
+        let gh = h - 37;
         self.ui_fill_rect(gx, gy, gw, gh, ui.bg);
         self.ui_draw_rect(gx, gy, gw, gh, ui.muted);
 
@@ -3408,30 +3439,65 @@ impl Renderer {
             self.ui_draw_hline(gx + 1, gx + gw - 2, ly, grid_col);
         }
 
-        let (center_sens, max_rate, expo) = cfg.actual_rates();
-        let y_ceil = max_rate.max(600.0);
+        let y_ceil = cfg
+            .roll_rates
+            .max
+            .max(cfg.pitch_rates.max)
+            .max(cfg.yaw_rates.max)
+            .max(600) as f32;
 
-        let mut prev_px = gx + 1;
-        let mut prev_py = gy + gh - 2;
-        for step in 1..=24 {
-            let s = (step as f32) / 24.0;
-            let deg_s = QuadState::betaflight_actual(s, center_sens, max_rate, expo).to_degrees();
-            let px = gx + 1 + ((s * (gw - 3) as f32).round() as i32);
-            let py = gy + gh - 2 - (((deg_s / y_ceil).clamp(0.0, 1.0) * (gh - 3) as f32).round() as i32);
-            self.ui_draw_line(prev_px, prev_py, px, py, ui.ok);
-            prev_px = px;
-            prev_py = py;
+        // Draw inactive axes subtly first, then active axis(es) vividly on top
+        let curves = [
+            (RateAxisTab::Yaw, cfg.yaw_rates),
+            (RateAxisTab::Pitch, cfg.pitch_rates),
+            (RateAxisTab::Roll, cfg.roll_rates),
+        ];
+        for pass_active in [false, true] {
+            for (ax, ar) in curves {
+                let is_active = rate_axis == RateAxisTab::All || rate_axis == ax;
+                if is_active != pass_active {
+                    continue;
+                }
+                let base_col = Self::rate_axis_color(ax, ui);
+                let col = if is_active {
+                    base_col
+                } else {
+                    blend_rgb565(ui.bg, base_col, 3)
+                };
+                let (center_sens, max_rate, expo) = ar.as_f32();
+                let mut prev_px = gx + 1;
+                let mut prev_py = gy + gh - 2;
+                for step in 1..=24 {
+                    let s = (step as f32) / 24.0;
+                    let deg_s = QuadState::betaflight_actual(s, center_sens, max_rate, expo).to_degrees();
+                    let px = gx + 1 + ((s * (gw - 3) as f32).round() as i32);
+                    let py = gy + gh - 2 - (((deg_s / y_ceil).clamp(0.0, 1.0) * (gh - 3) as f32).round() as i32);
+                    self.ui_draw_line(prev_px, prev_py, px, py, col);
+                    prev_px = px;
+                    prev_py = py;
+                }
+            }
         }
 
+        let sel_rates = cfg.rates_for_tab(rate_axis);
+        let (center_sens, max_rate, expo) = sel_rates.as_f32();
         let mid_deg = QuadState::betaflight_actual(0.5, center_sens, max_rate, expo).to_degrees();
         let mx = gx + gw / 2;
         let my = gy + gh - 2 - (((mid_deg / y_ceil).clamp(0.0, 1.0) * (gh - 3) as f32).round() as i32);
-        self.ui_fill_rect(mx - 2, my - 2, 5, 5, ui.sel_border);
+        let accent = Self::rate_axis_color(rate_axis, ui);
+        self.ui_fill_rect(mx - 2, my - 2, 5, 5, accent);
 
         let mid_txt = format!("50%:{:.0}d/s", mid_deg);
-        let max_txt = format!("MAX:{}d/s", cfg.rate_max);
-        self.ui_draw_text(x + 6, y + h - 18, &mid_txt, ui.sel_border, 1, false);
-        self.ui_draw_text(x + 6, y + h - 9, &max_txt, ui.title, 1, false);
+        let axis_short = match rate_axis {
+            RateAxisTab::All => "ALL",
+            RateAxisTab::Roll => "ROL",
+            RateAxisTab::Pitch => "PIT",
+            RateAxisTab::Yaw => "YAW",
+        };
+        let max_txt = format!("MAX:{} E:{}%", sel_rates.max, sel_rates.expo);
+        self.ui_draw_text(x + 6, y + h - 19, &mid_txt, accent, 1, false);
+        self.ui_draw_text(x + w - 24, y + h - 19, axis_short, ui.muted, 1, false);
+        self.ui_draw_text(x + 6, y + h - 10, &max_txt, ui.title, 1, false);
     }
 
     /// Live Betaflight Throttle Mid/Expo curve (`0..100%` stick -> motor thrust).
@@ -3691,7 +3757,7 @@ impl Renderer {
                 };
                 let rows: [(&str, String); 4] = [
                     ("FLIGHT", format!("{} / {}", cfg.game_mode.name(), fm)),
-                    ("RATES ", format!("{} {}/{}", cfg.rates.name(), cfg.rate_center, cfg.rate_max)),
+                    ("RATES ", cfg.rates_summary()),
                     ("CAMERA", format!("{}d FOV{} FX:{}", cfg.camera_tilt_deg, cfg.fov_deg, if cfg.analog_filter { "ON" } else { "OFF" })),
                     ("SYSTEM", format!("{} | {} | {}", cfg.ui_theme.name(), cfg.render_style.short_name(), cfg.hdmi_resolution.serialize())),
                 ];
@@ -3878,7 +3944,10 @@ impl Renderer {
             Some(st) if st.is_rate_too_high() => {
                 format!("Radio at {}Hz floods BLE & builds lag!", st.pkt_hz)
             }
-            _ => "250-500Hz floods BLE & causes growing lag!".to_string(),
+            Some(st) if st.is_bursty_lag() => {
+                "BLE bursts detected! Drop to 50Hz / USB-C.".to_string()
+            }
+            _ => "High ELRS Hz floods CM0 BLE & causes lag!".to_string(),
         };
         self.ui_draw_text(cx - (lead.len() as i32) * 3, my + 24, &lead, ui.warn, 1, false);
 
@@ -3901,10 +3970,10 @@ impl Renderer {
         );
 
         let rows: [(&str, &str, u16); 4] = [
-            ("Packet Rate", "100Hz Full (50Hz if laggy)", ui.ok),
-            ("Switch Mode", "8ch (Full Res CH1-CH8)", ui.val),
-            ("Telem Ratio", "Off (no RF link in BLE)", ui.val),
-            ("Start BLE", "[BLE Joystick] -> Hold RTN", ui.tag),
+            ("Packet Rate", "50Hz (zero CM0 lag; 100Hz OK)", ui.ok),
+            ("Switch Mode", "8ch (Full 16-bit even @ 50Hz)", ui.val),
+            ("Telem Ratio", "Off (no RF link over BLE)", ui.val),
+            ("Cardputer", "Wi-Fi OFF (shared 2.4GHz chip)", ui.tag),
         ];
         for (i, &(k, v, vcol)) in rows.iter().enumerate() {
             let ry = card_y + 17 + (i as i32) * 12;
@@ -3915,9 +3984,9 @@ impl Renderer {
             self.ui_draw_text(card_x + 82, ry, v, vcol, 1, false);
         }
 
-        // CardputerZero 2.4 GHz coexistence & USB-C pro tip
-        let tip1 = "Tip: Wi-Fi OFF avoids 2.4GHz BT stutters,";
-        let tip2 = "or use USB-C Host for ~2ms zero-drift input.";
+        // Honest CM0 BLE hardware floor & USB-C zero-lag option
+        let tip1 = "BLE floor on CM0 is ~20-35ms (7.5ms interval).";
+        let tip2 = "Plug USB-C Host for ~1ms zero-lag stick input.";
         self.ui_draw_text(cx - (tip1.len() as i32) * 3, my + 106, tip1, ui.title, 1, false);
         self.ui_draw_text(cx - (tip2.len() as i32) * 3, my + 117, tip2, ui.muted, 1, false);
 
@@ -4066,6 +4135,8 @@ impl Renderer {
         tab: SettingsTab,
         row: usize,
         focus_tabs: bool,
+        rate_axis: RateAxisTab,
+        rate_edit: Option<&str>,
         imu_mode: bool,
         hdmi_tag: Option<&str>,
         menu_time: f32,
@@ -4150,35 +4221,162 @@ impl Renderer {
             SettingsTab::Rates => {
                 let lx = 6;
                 let lw = 178;
-                self.ui_draw_panel(lx, 42, lw, 110, ui.bg, ui.muted, 7);
 
-                let items: [(&str, String, Option<f32>); 4] = [
-                    ("Preset", cfg.rates.name().to_string(), None),
-                    ("Center", format!("{} d/s", cfg.rate_center), Some(((cfg.rate_center as f32 - 50.0) / 350.0).clamp(0.0, 1.0))),
-                    ("Max Rate", format!("{} d/s", cfg.rate_max), Some(((cfg.rate_max as f32 - 300.0) / 900.0).clamp(0.0, 1.0))),
-                    ("Expo", format!("{:.2}", cfg.rate_expo as f32 / 100.0), Some((cfg.rate_expo as f32 / 90.0).clamp(0.0, 1.0))),
-                ];
-                for (i, (k, v, frac)) in items.iter().enumerate() {
-                    let y = 47 + (i as i32) * 25;
-                    let is_sel = !focus_tabs && i == row;
+                // Row 0: Per-axis sub-tab bar (ALL | ROLL | PITCH | YAW)
+                let sub_y = 41;
+                let sub_h = 14;
+                let sub_w = 43; // 4 * 43 + 3 * 2 = 178
+                let axis_row_focused = !focus_tabs && row == 0;
+                for (i, ax) in RateAxisTab::ALL.iter().enumerate() {
+                    let sx = lx + (i as i32) * (sub_w + 2);
+                    let active = *ax == rate_axis;
+                    let ax_col = Self::rate_axis_color(*ax, ui);
+                    let bg = if active {
+                        blend_rgb565(ui.sel_bg, ax_col, 2)
+                    } else {
+                        ui.header_bg
+                    };
+                    let border = if active && axis_row_focused {
+                        ui.sel_border
+                    } else if active {
+                        ax_col
+                    } else if axis_row_focused {
+                        blend_rgb565(ui.header_bg, ui.muted, 5)
+                    } else {
+                        ui.muted
+                    };
+                    self.ui_draw_panel(sx, sub_y, sub_w, sub_h, bg, border, 7);
+                    if active {
+                        self.ui_fill_rect(sx + 1, sub_y + sub_h - 2, sub_w - 2, 2, ax_col);
+                    }
+                    let lbl = ax.label();
+                    let tx = sx + (sub_w - (lbl.len() as i32) * 6) / 2;
+                    let tcol = if active { ui.title } else { ui.muted };
+                    self.ui_draw_text(tx, sub_y + 3, lbl, tcol, 1, false);
+                }
+
+                // Editor panel below sub-tabs: Rows 1..=4 (Preset, Center, Max Rate, Expo)
+                let py = 57;
+                let ph = 96;
+                let active_col = Self::rate_axis_color(rate_axis, ui);
+                self.ui_draw_panel(lx, py, lw, ph, ui.bg, ui.muted, 7);
+
+                let ar = cfg.rates_for_tab(rate_axis);
+
+                // Row 1: Preset selector (applies to selected axis tab)
+                {
+                    let ry = py + 3; // 60..75
+                    let is_sel = !focus_tabs && row == 1;
                     if is_sel {
-                        self.ui_fill_rect(lx + 4, y - 2, lw - 8, 22, ui.sel_bg);
-                        self.ui_draw_rect(lx + 4, y - 2, lw - 8, 22, ui.sel_border);
-                        self.ui_fill_rect(lx + 4, y - 2, 3, 22, ui.header_line);
+                        self.ui_fill_rect(lx + 4, ry, lw - 8, 15, ui.sel_bg);
+                        self.ui_draw_rect(lx + 4, ry, lw - 8, 15, ui.sel_border);
+                        self.ui_fill_rect(lx + 4, ry, 3, 15, active_col);
                     }
                     let kcol = if is_sel { ui.sel_label } else { ui.label };
                     let vcol = if is_sel { ui.sel_val } else { ui.val };
-                    self.ui_draw_text(lx + 11, y + 1, k, kcol, 1, false);
-                    let disp = if is_sel && frac.is_none() { format!("< {v} >") } else { v.clone() };
-                    self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 8, y + 1, &disp, vcol, 1, false);
-                    if let Some(f) = frac {
-                        self.draw_slider_bar(lx + 11, y + 11, lw - 20, 6, *f, if is_sel { ui.ok } else { ui.tag }, ui, is_sel);
-                    } else {
-                        self.ui_draw_text(lx + 11, y + 11, "Betaflight Actual Rates", ui.muted, 1, false);
-                    }
+                    self.ui_draw_text(lx + 10, ry + 4, "Preset", kcol, 1, false);
+                    let pname = cfg.rates.name();
+                    let disp = if is_sel { format!("< {pname} >") } else { pname.to_string() };
+                    self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 7, ry + 4, &disp, vcol, 1, false);
                 }
 
-                self.draw_rates_curve(190, 42, 124, 110, cfg, ui);
+                // Rows 2..=4: Center / Max Rate / Expo (+-10 step or manual typed entry)
+                let center_span = (AxisRates::CENTER_MAX - AxisRates::CENTER_MIN) as f32;
+                let max_span = (AxisRates::MAX_MAX - AxisRates::MAX_MIN) as f32;
+                let fields: [(&str, RateField, String, f32); 3] = [
+                    (
+                        "Center",
+                        RateField::Center,
+                        if cfg.rate_field_mixed_on_all(rate_axis, RateField::Center) {
+                            format!("MIX {}", ar.center)
+                        } else {
+                            format!("{} d/s", ar.center)
+                        },
+                        ((ar.center.saturating_sub(AxisRates::CENTER_MIN) as f32) / center_span).clamp(0.0, 1.0),
+                    ),
+                    (
+                        "Max Rate",
+                        RateField::Max,
+                        if cfg.rate_field_mixed_on_all(rate_axis, RateField::Max) {
+                            format!("MIX {}", ar.max)
+                        } else {
+                            format!("{} d/s", ar.max)
+                        },
+                        ((ar.max.saturating_sub(AxisRates::MAX_MIN) as f32) / max_span).clamp(0.0, 1.0),
+                    ),
+                    (
+                        "Expo",
+                        RateField::Expo,
+                        if cfg.rate_field_mixed_on_all(rate_axis, RateField::Expo) {
+                            format!("MIX {}%", ar.expo)
+                        } else {
+                            format!("{}%", ar.expo)
+                        },
+                        (ar.expo as f32 / AxisRates::EXPO_MAX as f32).clamp(0.0, 1.0),
+                    ),
+                ];
+
+                for (slot, (k, _field, val_txt, frac)) in fields.iter().enumerate() {
+                    let row_idx = slot + 2;
+                    let ry = py + 20 + (slot as i32) * 25; // 77, 102, 127
+                    let is_sel = !focus_tabs && row == row_idx;
+                    let is_typing = is_sel && rate_edit.is_some();
+                    if is_sel {
+                        self.ui_fill_rect(lx + 4, ry, lw - 8, 23, ui.sel_bg);
+                        self.ui_draw_rect(
+                            lx + 4,
+                            ry,
+                            lw - 8,
+                            23,
+                            if is_typing { active_col } else { ui.sel_border },
+                        );
+                        self.ui_fill_rect(lx + 4, ry, 3, 23, active_col);
+                    }
+                    let kcol = if is_sel { ui.sel_label } else { ui.label };
+                    let vcol = if is_sel { ui.sel_val } else { ui.val };
+                    self.ui_draw_text(lx + 10, ry + 2, k, kcol, 1, false);
+
+                    if let Some(buf) = rate_edit.filter(|_| is_sel) {
+                        // Highlighted inline numeric entry box with pulsing cursor
+                        let bx = lx + lw - 65;
+                        let by = ry + 1;
+                        let bw = 58;
+                        let bh = 10;
+                        self.ui_fill_rect(bx, by, bw, bh, ui.bg);
+                        self.ui_draw_rect(bx, by, bw, bh, active_col);
+                        let shown: String = buf.chars().take(6).collect();
+                        let tx = bx + 4;
+                        self.ui_draw_text(tx, by + 1, &shown, ui.title, 1, false);
+                        let cur_x = tx + (shown.len() as i32) * 6;
+                        let pulse_on = ((menu_time * 3.0) as i32) % 2 == 0;
+                        let cur_col = if pulse_on { active_col } else { ui.title };
+                        if cur_x + 4 < bx + bw {
+                            self.ui_draw_text(cur_x, by + 1, "_", cur_col, 1, false);
+                        }
+                    } else {
+                        self.ui_draw_text(
+                            lx + lw - (val_txt.len() as i32) * 6 - 7,
+                            ry + 2,
+                            val_txt,
+                            vcol,
+                            1,
+                            false,
+                        );
+                    }
+
+                    self.draw_slider_bar(
+                        lx + 10,
+                        ry + 13,
+                        lw - 20,
+                        6,
+                        *frac,
+                        if is_sel { active_col } else { ui.tag },
+                        ui,
+                        is_sel && !is_typing,
+                    );
+                }
+
+                self.draw_rates_curve(190, 41, 124, 112, cfg, rate_axis, ui);
             }
             SettingsTab::Camera => {
                 let lx = 6;
@@ -4290,7 +4488,7 @@ impl Renderer {
                         }
                         4 => {
                             self.draw_toggle_pill(120, y, cfg.sound_on, ui, is_sel);
-                            self.ui_draw_text(162, y + 2, "Whoop Audio", ui.muted, 1, false);
+                            self.ui_draw_text(162, y + 2, "Drone Audio", ui.muted, 1, false);
                         }
                         5 => {
                             let d = if is_sel { format!("< {display_val} >") } else { display_val.clone() };
@@ -4319,8 +4517,14 @@ impl Renderer {
             }
         }
 
-        let footer = if focus_tabs {
+        let footer = if tab == SettingsTab::Rates && rate_edit.is_some() {
+            "[0-9] Type | [Bksp] Del | [Ent] Set | [Esc] Cancel"
+        } else if focus_tabs {
             "[Z/C] Tab | [X/Ent] Edit | [Tab] Next | [Esc] Save"
+        } else if tab == SettingsTab::Rates && row == 0 {
+            "[Z/C] Axis Tab | [X] Edit | [F] Tabs | [Esc] Save"
+        } else if tab == SettingsTab::Rates && row >= 2 {
+            "[Z/C] +-10 | [0-9/Ent] Type | [F/X] Nav | [Esc] OK"
         } else {
             "[Tab] Next | [F/X] Nav | [Z/C] Edit | [Esc] Save"
         };
@@ -4543,10 +4747,11 @@ impl Renderer {
                     let bt_stats = input.bt_link_stats();
                     let (dev_tag, dev_col) = match bt_stats {
                         Some(st) if st.pkt_hz > 0 => {
-                            let tag = format!("{} {}Hz", if st.hidraw_direct { "RAW" } else { "BT" }, st.pkt_hz);
+                            let tag = format!("{} {}Hz", st.backend_tag(), st.pkt_hz);
                             let col = if st.is_rate_too_high() || st.is_bursty_lag() { ui.warn } else { ui.ok };
                             (tag, col)
                         }
+                        Some(st) => (st.backend_tag().to_string(), ui.tag),
                         _ if multi_dev => (format!("{} DEVS", input.candidate_count), ui.ok),
                         _ => ("EVDEV".to_string(), ui.ok),
                     };
@@ -4589,7 +4794,7 @@ impl Renderer {
                             st.pkt_hz,
                             st.max_gap_ms,
                             st.max_burst,
-                            if st.hidraw_direct { "RAW" } else { "EV" }
+                            st.backend_tag()
                         );
                         let col = if st.is_rate_too_high() || st.is_bursty_lag() { ui.warn } else { ui.muted };
                         (txt, col)
@@ -4644,11 +4849,11 @@ impl Renderer {
                         (msg.to_string(), ui.ok)
                     } else if let Some(st) = input.bt_link_stats() {
                         if st.is_rate_too_high() {
-                            (format!("! {}Hz floods BT -> 100/50Hz", st.pkt_hz), ui.warn)
+                            (format!("! {}Hz floods BT -> set 50Hz", st.pkt_hz), ui.warn)
                         } else if st.is_bursty_lag() {
-                            ("! BT bursts -> 50Hz / WiFi off".to_string(), ui.warn)
+                            (format!("! BT {}ms burst -> 50Hz/USB", st.max_gap_ms), ui.warn)
                         } else if st.pkt_hz > 0 {
-                            (format!("BT {}Hz OK | Move sticks", st.pkt_hz), ui.ok)
+                            (format!("BT {}Hz {} | Move sticks", st.pkt_hz, st.backend_tag()), ui.ok)
                         } else {
                             ("Move sticks | ELRS BT tips".to_string(), ui.muted)
                         }
@@ -4760,7 +4965,7 @@ mod tests {
             assert_eq!(t, expected);
         }
         assert_eq!(SettingsTab::Flight.row_count(), 4);
-        assert_eq!(SettingsTab::Rates.row_count(), 4);
+        assert_eq!(SettingsTab::Rates.row_count(), 5);
         assert_eq!(SettingsTab::Camera.row_count(), 5);
         assert_eq!(SettingsTab::System.row_count(), 8);
     }
@@ -4853,10 +5058,14 @@ mod tests {
                     }
                 }
                 for tab in SettingsTab::ALL {
-                    r.render_settings_menu(&cfg, tab, 0, true, false, None, 0.5);
+                    r.render_settings_menu(&cfg, tab, 0, true, RateAxisTab::All, None, false, None, 0.5);
                     for row in 0..tab.row_count() {
-                        r.render_settings_menu(&cfg, tab, row, false, false, None, 0.5);
+                        r.render_settings_menu(&cfg, tab, row, false, RateAxisTab::All, None, false, None, 0.5);
                     }
+                }
+                for ax in RateAxisTab::ALL {
+                    r.render_settings_menu(&cfg, SettingsTab::Rates, 0, false, ax, None, false, None, 0.5);
+                    r.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, ax, Some("720"), false, None, 0.0);
                 }
                 for row in 0..11 {
                     r.render_drone_tuning_menu(&cfg, row, 0.5);

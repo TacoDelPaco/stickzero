@@ -1,12 +1,13 @@
-//! Zero-dependency real-time analog tinywhoop audio synthesizer.
+//! Zero-dependency real-time drone audio synthesizer matched to each `QuadClass`.
 //!
 //! Runs on a dedicated background thread (keeping the 3D render thread at 0ms audio overhead)
 //! and streams 22.05 kHz 16-bit mono PCM to ALSA (`aplay`) so it works seamlessly with
 //! CardputerZero's ES8389 speaker and 3.5mm headphone jack while keeping a 100% static musl binary.
 
+use crate::config::QuadClass;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,11 +15,199 @@ use std::time::{Duration, Instant};
 const SAMPLE_RATE: f32 = 22050.0;
 const CHUNK_SAMPLES: usize = 256; // ~11.6 ms per chunk for crisp low-latency audio
 
+/// Acoustic synthesis profile tailored to a specific drone frame, prop size, KV, and duct style.
+#[derive(Copy, Clone, Debug)]
+pub struct DroneAudioProfile {
+    pub idle_hz: f32,
+    pub span_hz: f32,
+    pub thr_exp: f32,
+    pub max_hz: f32,
+    pub spool_alpha: f32,
+    pub sub_amp: f32,
+    pub h2_amp: f32,
+    pub h3_amp: f32,
+    pub h4_amp: f32,
+    pub grit: f32,
+    pub wash_lfo_hz: f32,
+    pub wash_depth: f32,
+    pub noise_lp: f32,
+    pub wind_gain: f32,
+    pub wash_noise_gain: f32,
+    pub motor_gain_idle: f32,
+    pub motor_gain_full: f32,
+    pub diff_mix: f32,
+    pub arm_freqs: [f32; 3],
+}
+
+impl DroneAudioProfile {
+    pub const fn for_quad(quad: QuadClass) -> Self {
+        match quad {
+            // 65mm Indoor Whoop: 0702 27000KV + 31mm tiny ducted props -> ultra-high bright mosquito buzz
+            QuadClass::Whoop65 => Self {
+                idle_hz: 410.0,
+                span_hz: 1480.0,
+                thr_exp: 0.78,
+                max_hz: 2600.0,
+                spool_alpha: 0.0034,
+                sub_amp: 0.00,
+                h2_amp: 0.42,
+                h3_amp: 0.20,
+                h4_amp: 0.08,
+                grit: 0.05,
+                wash_lfo_hz: 23.0,
+                wash_depth: 0.075,
+                noise_lp: 0.22,
+                wind_gain: 0.065,
+                wash_noise_gain: 0.11,
+                motor_gain_idle: 0.048,
+                motor_gain_full: 0.145,
+                diff_mix: 0.045,
+                arm_freqs: [1320.0, 1760.0, 2350.0],
+            },
+            // BetaFPV Air75 II: 0802SE 23000KV + 40mm 2-blade ducted props -> crisp lively 1S whine
+            QuadClass::Air75II => Self {
+                idle_hz: 315.0,
+                span_hz: 1120.0,
+                thr_exp: 0.80,
+                max_hz: 2250.0,
+                spool_alpha: 0.0029,
+                sub_amp: 0.04,
+                h2_amp: 0.36,
+                h3_amp: 0.12,
+                h4_amp: 0.05,
+                grit: 0.08,
+                wash_lfo_hz: 20.0,
+                wash_depth: 0.085,
+                noise_lp: 0.16,
+                wind_gain: 0.085,
+                wash_noise_gain: 0.13,
+                motor_gain_idle: 0.052,
+                motor_gain_full: 0.155,
+                diff_mix: 0.055,
+                arm_freqs: [1100.0, 1480.0, 1980.0],
+            },
+            // BetaFPV Meteor75 Pro II: 1102 22000KV + 45mm 3-blade ducted props -> fuller warm tri-blade hum
+            QuadClass::Meteor75ProII => Self {
+                idle_hz: 255.0,
+                span_hz: 930.0,
+                thr_exp: 0.84,
+                max_hz: 2000.0,
+                spool_alpha: 0.0024,
+                sub_amp: 0.10,
+                h2_amp: 0.30,
+                h3_amp: 0.28,
+                h4_amp: 0.08,
+                grit: 0.12,
+                wash_lfo_hz: 18.0,
+                wash_depth: 0.095,
+                noise_lp: 0.13,
+                wind_gain: 0.095,
+                wash_noise_gain: 0.145,
+                motor_gain_idle: 0.056,
+                motor_gain_full: 0.165,
+                diff_mix: 0.058,
+                arm_freqs: [980.0, 1320.0, 1760.0],
+            },
+            // 3" Sub-120g Toothpick: open 3" props, 2S/3S -> snappy mid-high open-air zip & rip
+            QuadClass::Toothpick3 => Self {
+                idle_hz: 215.0,
+                span_hz: 840.0,
+                thr_exp: 0.86,
+                max_hz: 1850.0,
+                spool_alpha: 0.0030,
+                sub_amp: 0.14,
+                h2_amp: 0.44,
+                h3_amp: 0.22,
+                h4_amp: 0.14,
+                grit: 0.22,
+                wash_lfo_hz: 17.0,
+                wash_depth: 0.10,
+                noise_lp: 0.25,
+                wind_gain: 0.12,
+                wash_noise_gain: 0.16,
+                motor_gain_idle: 0.055,
+                motor_gain_full: 0.17,
+                diff_mix: 0.075,
+                arm_freqs: [880.0, 1180.0, 1580.0],
+            },
+            // 5" 6S Freestyle: 2207 1950KV + 5.1" 3-blade props -> deep throaty growl & booming propwash
+            QuadClass::Freestyle5 => Self {
+                idle_hz: 132.0,
+                span_hz: 565.0,
+                thr_exp: 0.90,
+                max_hz: 1350.0,
+                spool_alpha: 0.0019,
+                sub_amp: 0.28,
+                h2_amp: 0.52,
+                h3_amp: 0.38,
+                h4_amp: 0.20,
+                grit: 0.38,
+                wash_lfo_hz: 13.5,
+                wash_depth: 0.13,
+                noise_lp: 0.11,
+                wind_gain: 0.14,
+                wash_noise_gain: 0.20,
+                motor_gain_idle: 0.062,
+                motor_gain_full: 0.185,
+                diff_mix: 0.085,
+                arm_freqs: [620.0, 820.0, 1100.0],
+            },
+            // 5" 6S Racer: high-KV 2207 + steep racing props -> fierce screaming shriek & instant bark
+            QuadClass::Racer5 => Self {
+                idle_hz: 162.0,
+                span_hz: 720.0,
+                thr_exp: 0.85,
+                max_hz: 1650.0,
+                spool_alpha: 0.0033,
+                sub_amp: 0.20,
+                h2_amp: 0.58,
+                h3_amp: 0.44,
+                h4_amp: 0.28,
+                grit: 0.48,
+                wash_lfo_hz: 16.0,
+                wash_depth: 0.11,
+                noise_lp: 0.18,
+                wind_gain: 0.15,
+                wash_noise_gain: 0.18,
+                motor_gain_idle: 0.060,
+                motor_gain_full: 0.19,
+                diff_mix: 0.095,
+                arm_freqs: [740.0, 990.0, 1320.0],
+            },
+        }
+    }
+}
+
+#[inline]
+fn quad_to_u8(quad: QuadClass) -> u8 {
+    match quad {
+        QuadClass::Air75II => 0,
+        QuadClass::Meteor75ProII => 1,
+        QuadClass::Whoop65 => 2,
+        QuadClass::Toothpick3 => 3,
+        QuadClass::Freestyle5 => 4,
+        QuadClass::Racer5 => 5,
+    }
+}
+
+#[inline]
+fn quad_from_u8(v: u8) -> QuadClass {
+    match v {
+        1 => QuadClass::Meteor75ProII,
+        2 => QuadClass::Whoop65,
+        3 => QuadClass::Toothpick3,
+        4 => QuadClass::Freestyle5,
+        5 => QuadClass::Racer5,
+        _ => QuadClass::Air75II,
+    }
+}
+
 /// Lock-free telemetry snapshot shared from physics/main loop to the audio synth thread.
 pub struct AudioShared {
     pub enabled: AtomicBool,
     pub flying: AtomicBool,
     pub analog_fx: AtomicBool,
+    pub quad_class: AtomicU8,
     pub throttle_bits: AtomicU32,
     pub speed_bits: AtomicU32,
     pub prop_wash_bits: AtomicU32,
@@ -32,11 +221,12 @@ pub struct AudioShared {
 }
 
 impl AudioShared {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(enabled: bool, quad: QuadClass) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
             flying: AtomicBool::new(false),
             analog_fx: AtomicBool::new(true),
+            quad_class: AtomicU8::new(quad_to_u8(quad)),
             throttle_bits: AtomicU32::new(0.0f32.to_bits()),
             speed_bits: AtomicU32::new(0.0f32.to_bits()),
             prop_wash_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -57,8 +247,8 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    pub fn start(enabled: bool) -> Self {
-        let shared = Arc::new(AudioShared::new(enabled));
+    pub fn start(enabled: bool, quad: QuadClass) -> Self {
+        let shared = Arc::new(AudioShared::new(enabled, quad));
         let bg = Arc::clone(&shared);
         let handle = thread::spawn(move || audio_thread(bg));
         Self {
@@ -69,6 +259,10 @@ impl AudioEngine {
 
     pub fn set_enabled(&self, on: bool) {
         self.shared.enabled.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_quad_class(&self, quad: QuadClass) {
+        self.shared.quad_class.store(quad_to_u8(quad), Ordering::Relaxed);
     }
 
     pub fn set_flying(&self, flying: bool, analog_fx: bool) {
@@ -145,7 +339,7 @@ fn audio_thread(shared: Arc<AudioShared>) {
     let chunk_dur = Duration::from_secs_f64(CHUNK_SAMPLES as f64 / SAMPLE_RATE as f64);
     let mut next_chunk_at = Instant::now();
 
-    // 4 tinywhoop brushless motor oscillators (FL, FR, RL, RR)
+    // 4 brushless motor oscillators (FL, FR, RL, RR) wrapped at 2*TAU so 0.5x sub-harmonics stay click-free
     let mut phases = [0.0f32; 4];
     let detune = [1.000f32, 1.019, 0.984, 1.033];
     let mut wash_lfo = 0.0f32;
@@ -205,8 +399,11 @@ fn audio_thread(shared: Arc<AudioShared>) {
             hit_timer = 0.20;
         }
 
+        let quad = quad_from_u8(shared.quad_class.load(Ordering::Relaxed));
+        let prof = DroneAudioProfile::for_quad(quad);
+
         let target_thr = f32::from_bits(shared.throttle_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        let speed = f32::from_bits(shared.speed_bits.load(Ordering::Relaxed)).clamp(0.0, 40.0);
+        let speed = f32::from_bits(shared.speed_bits.load(Ordering::Relaxed)).clamp(0.0, 50.0);
         let prop_wash = f32::from_bits(shared.prop_wash_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let pitch_mix = f32::from_bits(shared.pitch_mix_bits.load(Ordering::Relaxed)).clamp(-1.0, 1.0);
         let roll_mix = f32::from_bits(shared.roll_mix_bits.load(Ordering::Relaxed)).clamp(-1.0, 1.0);
@@ -214,6 +411,7 @@ fn audio_thread(shared: Arc<AudioShared>) {
         let analog_fx = shared.analog_fx.load(Ordering::Relaxed);
 
         let dt = 1.0 / SAMPLE_RATE;
+        let two_tau = std::f32::consts::TAU * 2.0;
 
         for i in 0..CHUNK_SAMPLES {
             // Fast xorshift32 white noise in -1..1
@@ -221,52 +419,63 @@ fn audio_thread(shared: Arc<AudioShared>) {
             rng ^= rng >> 17;
             rng ^= rng << 5;
             let white = ((rng as i32) as f32) * (1.0 / 2147483648.0);
-            lp_noise += (white - lp_noise) * 0.14;
+            lp_noise += (white - lp_noise) * prof.noise_lp;
 
             let mut sample = 0.0f32;
 
             if flying {
-                smooth_thr += (target_thr - smooth_thr) * 0.0025;
-                // High-KV 1S 75mm tinywhoop blade-pass fundamental: ~290 Hz idle -> ~1320 Hz full
-                let base_freq = 290.0 + smooth_thr.powf(0.82) * 1030.0;
+                smooth_thr += (target_thr - smooth_thr) * prof.spool_alpha;
+                let base_freq = prof.idle_hz + smooth_thr.powf(prof.thr_exp) * prof.span_hz;
 
-                // Prop wash flutter LFO (~19 Hz)
-                wash_lfo += dt * 19.5 * std::f32::consts::TAU;
+                // Drone-specific prop wash flutter LFO
+                wash_lfo += dt * prof.wash_lfo_hz * std::f32::consts::TAU;
                 if wash_lfo > std::f32::consts::TAU {
                     wash_lfo -= std::f32::consts::TAU;
                 }
-                let wash_mod = 1.0 + wash_lfo.sin() * prop_wash * 0.09;
+                let wash_mod = 1.0 + wash_lfo.sin() * prop_wash * prof.wash_depth;
 
                 // Betaflight-style 4-motor pitch/roll differential
+                let dm = prof.diff_mix;
                 let mixes = [
-                    1.0 + 0.05 * pitch_mix + 0.05 * roll_mix,
-                    1.0 + 0.05 * pitch_mix - 0.05 * roll_mix,
-                    1.0 - 0.05 * pitch_mix + 0.05 * roll_mix,
-                    1.0 - 0.05 * pitch_mix - 0.05 * roll_mix,
+                    1.0 + dm * pitch_mix + dm * roll_mix,
+                    1.0 + dm * pitch_mix - dm * roll_mix,
+                    1.0 - dm * pitch_mix + dm * roll_mix,
+                    1.0 - dm * pitch_mix - dm * roll_mix,
                 ];
 
                 let mut motor_sum = 0.0f32;
+                let drive = 1.0 + prof.grit * (0.35 + 1.45 * smooth_thr);
                 for m in 0..4 {
-                    let f = (base_freq * detune[m] * mixes[m] * wash_mod).clamp(180.0, 2200.0);
+                    let f = (base_freq * detune[m] * mixes[m] * wash_mod).clamp(90.0, prof.max_hz);
                     phases[m] += dt * f * std::f32::consts::TAU;
-                    if phases[m] > std::f32::consts::TAU {
-                        phases[m] -= std::f32::consts::TAU;
+                    if phases[m] >= two_tau {
+                        phases[m] -= two_tau;
                     }
-                    // Fundamental + 2nd harmonic gives authentic brushless tinywhoop whine
-                    let s1 = phases[m].sin();
-                    let s2 = (phases[m] * 2.0).sin() * 0.35;
-                    motor_sum += s1 + s2;
+                    let p = phases[m];
+                    let mut tone = p.sin()
+                        + (p * 2.0).sin() * prof.h2_amp
+                        + (p * 3.0).sin() * prof.h3_amp
+                        + (p * 4.0).sin() * prof.h4_amp;
+                    if prof.sub_amp > 0.0 {
+                        tone += (p * 0.5).sin() * prof.sub_amp;
+                    }
+                    if prof.grit > 0.05 {
+                        tone = (tone * drive).tanh() / drive.sqrt();
+                    }
+                    motor_sum += tone;
                 }
-                let motor_vol = 0.055 + smooth_thr * 0.16;
-                sample += (motor_sum * 0.25) * motor_vol;
+                let norm = 1.0 / (1.0 + prof.sub_amp + prof.h2_amp + prof.h3_amp + prof.h4_amp);
+                let motor_vol = prof.motor_gain_idle + smooth_thr * prof.motor_gain_full;
+                sample += (motor_sum * 0.25 * norm) * motor_vol * 1.45;
 
-                // Air rush / prop wash turbulence noise
-                let wind_vol = (speed / 28.0).clamp(0.0, 1.0) * 0.09 + prop_wash * 0.14;
+                // Air rush / prop wash turbulence noise scaled to drone class
+                let wind_vol = (speed / 30.0).clamp(0.0, 1.0) * prof.wind_gain
+                    + prop_wash * prof.wash_noise_gain;
                 sample += lp_noise * wind_vol;
 
                 // Subtle 5.8GHz analog VTX audio hiss floor
                 if analog_fx {
-                    sample += white * 0.012;
+                    sample += white * 0.011;
                 }
 
                 // Low battery Betaflight double-beep
@@ -291,15 +500,15 @@ fn audio_thread(shared: Arc<AudioShared>) {
                 smooth_thr *= 0.995;
             }
 
-            // Bluejay / BLHeli tinywhoop arming chirp (3 ascending notes)
+            // Bluejay / BLHeli / AM32 arming chirp tuned to the drone's motor/ESC pitch
             if arm_timer > 0.0 {
                 arm_timer = (arm_timer - dt).max(0.0);
                 let freq = if arm_timer > 0.28 {
-                    1100.0
+                    prof.arm_freqs[0]
                 } else if arm_timer > 0.14 {
-                    1480.0
+                    prof.arm_freqs[1]
                 } else {
-                    1980.0
+                    prof.arm_freqs[2]
                 };
                 beep_phase += dt * freq * std::f32::consts::TAU;
                 if beep_phase > std::f32::consts::TAU {
@@ -348,5 +557,44 @@ fn audio_thread(shared: Arc<AudioShared>) {
     if let Some(mut c) = child {
         let _ = c.kill();
         let _ = c.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_drone_audio_profiles_match_each_quad_class() {
+        let w65 = DroneAudioProfile::for_quad(QuadClass::Whoop65);
+        let air75 = DroneAudioProfile::for_quad(QuadClass::Air75II);
+        let met75 = DroneAudioProfile::for_quad(QuadClass::Meteor75ProII);
+        let tp3 = DroneAudioProfile::for_quad(QuadClass::Toothpick3);
+        let rac5 = DroneAudioProfile::for_quad(QuadClass::Racer5);
+        let fre5 = DroneAudioProfile::for_quad(QuadClass::Freestyle5);
+
+        // Smaller high-KV whoops spin at noticeably higher blade-pass frequencies than 3" and 5" quads
+        assert!(w65.idle_hz > air75.idle_hz);
+        assert!(air75.idle_hz > met75.idle_hz);
+        assert!(met75.idle_hz > tp3.idle_hz);
+        assert!(tp3.idle_hz > rac5.idle_hz);
+        assert!(rac5.idle_hz > fre5.idle_hz);
+
+        // 5" quads carry deeper sub-harmonic growl and prop bite than tinywhoops
+        assert!(fre5.sub_amp > air75.sub_amp);
+        assert!(rac5.grit > fre5.grit && fre5.grit > air75.grit);
+        assert!(met75.h3_amp > air75.h3_amp, "45mm tri-blade Meteor75 should have stronger 3rd harmonic than 2-blade Air75");
+
+        // All quad classes roundtrip through atomic u8 index
+        for q in [
+            QuadClass::Air75II,
+            QuadClass::Meteor75ProII,
+            QuadClass::Whoop65,
+            QuadClass::Toothpick3,
+            QuadClass::Freestyle5,
+            QuadClass::Racer5,
+        ] {
+            assert_eq!(quad_from_u8(quad_to_u8(q)), q);
+        }
     }
 }

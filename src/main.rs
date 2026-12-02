@@ -21,8 +21,8 @@ mod wayland;
 
 use audio::AudioEngine;
 use config::{
-    AuxBinding, BatteryPack, Config, FlightMode, HdmiResolution, RatesPreset, RenderStyle,
-    StickOverlay, ThrottleMode, UiTheme, VisualTheme,
+    AuxBinding, BatteryPack, Config, FlightMode, HdmiResolution, RateAxisTab, RateField,
+    RenderStyle, StickOverlay, ThrottleMode, UiTheme, VisualTheme,
 };
 use display::{DisplayManager, SCREEN_H, SCREEN_W};
 use input::{FlightControlSource, InputManager};
@@ -201,22 +201,31 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.render_drone_tuning_menu(&cfg, 3, 0.8);
     png::save_rgb565_png(&dir.join("monokai-drone-tuning.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
-    // 4. Monokai Settings — Rates Tab (Live Betaflight Actual Rates Curve)
+    // 4. Monokai Settings — Rates Tab (ALL + independent YAW + manual typing box)
     cfg.flight_mode = FlightMode::Horizon;
     cfg.stick_overlay = StickOverlay::Trails;
-    renderer.render_settings_menu(&cfg, SettingsTab::Rates, 2, false, false, None, 0.8);
+    cfg.apply_rate_preset_for(RateAxisTab::All, config::RatesPreset::Normal);
+    renderer.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, RateAxisTab::All, None, false, None, 0.8);
     png::save_rgb565_png(&dir.join("monokai-settings-rates.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
+    cfg.set_rate_manual(RateAxisTab::Roll, RateField::Max, "720");
+    cfg.set_rate_manual(RateAxisTab::Yaw, RateField::Max, "480");
+    renderer.render_settings_menu(&cfg, SettingsTab::Rates, 0, false, RateAxisTab::Yaw, None, false, None, 0.8);
+    png::save_rgb565_png(&dir.join("monokai-settings-rates-yaw.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
+    renderer.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, RateAxisTab::Roll, Some("720"), false, None, 0.0);
+    png::save_rgb565_png(&dir.join("monokai-settings-rates-typing.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
     // 5. Monokai Settings — Camera Tab (Live Camera Tilt & FOV Cone)
-    renderer.render_settings_menu(&cfg, SettingsTab::Camera, 0, false, false, None, 0.8);
+    renderer.render_settings_menu(&cfg, SettingsTab::Camera, 0, false, RateAxisTab::All, None, false, None, 0.8);
     png::save_rgb565_png(&dir.join("monokai-settings-camera.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
     // 6. Monokai Settings — System Tab (Display, HDMI Res, LCD on HDMI)
-    renderer.render_settings_menu(&cfg, SettingsTab::System, 5, false, false, Some("720p"), 0.8);
+    renderer.render_settings_menu(&cfg, SettingsTab::System, 5, false, RateAxisTab::All, None, false, Some("720p"), 0.8);
     png::save_rgb565_png(&dir.join("monokai-settings-system.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
     // 7. Monokai Settings — Flight Tab
-    renderer.render_settings_menu(&cfg, SettingsTab::Flight, 1, false, false, None, 0.8);
+    renderer.render_settings_menu(&cfg, SettingsTab::Flight, 1, false, RateAxisTab::All, None, false, None, 0.8);
     png::save_rgb565_png(&dir.join("monokai-settings.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
     // 8. Controller Setup — No Controller connected (clean onboarding, zero debug clutter)
@@ -317,7 +326,7 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     cfg.theme = VisualTheme::Summer;
     cfg.render_style = RenderStyle::ComicInk;
     cfg.track_index = 0;
-    renderer.render_settings_menu(&cfg, SettingsTab::System, 1, false, false, Some("720p"), 0.8);
+    renderer.render_settings_menu(&cfg, SettingsTab::System, 1, false, RateAxisTab::All, None, false, Some("720p"), 0.8);
     png::save_rgb565_png(&dir.join("settings-system-gfx-style.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
     // 9. Meadow Summer comparisons (Analog FX OFF to inspect crisp shading & ink at 320x170 and 640x360)
@@ -422,7 +431,7 @@ fn main() {
         }
     };
 
-    let audio = AudioEngine::start(cfg.sound_on);
+    let audio = AudioEngine::start(cfg.sound_on, cfg.quad);
     let mut input = InputManager::new();
     let (init_w, init_h) = display.desired_render_size(cfg.hdmi_resolution);
     let mut renderer = Renderer::with_size(init_w, init_h);
@@ -440,6 +449,8 @@ fn main() {
     let mut settings_tab = SettingsTab::Flight;
     let mut settings_row: usize = 0;
     let mut settings_focus_tabs = false;
+    let mut rate_axis = RateAxisTab::All;
+    let mut rate_edit: Option<String> = None;
     let mut ctrl_idx: usize = 0;
     let mut ctrl_debug = false;
     let mut ctrl_note: Option<(&'static str, Instant)> = None;
@@ -548,6 +559,7 @@ fn main() {
                             } else {
                                 let next_q = if act.left { cfg.quad.prev() } else { cfg.quad.next() };
                                 cfg.set_quad(next_q);
+                                audio.set_quad_class(cfg.quad);
                                 cfg.save();
                             }
                         }
@@ -558,6 +570,7 @@ fn main() {
                         4 if act.select => {
                             settings_row = 0;
                             settings_focus_tabs = false;
+                            rate_edit = None;
                             sub_return = AppScreen::MainMenu;
                             screen = AppScreen::Settings;
                         }
@@ -585,6 +598,7 @@ fn main() {
                             0 => {
                                 let next_q = if act.left { cfg.quad.prev() } else { cfg.quad.next() };
                                 cfg.set_quad(next_q);
+                                audio.set_quad_class(cfg.quad);
                             }
                             1 => {
                                 let next_b = if act.left {
@@ -759,6 +773,7 @@ fn main() {
                             3 => {
                                 settings_row = 0;
                                 settings_focus_tabs = false;
+                                rate_edit = None;
                                 sub_return = AppScreen::Paused;
                                 screen = AppScreen::Settings;
                             }
@@ -774,164 +789,200 @@ fn main() {
             }
             AppScreen::Settings => {
                 let imu_mode = input.control_source() == FlightControlSource::ImuSimplified;
-                if act.back {
+                if rate_edit.is_some() {
+                    let field = match settings_row {
+                        2 => Some(RateField::Center),
+                        3 => Some(RateField::Max),
+                        4 => Some(RateField::Expo),
+                        _ => None,
+                    };
+                    if let Some(ch) = act.typed_char {
+                        if let Some(ref mut buf) = rate_edit {
+                            let allow_dot = field == Some(RateField::Expo) && !buf.contains('.');
+                            if (ch.is_ascii_digit() || (ch == '.' && allow_dot)) && buf.len() < 5 {
+                                buf.push(ch);
+                            }
+                        }
+                    } else if act.backspace {
+                        if let Some(ref mut buf) = rate_edit {
+                            buf.pop();
+                        }
+                    } else if act.select {
+                        if let (Some(f), Some(buf)) = (field, rate_edit.take()) {
+                            if cfg.set_rate_manual(rate_axis, f, &buf) {
+                                cfg.save();
+                            }
+                        }
+                    } else if act.back {
+                        rate_edit = None;
+                    }
+                } else if act.back {
                     cfg.save();
                     screen = sub_return;
-                } else {
-                    if act.tab_prev {
+                } else if act.tab_prev {
+                    settings_tab = settings_tab.prev();
+                    settings_row = 0;
+                } else if act.tab_next {
+                    settings_tab = settings_tab.next();
+                    settings_row = 0;
+                } else if settings_focus_tabs {
+                    if act.left {
                         settings_tab = settings_tab.prev();
                         settings_row = 0;
-                    } else if act.tab_next {
+                    } else if act.right {
                         settings_tab = settings_tab.next();
                         settings_row = 0;
-                    } else if settings_focus_tabs {
-                        if act.left {
-                            settings_tab = settings_tab.prev();
-                            settings_row = 0;
-                        } else if act.right {
-                            settings_tab = settings_tab.next();
-                            settings_row = 0;
-                        } else if act.down || act.select {
-                            settings_focus_tabs = false;
-                            settings_row = 0;
-                        } else if act.up {
-                            settings_focus_tabs = false;
-                            settings_row = settings_tab.row_count().saturating_sub(1);
+                    } else if act.down || act.select {
+                        settings_focus_tabs = false;
+                        settings_row = 0;
+                    } else if act.up {
+                        settings_focus_tabs = false;
+                        settings_row = settings_tab.row_count().saturating_sub(1);
+                    }
+                } else if settings_tab == SettingsTab::Rates
+                    && (2..=4).contains(&settings_row)
+                    && act.typed_char.is_some()
+                {
+                    let ch = act.typed_char.unwrap();
+                    let allow_dot = settings_row == 4 && ch == '.';
+                    if ch.is_ascii_digit() || allow_dot {
+                        rate_edit = Some(ch.to_string());
+                    }
+                } else {
+                    let rows = settings_tab.row_count();
+                    if act.up {
+                        if settings_row == 0 {
+                            settings_focus_tabs = true;
+                        } else {
+                            settings_row -= 1;
                         }
-                    } else {
-                        let rows = settings_tab.row_count();
-                        if act.up {
-                            if settings_row == 0 {
-                                settings_focus_tabs = true;
-                            } else {
-                                settings_row -= 1;
+                    } else if act.down {
+                        if settings_row + 1 >= rows {
+                            settings_focus_tabs = true;
+                        } else {
+                            settings_row += 1;
+                        }
+                    } else if act.left || act.right || act.select {
+                        let mut changed = true;
+                        match (settings_tab, settings_row) {
+                            // FLIGHT tab
+                            (SettingsTab::Flight, 0) => cfg.game_mode = cfg.game_mode.toggle(),
+                            (SettingsTab::Flight, 1) => {
+                                if !imu_mode {
+                                    cfg.flight_mode = if act.left {
+                                        cfg.flight_mode.prev()
+                                    } else {
+                                        cfg.flight_mode.next()
+                                    };
+                                }
                             }
-                        } else if act.down {
-                            if settings_row + 1 >= rows {
-                                settings_focus_tabs = true;
-                            } else {
-                                settings_row += 1;
+                            (SettingsTab::Flight, 2) => cfg.stick_mode = cfg.stick_mode.toggle(),
+                            (SettingsTab::Flight, 3) => cfg.throttle_mode = cfg.throttle_mode.toggle(),
+
+                            // RATES tab (Row 0 = Axis Sub-Tabs, Row 1 = Preset, Rows 2..=4 = +-10 or Manual Type)
+                            (SettingsTab::Rates, 0) => {
+                                rate_axis = if act.left {
+                                    rate_axis.prev()
+                                } else {
+                                    rate_axis.next()
+                                };
+                                changed = false;
                             }
-                        } else if act.left || act.right || act.select {
-                            match (settings_tab, settings_row) {
-                                // FLIGHT tab
-                                (SettingsTab::Flight, 0) => cfg.game_mode = cfg.game_mode.toggle(),
-                                (SettingsTab::Flight, 1) => {
-                                    if !imu_mode {
-                                        cfg.flight_mode = if act.left {
-                                            cfg.flight_mode.prev()
-                                        } else {
-                                            cfg.flight_mode.next()
-                                        };
-                                    }
-                                }
-                                (SettingsTab::Flight, 2) => cfg.stick_mode = cfg.stick_mode.toggle(),
-                                (SettingsTab::Flight, 3) => cfg.throttle_mode = cfg.throttle_mode.toggle(),
-
-                                // RATES tab
-                                (SettingsTab::Rates, 0) => {
-                                    let next = if act.left {
-                                        cfg.rates.prev_preset()
-                                    } else {
-                                        cfg.rates.next_preset()
-                                    };
-                                    cfg.apply_rate_preset(next);
-                                }
-                                (SettingsTab::Rates, 1) => {
-                                    cfg.rate_center = if act.left {
-                                        cfg.rate_center.saturating_sub(10).max(50)
-                                    } else {
-                                        (cfg.rate_center + 10).min(400)
-                                    };
-                                    cfg.rates = RatesPreset::Custom;
-                                }
-                                (SettingsTab::Rates, 2) => {
-                                    cfg.rate_max = if act.left {
-                                        cfg.rate_max.saturating_sub(20).max(300)
-                                    } else {
-                                        (cfg.rate_max + 20).min(1200)
-                                    };
-                                    cfg.rates = RatesPreset::Custom;
-                                }
-                                (SettingsTab::Rates, 3) => {
-                                    cfg.rate_expo = if act.left {
-                                        cfg.rate_expo.saturating_sub(5)
-                                    } else {
-                                        (cfg.rate_expo + 5).min(90)
-                                    };
-                                    cfg.rates = RatesPreset::Custom;
-                                }
-
-                                // CAMERA tab
-                                (SettingsTab::Camera, 0) => {
-                                    if act.left {
-                                        cfg.camera_tilt_deg = cfg.camera_tilt_deg.saturating_sub(5);
-                                    } else {
-                                        cfg.camera_tilt_deg = (cfg.camera_tilt_deg + 5).min(50);
-                                    }
-                                }
-                                (SettingsTab::Camera, 1) => {
-                                    cfg.fov_deg = if act.left {
-                                        cfg.fov_deg.saturating_sub(5).max(75)
-                                    } else {
-                                        (cfg.fov_deg + 5).min(105)
-                                    };
-                                }
-                                (SettingsTab::Camera, 2) => cfg.analog_filter = !cfg.analog_filter,
-                                (SettingsTab::Camera, 3) => {
-                                    cfg.stick_overlay = if act.left {
-                                        cfg.stick_overlay.prev()
-                                    } else {
-                                        cfg.stick_overlay.next()
-                                    };
-                                    renderer.reset_stick_trail();
-                                }
-                                (SettingsTab::Camera, 4) => cfg.debug_osd = !cfg.debug_osd,
-
-                                // SYSTEM tab
-                                (SettingsTab::System, 0) => cfg.ui_theme = cfg.ui_theme.toggle(),
-                                (SettingsTab::System, 1) => {
-                                    cfg.render_style = if act.left {
-                                        cfg.render_style.prev()
-                                    } else {
-                                        cfg.render_style.next()
-                                    };
-                                }
-                                (SettingsTab::System, 2) => cfg.detail_high = !cfg.detail_high,
-                                (SettingsTab::System, 3) => cfg.sky_detail = !cfg.sky_detail,
-                                (SettingsTab::System, 4) => {
-                                    cfg.sound_on = !cfg.sound_on;
-                                    audio.set_enabled(cfg.sound_on);
-                                }
-                                (SettingsTab::System, 5) => {
-                                    cfg.display_output = if act.left {
-                                        cfg.display_output.prev()
-                                    } else {
-                                        cfg.display_output.next()
-                                    };
-                                    display.sync_hotplug(cfg.display_output, cfg.hdmi_lcd_backlight, true);
-                                    let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
-                                    renderer.set_size(rw, rh);
-                                }
-                                (SettingsTab::System, 6) => {
-                                    cfg.hdmi_resolution = if act.left {
-                                        cfg.hdmi_resolution.prev()
-                                    } else {
-                                        cfg.hdmi_resolution.next()
-                                    };
-                                    let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
-                                    renderer.set_size(rw, rh);
-                                }
-                                (SettingsTab::System, 7) => {
-                                    cfg.hdmi_lcd_backlight = if act.left {
-                                        cfg.hdmi_lcd_backlight.prev()
-                                    } else {
-                                        cfg.hdmi_lcd_backlight.next()
-                                    };
-                                    display.sync_hotplug(cfg.display_output, cfg.hdmi_lcd_backlight, true);
-                                }
-                                _ => {}
+                            (SettingsTab::Rates, 1) => {
+                                let next = if act.left {
+                                    cfg.rates.prev_preset()
+                                } else {
+                                    cfg.rates.next_preset()
+                                };
+                                cfg.apply_rate_preset_for(rate_axis, next);
                             }
+                            (SettingsTab::Rates, r @ 2..=4) => {
+                                let field = match r {
+                                    2 => RateField::Center,
+                                    3 => RateField::Max,
+                                    _ => RateField::Expo,
+                                };
+                                if act.select && !act.left && !act.right {
+                                    rate_edit = Some(String::new());
+                                    changed = false;
+                                } else {
+                                    cfg.step_rate_10(rate_axis, field, act.right);
+                                }
+                            }
+
+                            // CAMERA tab
+                            (SettingsTab::Camera, 0) => {
+                                if act.left {
+                                    cfg.camera_tilt_deg = cfg.camera_tilt_deg.saturating_sub(5);
+                                } else {
+                                    cfg.camera_tilt_deg = (cfg.camera_tilt_deg + 5).min(50);
+                                }
+                            }
+                            (SettingsTab::Camera, 1) => {
+                                cfg.fov_deg = if act.left {
+                                    cfg.fov_deg.saturating_sub(5).max(75)
+                                } else {
+                                    (cfg.fov_deg + 5).min(105)
+                                };
+                            }
+                            (SettingsTab::Camera, 2) => cfg.analog_filter = !cfg.analog_filter,
+                            (SettingsTab::Camera, 3) => {
+                                cfg.stick_overlay = if act.left {
+                                    cfg.stick_overlay.prev()
+                                } else {
+                                    cfg.stick_overlay.next()
+                                };
+                                renderer.reset_stick_trail();
+                            }
+                            (SettingsTab::Camera, 4) => cfg.debug_osd = !cfg.debug_osd,
+
+                            // SYSTEM tab
+                            (SettingsTab::System, 0) => cfg.ui_theme = cfg.ui_theme.toggle(),
+                            (SettingsTab::System, 1) => {
+                                cfg.render_style = if act.left {
+                                    cfg.render_style.prev()
+                                } else {
+                                    cfg.render_style.next()
+                                };
+                            }
+                            (SettingsTab::System, 2) => cfg.detail_high = !cfg.detail_high,
+                            (SettingsTab::System, 3) => cfg.sky_detail = !cfg.sky_detail,
+                            (SettingsTab::System, 4) => {
+                                cfg.sound_on = !cfg.sound_on;
+                                audio.set_enabled(cfg.sound_on);
+                            }
+                            (SettingsTab::System, 5) => {
+                                cfg.display_output = if act.left {
+                                    cfg.display_output.prev()
+                                } else {
+                                    cfg.display_output.next()
+                                };
+                                display.sync_hotplug(cfg.display_output, cfg.hdmi_lcd_backlight, true);
+                                let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
+                                renderer.set_size(rw, rh);
+                            }
+                            (SettingsTab::System, 6) => {
+                                cfg.hdmi_resolution = if act.left {
+                                    cfg.hdmi_resolution.prev()
+                                } else {
+                                    cfg.hdmi_resolution.next()
+                                };
+                                let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
+                                renderer.set_size(rw, rh);
+                            }
+                            (SettingsTab::System, 7) => {
+                                cfg.hdmi_lcd_backlight = if act.left {
+                                    cfg.hdmi_lcd_backlight.prev()
+                                } else {
+                                    cfg.hdmi_lcd_backlight.next()
+                                };
+                                display.sync_hotplug(cfg.display_output, cfg.hdmi_lcd_backlight, true);
+                            }
+                            _ => {
+                                changed = false;
+                            }
+                        }
+                        if changed {
                             cfg.save();
                         }
                     }
@@ -942,6 +993,8 @@ fn main() {
                     settings_tab,
                     settings_row,
                     settings_focus_tabs,
+                    rate_axis,
+                    rate_edit.as_deref(),
                     imu_mode,
                     settings_hdmi_tag.as_deref(),
                     menu_time,
