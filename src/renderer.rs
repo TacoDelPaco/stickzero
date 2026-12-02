@@ -113,6 +113,7 @@ pub enum ControllerAction {
     CalibrateSticks,
     BindAux,
     ToggleThrottleMode,
+    BtBriefing,
     ToggleRawDebug,
     NextDevice,
     ResetMapping,
@@ -127,6 +128,7 @@ impl ControllerAction {
             Self::CalibrateSticks => "CALIBRATE",
             Self::BindAux => "BIND AUX",
             Self::ToggleThrottleMode => "THROTTLE",
+            Self::BtBriefing => "ELRS BT",
             Self::ToggleRawDebug => "DEBUG",
             Self::NextDevice => "NEXT DEV",
             Self::ResetMapping => "RESET MAP",
@@ -139,8 +141,29 @@ impl ControllerAction {
 
 /// Returns the contextual action list shown on the Controller Setup screen
 /// so only options relevant to the connected hardware (USB/BT, IMU, or None) appear.
-pub fn controller_actions(ctrl_src: FlightControlSource, multi_dev: bool) -> &'static [ControllerAction] {
+pub fn controller_actions(
+    ctrl_src: FlightControlSource,
+    multi_dev: bool,
+    is_bt: bool,
+) -> &'static [ControllerAction] {
     match ctrl_src {
+        FlightControlSource::Controller if is_bt && multi_dev => &[
+            ControllerAction::CalibrateSticks,
+            ControllerAction::BindAux,
+            ControllerAction::ToggleThrottleMode,
+            ControllerAction::BtBriefing,
+            ControllerAction::ToggleRawDebug,
+            ControllerAction::NextDevice,
+            ControllerAction::ResetMapping,
+        ],
+        FlightControlSource::Controller if is_bt => &[
+            ControllerAction::CalibrateSticks,
+            ControllerAction::BindAux,
+            ControllerAction::ToggleThrottleMode,
+            ControllerAction::BtBriefing,
+            ControllerAction::ToggleRawDebug,
+            ControllerAction::ResetMapping,
+        ],
         FlightControlSource::Controller if multi_dev => &[
             ControllerAction::CalibrateSticks,
             ControllerAction::BindAux,
@@ -159,11 +182,13 @@ pub fn controller_actions(ctrl_src: FlightControlSource, multi_dev: bool) -> &'s
         FlightControlSource::ImuSimplified => &[
             ControllerAction::ZeroImu,
             ControllerAction::ScanDevices,
+            ControllerAction::BtBriefing,
             ControllerAction::ToggleRawDebug,
             ControllerAction::Back,
         ],
         FlightControlSource::None => &[
             ControllerAction::ScanDevices,
+            ControllerAction::BtBriefing,
             ControllerAction::ResetMapping,
             ControllerAction::Back,
         ],
@@ -3796,6 +3821,112 @@ impl Renderer {
         self.ui_draw_text(cx - (footer.len() as i32) * 3, my + 111, footer, ui.sel_label, 1, false);
     }
 
+    /// First-time Bluetooth setup briefing modal explaining the best ExpressLRS Lua settings
+    /// to prevent BLE queue buildup and progressive input lag on CardputerZero.
+    pub fn render_bt_briefing(
+        &mut self,
+        cfg: &Config,
+        input: &InputManager,
+        from_controller: bool,
+        hdmi_tag: Option<&str>,
+        menu_time: f32,
+    ) {
+        if from_controller {
+            self.render_controller_screen(cfg, input, 0, false, None, menu_time);
+        } else {
+            self.render_main_menu(cfg, 0, input, hdmi_tag, menu_time);
+        }
+
+        let ui = ui_colors(cfg.ui_theme);
+        self.fill_rect_alpha(0, 0, self.w(), self.h(), ui.header_bg, 5);
+
+        let mx = 8;
+        let my = 7;
+        let mw = UI_W - 16; // 304
+        let mh = UI_H - 14; // 156
+        let cx = UI_W / 2;
+
+        let bt_cyan = rgb565(90, 205, 255);
+        let banner_bg = blend_rgb565(ui.header_bg, bt_cyan, 2);
+
+        self.ui_fill_rect(mx, my, mw, mh, ui.bg);
+        self.ui_draw_rect(mx, my, mw, mh, bt_cyan);
+        self.ui_draw_rect(mx + 1, my + 1, mw - 2, mh - 2, blend_rgb565(ui.bg, bt_cyan, 4));
+
+        // Header banner
+        self.ui_fill_rect(mx + 2, my + 2, mw - 4, 17, banner_bg);
+        self.ui_fill_rect(mx + 2, my + 2, 3, 17, bt_cyan);
+        self.ui_draw_hline(mx + 2, mx + mw - 3, my + 19, bt_cyan);
+        self.ui_draw_text(mx + 9, my + 7, "ELRS BLUETOOTH BRIEFING", ui.title, 1, false);
+
+        // Dynamic right pill: flags live high-rate / bursty BT traffic if currently detected
+        let bt_stats = input.bt_link_stats();
+        let (badge_txt, badge_col) = match bt_stats {
+            Some(st) if st.is_rate_too_high() => (format!("NOW:{}Hz!", st.pkt_hz), ui.warn),
+            Some(st) if st.is_bursty_lag() => ("LAG SPIKE".to_string(), ui.warn),
+            _ if !cfg.bt_briefing_seen => ("1ST SETUP".to_string(), bt_cyan),
+            _ => ("BLE GUIDE".to_string(), ui.tag),
+        };
+        let pill_w = (badge_txt.len() as i32) * 6 + 6;
+        let pill_x = mx + mw - pill_w - 6;
+        self.ui_fill_rect(pill_x, my + 5, pill_w, 11, ui.header_bg);
+        self.ui_draw_rect(pill_x, my + 5, pill_w, 11, badge_col);
+        self.ui_draw_text(pill_x + 3, my + 7, &badge_txt, badge_col, 1, false);
+
+        // Alert lead explaining why high ELRS packet rates cause growing BLE lag
+        let lead = match bt_stats {
+            Some(st) if st.is_rate_too_high() => {
+                format!("Radio at {}Hz floods BLE & builds lag!", st.pkt_hz)
+            }
+            _ => "250-500Hz floods BLE & causes growing lag!".to_string(),
+        };
+        self.ui_draw_text(cx - (lead.len() as i32) * 3, my + 24, &lead, ui.warn, 1, false);
+
+        // Recommended ExpressLRS settings card
+        let card_x = mx + 6;
+        let card_y = my + 35;
+        let card_w = mw - 12; // 292
+        let card_h = 65;
+        self.ui_fill_rect(card_x, card_y, card_w, card_h, ui.header_bg);
+        self.ui_draw_rect(card_x, card_y, card_w, card_h, ui.muted);
+        self.ui_fill_rect(card_x + 1, card_y + 1, card_w - 2, 12, blend_rgb565(ui.header_bg, ui.bg, 4));
+        self.ui_draw_hline(card_x + 1, card_x + card_w - 2, card_y + 13, ui.muted);
+        self.ui_draw_text(
+            card_x + 6,
+            card_y + 3,
+            "RADIO: SYS -> ExpressLRS (use SIM model)",
+            bt_cyan,
+            1,
+            false,
+        );
+
+        let rows: [(&str, &str, u16); 4] = [
+            ("Packet Rate", "100Hz Full (50Hz if laggy)", ui.ok),
+            ("Switch Mode", "8ch (Full Res CH1-CH8)", ui.val),
+            ("Telem Ratio", "Off (no RF link in BLE)", ui.val),
+            ("Start BLE", "[BLE Joystick] -> Hold RTN", ui.tag),
+        ];
+        for (i, &(k, v, vcol)) in rows.iter().enumerate() {
+            let ry = card_y + 17 + (i as i32) * 12;
+            if i == 0 {
+                self.ui_fill_rect(card_x + 2, ry - 1, card_w - 4, 10, blend_rgb565(ui.header_bg, ui.ok, 1));
+            }
+            self.ui_draw_text(card_x + 6, ry, k, ui.label, 1, false);
+            self.ui_draw_text(card_x + 82, ry, v, vcol, 1, false);
+        }
+
+        // CardputerZero 2.4 GHz coexistence & USB-C pro tip
+        let tip1 = "Tip: Wi-Fi OFF avoids 2.4GHz BT stutters,";
+        let tip2 = "or use USB-C Host for ~2ms zero-drift input.";
+        self.ui_draw_text(cx - (tip1.len() as i32) * 3, my + 106, tip1, ui.title, 1, false);
+        self.ui_draw_text(cx - (tip2.len() as i32) * 3, my + 117, tip2, ui.muted, 1, false);
+
+        // Footer bar
+        self.ui_draw_hline(mx + 8, mx + mw - 9, my + 132, ui.muted);
+        let footer = "[Ent/Esc] Got It! | Controller -> ELRS BT";
+        self.ui_draw_text(cx - (footer.len() as i32) * 3, my + 139, footer, ui.sel_label, 1, false);
+    }
+
     pub fn render_drone_tuning_menu(&mut self, cfg: &Config, selected: usize, menu_time: f32) {
         let ui = ui_colors(cfg.ui_theme);
         self.render_menu_backdrop(cfg, menu_time, 5);
@@ -4251,7 +4382,8 @@ impl Renderer {
         self.draw_topbar("CONTROLLER", header_tag, Some(dot_col), ui);
 
         let multi_dev = input.candidate_count > 1;
-        let actions = controller_actions(ctrl_src, multi_dev);
+        let is_bt = input.is_bluetooth_controller();
+        let actions = controller_actions(ctrl_src, multi_dev, is_bt);
         let sel = selected.min(actions.len().saturating_sub(1));
         let wizard_active = input.calib.is_some() || input.aux_wiz.is_some();
 
@@ -4262,10 +4394,13 @@ impl Renderer {
         let nav_h = 128;
         self.ui_draw_panel(nav_x, nav_y, nav_w, nav_h, ui.bg, ui.muted, 7);
 
-        let compact = actions.len() >= 6;
-        let row_step = if compact { 20 } else { 23 };
-        let row_h = if compact { 17 } else { 19 };
-        let start_y = nav_y + 4;
+        let (row_step, row_h, start_y) = if actions.len() >= 7 {
+            (17, 15, nav_y + 4)
+        } else if actions.len() >= 6 {
+            (20, 17, nav_y + 4)
+        } else {
+            (23, 19, nav_y + 4)
+        };
 
         for (i, &act) in actions.iter().enumerate() {
             let y = start_y + (i as i32) * row_step;
@@ -4315,6 +4450,12 @@ impl Renderer {
                     };
                     let bx = nav_x + nav_w - 9 - (badge.len() as i32) * 6;
                     self.ui_draw_text(bx, ty, badge, if is_sel { ui.sel_val } else { ui.tag }, 1, false);
+                }
+                ControllerAction::BtBriefing => {
+                    let badge = "TIP";
+                    let bcol = if is_sel { ui.sel_val } else { rgb565(90, 205, 255) };
+                    let bx = nav_x + nav_w - 9 - (badge.len() as i32) * 6;
+                    self.ui_draw_text(bx, ty, badge, bcol, 1, false);
                 }
                 ControllerAction::ToggleRawDebug => {
                     let badge = if raw_debug { "ON" } else { "OFF" };
@@ -4399,12 +4540,17 @@ impl Renderer {
             match ctrl_src {
                 FlightControlSource::Controller if raw_debug => {
                     self.ui_draw_text(cx + 6, cy + 5, "RAW DIAGNOSTICS", ui.tag, 1, false);
-                    let dev_tag = if multi_dev {
-                        format!("{} DEVS", input.candidate_count)
-                    } else {
-                        "EVDEV".to_string()
+                    let bt_stats = input.bt_link_stats();
+                    let (dev_tag, dev_col) = match bt_stats {
+                        Some(st) if st.pkt_hz > 0 => {
+                            let tag = format!("{} {}Hz", if st.hidraw_direct { "RAW" } else { "BT" }, st.pkt_hz);
+                            let col = if st.is_rate_too_high() || st.is_bursty_lag() { ui.warn } else { ui.ok };
+                            (tag, col)
+                        }
+                        _ if multi_dev => (format!("{} DEVS", input.candidate_count), ui.ok),
+                        _ => ("EVDEV".to_string(), ui.ok),
                     };
-                    self.ui_draw_text(cx + cw - (dev_tag.len() as i32) * 6 - 6, cy + 5, &dev_tag, ui.ok, 1, false);
+                    self.ui_draw_text(cx + cw - (dev_tag.len() as i32) * 6 - 6, cy + 5, &dev_tag, dev_col, 1, false);
 
                     let sticks = input.flight_sticks(cfg);
                     let bars: [(&str, f32, String); 4] = [
@@ -4435,8 +4581,23 @@ impl Renderer {
                     if !l2.is_empty() {
                         self.ui_draw_text(cx + 6, cy + 104, &l2, ui.ok, 1, false);
                     }
-                    let note = status_note.unwrap_or("Toggle DEBUG off for Gimbals");
-                    self.ui_draw_text(cx + 6, cy + 116, note, ui.muted, 1, false);
+                    let (note_str, note_col) = if let Some(msg) = status_note {
+                        (msg.to_string(), ui.ok)
+                    } else if let Some(st) = bt_stats {
+                        let txt = format!(
+                            "BT:{}Hz GAP:{}ms BST:{} {}",
+                            st.pkt_hz,
+                            st.max_gap_ms,
+                            st.max_burst,
+                            if st.hidraw_direct { "RAW" } else { "EV" }
+                        );
+                        let col = if st.is_rate_too_high() || st.is_bursty_lag() { ui.warn } else { ui.muted };
+                        (txt, col)
+                    } else {
+                        ("Toggle DEBUG off for Gimbals".to_string(), ui.muted)
+                    };
+                    let trimmed: String = note_str.chars().take(30).collect();
+                    self.ui_draw_text(cx + 6, cy + 116, &trimmed, note_col, 1, false);
                 }
                 FlightControlSource::Controller => {
                     let cname: String = input.controller_name().chars().take(24).collect();
@@ -4479,9 +4640,23 @@ impl Renderer {
                         self.ui_draw_text(px + 3, py + 3, &trim, if bound { ui.title } else { ui.muted }, 1, false);
                     }
 
-                    let note = status_note.unwrap_or("Move sticks to test response");
-                    let ncol = if status_note.is_some() { ui.ok } else { ui.muted };
-                    self.ui_draw_text(cx + 6, cy + 116, note, ncol, 1, false);
+                    let (note_str, ncol) = if let Some(msg) = status_note {
+                        (msg.to_string(), ui.ok)
+                    } else if let Some(st) = input.bt_link_stats() {
+                        if st.is_rate_too_high() {
+                            (format!("! {}Hz floods BT -> 100/50Hz", st.pkt_hz), ui.warn)
+                        } else if st.is_bursty_lag() {
+                            ("! BT bursts -> 50Hz / WiFi off".to_string(), ui.warn)
+                        } else if st.pkt_hz > 0 {
+                            (format!("BT {}Hz OK | Move sticks", st.pkt_hz), ui.ok)
+                        } else {
+                            ("Move sticks | ELRS BT tips".to_string(), ui.muted)
+                        }
+                    } else {
+                        ("Move sticks to test response".to_string(), ui.muted)
+                    };
+                    let trimmed: String = note_str.chars().take(30).collect();
+                    self.ui_draw_text(cx + 6, cy + 116, &trimmed, ncol, 1, false);
                 }
                 FlightControlSource::ImuSimplified if raw_debug => {
                     self.ui_draw_text(cx + 6, cy + 5, "IMU DIAGNOSTICS", ui.tag, 1, false);
@@ -4633,29 +4808,38 @@ mod tests {
 
     #[test]
     fn test_controller_actions_adapt_to_hardware() {
-        let none_acts = controller_actions(FlightControlSource::None, false);
+        let none_acts = controller_actions(FlightControlSource::None, false, false);
         assert!(!none_acts.contains(&ControllerAction::ToggleRawDebug));
         assert!(!none_acts.contains(&ControllerAction::CalibrateSticks));
         assert!(none_acts.contains(&ControllerAction::ScanDevices));
+        assert!(none_acts.contains(&ControllerAction::BtBriefing));
 
-        let imu_acts = controller_actions(FlightControlSource::ImuSimplified, false);
+        let imu_acts = controller_actions(FlightControlSource::ImuSimplified, false, false);
         assert!(imu_acts.contains(&ControllerAction::ZeroImu));
+        assert!(imu_acts.contains(&ControllerAction::BtBriefing));
         assert!(imu_acts.contains(&ControllerAction::ToggleRawDebug));
         assert!(!imu_acts.contains(&ControllerAction::BindAux));
 
-        let ctrl_single = controller_actions(FlightControlSource::Controller, false);
-        assert!(ctrl_single.contains(&ControllerAction::CalibrateSticks));
-        assert!(ctrl_single.contains(&ControllerAction::BindAux));
-        assert!(!ctrl_single.contains(&ControllerAction::NextDevice));
+        let ctrl_usb = controller_actions(FlightControlSource::Controller, false, false);
+        assert!(ctrl_usb.contains(&ControllerAction::CalibrateSticks));
+        assert!(ctrl_usb.contains(&ControllerAction::BindAux));
+        assert!(!ctrl_usb.contains(&ControllerAction::BtBriefing));
+        assert!(!ctrl_usb.contains(&ControllerAction::NextDevice));
 
-        let ctrl_multi = controller_actions(FlightControlSource::Controller, true);
-        assert!(ctrl_multi.contains(&ControllerAction::NextDevice));
+        let ctrl_bt = controller_actions(FlightControlSource::Controller, false, true);
+        assert!(ctrl_bt.contains(&ControllerAction::BtBriefing));
+        assert!(!ctrl_bt.contains(&ControllerAction::NextDevice));
+
+        let ctrl_bt_multi = controller_actions(FlightControlSource::Controller, true, true);
+        assert!(ctrl_bt_multi.contains(&ControllerAction::BtBriefing));
+        assert!(ctrl_bt_multi.contains(&ControllerAction::NextDevice));
     }
 
     #[test]
     fn test_steam_sim_menus_render_across_resolutions() {
         let mut cfg = Config::default();
         let input = InputManager::new();
+        let demo_bt = InputManager::demo_radio_for_preview();
         let quad = QuadState::spawn(&TRACKS[0], &cfg);
 
         for (w, h) in [(320, 170), (640, 360)] {
@@ -4680,6 +4864,10 @@ mod tests {
                 r.render_pause_menu(&cfg, &quad, 0);
                 r.render_controller_screen(&cfg, &input, 0, false, None, 0.5);
                 r.render_controller_screen(&cfg, &input, 0, true, Some("Devices rescanned"), 0.5);
+                r.render_controller_screen(&cfg, &demo_bt, 3, false, None, 0.5);
+                r.render_controller_screen(&cfg, &demo_bt, 4, true, None, 0.5);
+                r.render_bt_briefing(&cfg, &demo_bt, false, Some("720p"), 0.5);
+                r.render_bt_briefing(&cfg, &demo_bt, true, None, 0.5);
             }
             assert!(r.fb.iter().any(|&px| px != r.fb[0]));
         }

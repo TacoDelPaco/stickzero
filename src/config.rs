@@ -835,6 +835,7 @@ pub struct Config {
     pub display_output: DisplayOutput,
     pub hdmi_resolution: HdmiResolution,
     pub hdmi_lcd_backlight: HdmiLcdBacklight,
+    pub bt_briefing_seen: bool,
     pub best_laps_ms: [u32; 4],
 }
 
@@ -885,6 +886,7 @@ impl Default for Config {
             display_output: DisplayOutput::Auto,
             hdmi_resolution: HdmiResolution::Hd640,
             hdmi_lcd_backlight: HdmiLcdBacklight::Dim,
+            bt_briefing_seen: false,
             best_laps_ms: [0; 4],
         }
     }
@@ -1054,6 +1056,7 @@ impl Config {
                 "display_output" => cfg.display_output = DisplayOutput::parse(v),
                 "hdmi_resolution" => cfg.hdmi_resolution = HdmiResolution::parse(v),
                 "hdmi_lcd_backlight" => cfg.hdmi_lcd_backlight = HdmiLcdBacklight::parse(v),
+                "bt_briefing_seen" => cfg.bt_briefing_seen = v == "1",
                 "best0" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[0] = ms; },
                 "best1" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[1] = ms; },
                 "best2" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[2] = ms; },
@@ -1143,7 +1146,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         let out = format!(
-            "quad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
+            "quad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1173,6 +1176,7 @@ impl Config {
             self.aux_arm.serialize(),
             self.aux_mode.serialize(),
             self.aux_turtle.serialize(),
+            self.bt_briefing_seen as u8,
             self.best_laps_ms[0],
             self.best_laps_ms[1],
             self.best_laps_ms[2],

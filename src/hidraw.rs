@@ -63,8 +63,12 @@ pub struct HidrawSidecar {
     pub fd: i32,
     pub has_report_ids: bool,
     pub axes: Vec<RecoveredHidAxis>,
-    /// Bitmask (`1u64 << code`) of `axes[]` slots driven by this hidraw sidecar.
+    /// Bitmask (`1u64 << code`) of all `axes[]` slots driven by this hidraw sidecar.
     pub axis_mask: u64,
+    /// Bitmask (`1u64 << code`) of axes absent from `evdev` (recovered exclusively by hidraw).
+    pub recovered_mask: u64,
+    /// True when primary stick axes are decoded directly from raw HID reports (bypassing kernel `fuzz`).
+    pub direct_sticks: bool,
 }
 
 impl HidrawSidecar {
@@ -306,10 +310,28 @@ pub fn parse_hid_descriptor(desc: &[u8]) -> ParsedHidDescriptor {
 /// Crucially, ExpressLRS BLE Joystick's duplicate 2nd `Slider` (`0x36`, CH8 / AUX 4 / SD)
 /// is mapped to `ABS_RUDDER` (`7` = `A7+`) whenever `ABS_RUDDER` is not already claimed by
 /// `evdev`, matching EdgeTX USB's `Dial` (`0x37` -> `ABS_RUDDER` = `A7+`) 1-to-1!
+#[cfg(test)]
 pub fn plan_recovered_axes(
     parsed: &ParsedHidDescriptor,
     evdev_axes: &[AxisCal; ABS_MAX + 1],
 ) -> Vec<RecoveredHidAxis> {
+    plan_hidraw_axes(parsed, evdev_axes, false).0
+}
+
+/// Plan which HID axes to decode from `/dev/hidraw*`.
+///
+/// Always recovers any duplicate/missing axes dropped by Linux `hid-input` (e.g. ELRS BLE CH8 -> `ABS_RUDDER`).
+/// When `direct_all_axes` is true (used for Bluetooth RC radios like ExpressLRS BLE), also promotes
+/// matching primary `0x30..=0x37` axes onto the direct raw HID path so all 8 channels update atomically
+/// from a single 20-byte BLE packet — completely bypassing Linux `hid-input`'s default `(max-min)>>8`
+/// `fuzz` smoothing filter and multi-event evdev splitting, while also providing exact live BLE packet Hz!
+///
+/// Returns `(planned_axes, recovered_mask, direct_sticks)`.
+pub fn plan_hidraw_axes(
+    parsed: &ParsedHidDescriptor,
+    evdev_axes: &[AxisCal; ABS_MAX + 1],
+    direct_all_axes: bool,
+) -> (Vec<RecoveredHidAxis>, u64, bool) {
     let mut claimed = [false; ABS_MAX + 1];
     for code in 0..=ABS_MAX {
         if evdev_axes[code].present {
@@ -320,7 +342,9 @@ pub fn plan_recovered_axes(
     claimed[ABS_HAT0X as usize] = true;
     claimed[ABS_HAT0Y as usize] = true;
 
-    let mut recovered = Vec::new();
+    let mut planned = Vec::new();
+    let mut recovered_mask = 0u64;
+    let mut direct_primary_count = 0usize;
 
     for field in &parsed.axes {
         if field.logical_max <= field.logical_min || field.bit_size == 0 || field.bit_size > 32 {
@@ -329,10 +353,30 @@ pub fn plan_recovered_axes(
 
         let base_code = (field.usage_id & 0x0F) as usize;
         if field.occurrence == 0 {
-            // Primary occurrence: only recover if Linux evdev somehow failed to expose it.
             if base_code <= ABS_MAX && !claimed[base_code] {
+                // Primary occurrence missing from evdev: recover it.
                 claimed[base_code] = true;
-                recovered.push(RecoveredHidAxis {
+                if base_code < 64 {
+                    recovered_mask |= 1u64 << base_code;
+                }
+                planned.push(RecoveredHidAxis {
+                    evdev_code: base_code,
+                    report_id: field.report_id,
+                    bit_offset: field.bit_offset,
+                    bit_size: field.bit_size,
+                    logical_min: field.logical_min,
+                    logical_max: field.logical_max,
+                });
+            } else if direct_all_axes
+                && base_code <= ABS_RUDDER as usize
+                && evdev_axes[base_code].present
+                && evdev_axes[base_code].min == field.logical_min
+                && evdev_axes[base_code].max == field.logical_max
+            {
+                // Primary occurrence matches Linux `hid-input` mapping 1-to-1: decode directly
+                // from raw BLE HID packets to bypass kernel `fuzz` EMA lag and measure raw Hz.
+                direct_primary_count += 1;
+                planned.push(RecoveredHidAxis {
                     evdev_code: base_code,
                     report_id: field.report_id,
                     bit_offset: field.bit_offset,
@@ -357,7 +401,10 @@ pub fn plan_recovered_axes(
 
         if let Some(code) = target_code {
             claimed[code] = true;
-            recovered.push(RecoveredHidAxis {
+            if code < 64 {
+                recovered_mask |= 1u64 << code;
+            }
+            planned.push(RecoveredHidAxis {
                 evdev_code: code,
                 report_id: field.report_id,
                 bit_offset: field.bit_offset,
@@ -368,7 +415,8 @@ pub fn plan_recovered_axes(
         }
     }
 
-    recovered
+    let direct_sticks = direct_all_axes && direct_primary_count >= 4;
+    (planned, recovered_mask, direct_sticks)
 }
 
 /// Extract a signed or unsigned little-endian bitfield from a raw HID report.
@@ -456,14 +504,17 @@ pub fn find_hidraw_for_event(event_path: &str) -> Option<String> {
     None
 }
 
-/// Probe the sibling `/dev/hidraw*` for `event_path` and open a sidecar ONLY if the HID
-/// Report Descriptor contains duplicate/missing axes that Linux `evdev` dropped.
+/// Probe the sibling `/dev/hidraw*` for `event_path` and open a sidecar when either:
+/// - the HID Report Descriptor contains duplicate/missing axes dropped by Linux `evdev`, OR
+/// - `direct_all_axes` is true (Bluetooth RC radios like ExpressLRS BLE) so all stick/switch axes
+///   decode atomically straight from raw BLE packets without Linux `hid-input` `fuzz` lag.
 ///
 /// For normal USB radios and gamepads whose axes are all already exposed via `evdev`,
 /// this closes the fd immediately and returns `None` (zero runtime overhead).
 pub fn probe_hidraw_sidecar(
     event_path: &str,
     evdev_axes: &[AxisCal; ABS_MAX + 1],
+    direct_all_axes: bool,
 ) -> Option<HidrawSidecar> {
     let hidraw_path = find_hidraw_for_event(event_path)?;
     let cpath = CString::new(hidraw_path.as_str()).ok()?;
@@ -490,14 +541,15 @@ pub fn probe_hidraw_sidecar(
 
     let len = (desc.size as usize).min(HID_MAX_DESCRIPTOR_SIZE);
     let parsed = parse_hid_descriptor(&desc.value[..len]);
-    let recovered = plan_recovered_axes(&parsed, evdev_axes);
-    if recovered.is_empty() {
+    let (axes, recovered_mask, direct_sticks) =
+        plan_hidraw_axes(&parsed, evdev_axes, direct_all_axes);
+    if axes.is_empty() {
         unsafe { close(fd) };
         return None;
     }
 
     let mut axis_mask = 0u64;
-    for ax in &recovered {
+    for ax in &axes {
         if ax.evdev_code < 64 {
             axis_mask |= 1u64 << ax.evdev_code;
         }
@@ -506,8 +558,10 @@ pub fn probe_hidraw_sidecar(
     Some(HidrawSidecar {
         fd,
         has_report_ids: parsed.has_report_ids,
-        axes: recovered,
+        axes,
         axis_mask,
+        recovered_mask,
+        direct_sticks,
     })
 }
 
@@ -619,6 +673,8 @@ mod tests {
             has_report_ids: true,
             axes: recovered,
             axis_mask: 1u64 << ABS_RUDDER,
+            recovered_mask: 1u64 << ABS_RUDDER,
+            direct_sticks: false,
         };
 
         assert!(sidecar.apply_report(&report_sd_low, &mut evdev_axes));
@@ -627,6 +683,58 @@ mod tests {
 
         assert!(sidecar.apply_report(&report_sd_high, &mut evdev_axes));
         assert!(evdev_axes[ABS_RUDDER as usize].raw_norm() > 0.95);
+    }
+
+    #[test]
+    fn test_elrs_ble_direct_all_axes_decodes_all_8_channels_atomically() {
+        let desc = elrs_ble_descriptor_single_input();
+        let parsed = parse_hid_descriptor(&desc);
+
+        // Simulate Linux evdev for ELRS BLE: axes 0..=6 present, axis 7 dropped.
+        let mut evdev_axes = [AxisCal::default(); ABS_MAX + 1];
+        for c in 0..=6 {
+            evdev_axes[c] = AxisCal {
+                present: true,
+                min: 0,
+                max: 32767,
+                value: 16384,
+            };
+        }
+
+        let (axes, recovered_mask, direct_sticks) = plan_hidraw_axes(&parsed, &evdev_axes, true);
+        assert!(direct_sticks, "ELRS BLE should promote all stick axes onto zero-fuzz hidraw");
+        assert_eq!(axes.len(), 8);
+        assert_eq!(recovered_mask, 1u64 << ABS_RUDDER);
+
+        let mut axis_mask = 0u64;
+        for ax in &axes {
+            axis_mask |= 1u64 << ax.evdev_code;
+        }
+        assert_eq!(axis_mask, 0xFF, "All 8 channels (0..=7) should be driven atomically");
+
+        let sidecar = HidrawSidecar {
+            fd: -1,
+            has_report_ids: true,
+            axes,
+            axis_mask,
+            recovered_mask,
+            direct_sticks,
+        };
+
+        // ReportID=3, Buttons=0, X=16393, Y=16393, Z=19, Rz=19, Rx=19, Ry=16393, Slider1=16613, Slider2=32767
+        let report: [u8; 20] = [
+            0x03, 0x00, 0x00, 0x09, 0x40, 0x09, 0x40, 0x13, 0x00, 0x13, 0x00, 0x13, 0x00, 0x09,
+            0x40, 0xE5, 0x40, 0xFF, 0x7F, 0x00,
+        ];
+        assert!(sidecar.apply_report(&report, &mut evdev_axes));
+        assert_eq!(evdev_axes[ABS_X as usize].value, 16393);
+        assert_eq!(evdev_axes[ABS_Y as usize].value, 16393);
+        assert_eq!(evdev_axes[ABS_Z as usize].value, 19);
+        assert_eq!(evdev_axes[ABS_RZ as usize].value, 19);
+        assert_eq!(evdev_axes[ABS_RX as usize].value, 19);
+        assert_eq!(evdev_axes[ABS_RY as usize].value, 16393);
+        assert_eq!(evdev_axes[ABS_THROTTLE as usize].value, 16613);
+        assert_eq!(evdev_axes[ABS_RUDDER as usize].value, 32767);
     }
 
     #[test]

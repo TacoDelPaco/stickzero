@@ -153,6 +153,96 @@ fn stop_bt_discovery_async() {
         });
 }
 
+/// Live Bluetooth/HID link health telemetry computed lock-free on the background reader thread.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BtLinkStats {
+    /// Measured incoming HID report rate (Hz) over the last 1-second window.
+    pub pkt_hz: u16,
+    /// Peak active inter-packet gap (ms) during the last window (idle gaps >= 500ms ignored).
+    pub max_gap_ms: u16,
+    /// Peak number of reports drained in a single poll() wakeup (1-2 normal; >=4 indicates BLE bursts).
+    pub max_burst: u8,
+    /// True when primary stick axes decode directly from zero-fuzz `/dev/hidraw*`.
+    pub hidraw_direct: bool,
+}
+
+impl BtLinkStats {
+    /// True when the transmitter is sending faster than a 7.5-8.75ms BLE link can sustainably drain
+    /// (e.g. ExpressLRS left at 150/250/333/500Hz instead of 100Hz Full or 50Hz).
+    #[inline]
+    pub fn is_rate_too_high(&self) -> bool {
+        self.pkt_hz > 130
+    }
+
+    /// True when BLE packets are stalling and arriving in queued catch-up bursts.
+    #[inline]
+    pub fn is_bursty_lag(&self) -> bool {
+        self.max_gap_ms >= 45 && self.max_burst >= 4
+    }
+}
+
+struct BtLinkTracker {
+    window_start: Instant,
+    last_pkt: Option<Instant>,
+    win_pkts: u32,
+    win_max_gap_ms: u16,
+    win_max_burst: u8,
+    pub published: BtLinkStats,
+}
+
+impl BtLinkTracker {
+    fn new(hidraw_direct: bool) -> Self {
+        Self {
+            window_start: Instant::now(),
+            last_pkt: None,
+            win_pkts: 0,
+            win_max_gap_ms: 0,
+            win_max_burst: 0,
+            published: BtLinkStats {
+                hidraw_direct,
+                ..BtLinkStats::default()
+            },
+        }
+    }
+
+    fn record(&mut self, now: Instant, wakeup_pkts: u32) -> bool {
+        if wakeup_pkts > 0 {
+            if let Some(prev) = self.last_pkt {
+                let gap_ms = now.saturating_duration_since(prev).as_millis();
+                if gap_ms < 500 {
+                    self.win_max_gap_ms = self.win_max_gap_ms.max(gap_ms as u16);
+                }
+            }
+            self.last_pkt = Some(now);
+            self.win_pkts = self.win_pkts.saturating_add(wakeup_pkts);
+            self.win_max_burst = self.win_max_burst.max(wakeup_pkts.min(255) as u8);
+        }
+
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed >= Duration::from_secs(1) {
+            let ms = elapsed.as_millis().max(1) as u64;
+            self.published.pkt_hz = ((self.win_pkts as u64) * 1000 / ms).min(u16::MAX as u64) as u16;
+            self.published.max_gap_ms = self.win_max_gap_ms;
+            self.published.max_burst = self.win_max_burst;
+            self.window_start = now;
+            self.win_pkts = 0;
+            self.win_max_gap_ms = 0;
+            self.win_max_burst = 0;
+            return true;
+        }
+
+        if self.published.pkt_hz == 0 && self.win_pkts >= 10 && elapsed >= Duration::from_millis(250) {
+            let ms = elapsed.as_millis().max(1) as u64;
+            self.published.pkt_hz = ((self.win_pkts as u64) * 1000 / ms).min(u16::MAX as u64) as u16;
+            self.published.max_gap_ms = self.win_max_gap_ms;
+            self.published.max_burst = self.win_max_burst;
+            return true;
+        }
+
+        false
+    }
+}
+
 struct GamepadLiveState {
     axes: [AxisCal; ABS_MAX + 1],
     keys_down: [u64; MAX_KEY_CODE / 64],
@@ -161,17 +251,20 @@ struct GamepadLiveState {
     hat_down: bool,
     hat_left: bool,
     hat_right: bool,
+    bt_stats: BtLinkStats,
     disconnected: bool,
 }
 
 /// Dedicated zero-contention background evdev + optional hidraw drain loop.
 ///
 /// Sits on `poll(2)` (0% CPU when idle, <0.1 ms wakeup when a Bluetooth/USB HID packet
-/// arrives) and drains up to 256 evdev events per `read(2)` syscall plus any sibling
-/// `/dev/hidraw*` sidecar packets into thread-local state BEFORE acquiring the shared
-/// mutex once per wakeup. This guarantees:
+/// arrives) and drains ALL queued evdev events strictly to `EAGAIN` plus all queued
+/// `/dev/hidraw*` packets into thread-local state BEFORE acquiring the shared mutex
+/// once per wakeup. This guarantees:
 /// - The 60 Hz render thread never blocks waiting on `read(2)` or `ioctl(2)` syscalls.
-/// - Bursty BLE packets always collapse straight to the newest stick/switch sample.
+/// - Bursty BLE catch-up packets always collapse straight to the newest stick/switch sample.
+/// - Bluetooth RC radios decode all 8 channels atomically from raw `/dev/hidraw*` packets,
+///   bypassing Linux `hid-input`'s default `fuzz` EMA lag filter.
 /// - `SYN_DROPPED` discards partial frames until `SYN_REPORT` and resyncs lock-free.
 /// - ExpressLRS BLE CH8 (duplicate `Slider` 0x36) stays live on `ABS_RUDDER` (`A7+`).
 fn gamepad_reader_thread(
@@ -189,6 +282,7 @@ fn gamepad_reader_thread(
 
     let mut local_pressed: Vec<u16> = Vec::with_capacity(16);
     let mut dropping = false;
+    let mut tracker = BtLinkTracker::new(hidraw.as_ref().map(|h| h.direct_sticks).unwrap_or(false));
 
     while !stop.load(Ordering::Relaxed) {
         let mut pfds = [
@@ -217,6 +311,11 @@ fn gamepad_reader_thread(
             break;
         }
         if pr == 0 {
+            if tracker.record(Instant::now(), 0) {
+                if let Ok(mut st) = shared.lock() {
+                    st.bt_stats = tracker.published;
+                }
+            }
             continue;
         }
 
@@ -236,9 +335,11 @@ fn gamepad_reader_thread(
         let mut hat_down = false;
         let mut hat_left = false;
         let mut hat_right = false;
+        let mut evdev_pkts = 0u32;
+        let mut hidraw_pkts = 0u32;
         local_pressed.clear();
 
-        // 1. Drain ALL queued evdev events into thread-local state (zero mutex contention!)
+        // 1. Drain ALL queued evdev events strictly to EAGAIN into thread-local state (zero mutex contention!)
         if (pfds[0].revents & POLLIN) != 0 {
             loop {
                 let n =
@@ -264,6 +365,9 @@ fn gamepad_reader_thread(
                             continue;
                         }
                         match ev.type_ {
+                            EV_SYN if ev.code == SYN_REPORT => {
+                                evdev_pkts = evdev_pkts.saturating_add(1);
+                            }
                             EV_ABS => {
                                 let c = ev.code as usize;
                                 if c <= ABS_MAX && (hidraw_mask & (1u64 << c)) == 0 {
@@ -307,9 +411,6 @@ fn gamepad_reader_thread(
                             _ => {}
                         }
                     }
-                    if count < ev_buf.len() {
-                        break;
-                    }
                 } else if n == 0 {
                     disconnected = true;
                     break;
@@ -332,7 +433,7 @@ fn gamepad_reader_thread(
             }
         }
 
-        // 2. Drain ALL queued sibling /dev/hidraw* packets, keeping the very latest sample
+        // 2. Drain ALL queued sibling /dev/hidraw* packets strictly to EAGAIN, keeping the very latest sample
         if let Some(ref sidecar) = hidraw {
             let mut drop_hidraw = false;
             if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0
@@ -352,6 +453,7 @@ fn gamepad_reader_thread(
                         let len = (n as usize).min(raw_buf.len());
                         if sidecar.apply_report(&raw_buf[..len], &mut local_axes) {
                             dirty = true;
+                            hidraw_pkts = hidraw_pkts.saturating_add(1);
                         }
                     } else if n == 0 {
                         drop_hidraw = true;
@@ -371,11 +473,19 @@ fn gamepad_reader_thread(
                 if let Some(old) = hidraw.take() {
                     unsafe { close(old.fd) };
                 }
+                tracker.published.hidraw_direct = false;
+                if !disconnected {
+                    resync_device_state(fd, &mut local_axes, &mut local_keys_down, 0);
+                    dirty = true;
+                }
             }
         }
 
+        let wakeup_pkts = if hidraw.is_some() { hidraw_pkts } else { evdev_pkts };
+        let stats_updated = tracker.record(Instant::now(), wakeup_pkts);
+
         // 3. Publish latest drained snapshot in a single sub-microsecond critical section
-        if dirty || disconnected {
+        if dirty || stats_updated || disconnected {
             if let Ok(mut st) = shared.lock() {
                 if dirty {
                     st.axes = local_axes;
@@ -389,6 +499,9 @@ fn gamepad_reader_thread(
                     st.hat_down |= hat_down;
                     st.hat_left |= hat_left;
                     st.hat_right |= hat_right;
+                }
+                if stats_updated || dirty {
+                    st.bt_stats = tracker.published;
                 }
                 if disconnected {
                     st.disconnected = true;
@@ -483,6 +596,7 @@ fn joydev_reader_thread(
     let ev_size = std::mem::size_of::<JsEvent>();
     let buf_bytes = ev_buf.len() * ev_size;
     let mut local_pressed: Vec<u16> = Vec::with_capacity(16);
+    let mut tracker = BtLinkTracker::new(false);
 
     while !stop.load(Ordering::Relaxed) {
         let mut pfd = PollFd {
@@ -502,6 +616,11 @@ fn joydev_reader_thread(
             break;
         }
         if pr == 0 {
+            if tracker.record(Instant::now(), 0) {
+                if let Ok(mut st) = shared.lock() {
+                    st.bt_stats = tracker.published;
+                }
+            }
             continue;
         }
         if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0 {
@@ -517,6 +636,7 @@ fn joydev_reader_thread(
         let mut hat_down = false;
         let mut hat_left = false;
         let mut hat_right = false;
+        let mut wakeup_events = 0u32;
         local_pressed.clear();
 
         if (pfd.revents & POLLIN) != 0 {
@@ -537,10 +657,8 @@ fn joydev_reader_thread(
                             &mut hat_right,
                         ) {
                             dirty = true;
+                            wakeup_events = wakeup_events.saturating_add(1);
                         }
-                    }
-                    if count < ev_buf.len() {
-                        break;
                     }
                 } else if n == 0 {
                     disconnected = true;
@@ -556,7 +674,9 @@ fn joydev_reader_thread(
             }
         }
 
-        if dirty || disconnected {
+        let stats_updated = tracker.record(Instant::now(), u32::from(wakeup_events > 0));
+
+        if dirty || stats_updated || disconnected {
             if let Ok(mut st) = shared.lock() {
                 if dirty {
                     st.axes = local_axes;
@@ -570,6 +690,9 @@ fn joydev_reader_thread(
                     st.hat_down |= hat_down;
                     st.hat_left |= hat_left;
                     st.hat_right |= hat_right;
+                }
+                if stats_updated || dirty {
+                    st.bt_stats = tracker.published;
                 }
                 if disconnected {
                     st.disconnected = true;
@@ -602,6 +725,8 @@ pub struct GamepadDevice {
     pub frame_btn_pressed: Option<u16>,
     /// Last button code ever pressed (for live diagnostics on Controller screen)
     pub last_btn_seen: Option<u16>,
+    /// Live Bluetooth / HID link rate & burst telemetry
+    pub bt_stats: BtLinkStats,
 }
 
 impl GamepadDevice {
@@ -617,28 +742,39 @@ impl GamepadDevice {
         let clk = CLOCK_MONOTONIC;
         let _ = unsafe { ioctl(fd, eviocsclockid(), &clk) };
 
-        // Probe sibling /dev/hidraw* to recover duplicate/dropped HID axes (e.g. ELRS BLE CH8 -> A7+)
-        let hidraw = probe_hidraw_sidecar(&path, &axes);
-        let hidraw_mask = if let Some(ref sidecar) = hidraw {
+        // Probe sibling /dev/hidraw* to:
+        // 1. Recover duplicate/dropped HID axes (e.g. ELRS BLE CH8 -> A7+), AND
+        // 2. On Bluetooth RC radios, decode all 8 channels directly from raw BLE packets
+        //    to bypass Linux `hid-input`'s default `(max-min)>>8` fuzz EMA lag filter.
+        let direct_bt_radio = bustype == BUS_BLUETOOTH && kind == ControllerKind::RcRadio;
+        let hidraw = probe_hidraw_sidecar(&path, &axes, direct_bt_radio);
+        let (recovered_mask, direct_sticks) = if let Some(ref sidecar) = hidraw {
             for ax in &sidecar.axes {
-                axes[ax.evdev_code] = AxisCal {
-                    present: true,
-                    min: ax.logical_min,
-                    max: ax.logical_max,
-                    value: ax.logical_min + (ax.logical_max - ax.logical_min) / 2,
-                };
+                if !axes[ax.evdev_code].present {
+                    axes[ax.evdev_code] = AxisCal {
+                        present: true,
+                        min: ax.logical_min,
+                        max: ax.logical_max,
+                        value: ax.logical_min + (ax.logical_max - ax.logical_min) / 2,
+                    };
+                }
             }
-            sidecar.axis_mask
+            (sidecar.recovered_mask, sidecar.direct_sticks)
         } else {
-            0
+            (0, false)
         };
 
         let mut keys_down = [0u64; MAX_KEY_CODE / 64];
-        resync_device_state(fd, &mut axes, &mut keys_down, hidraw_mask);
+        resync_device_state(fd, &mut axes, &mut keys_down, recovered_mask);
 
         if bustype == BUS_BLUETOOTH {
             stop_bt_discovery_async();
         }
+
+        let bt_stats = BtLinkStats {
+            hidraw_direct: direct_sticks,
+            ..BtLinkStats::default()
+        };
 
         let shared = Arc::new(Mutex::new(GamepadLiveState {
             axes,
@@ -648,6 +784,7 @@ impl GamepadDevice {
             hat_down: false,
             hat_left: false,
             hat_right: false,
+            bt_stats,
             disconnected: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -670,6 +807,7 @@ impl GamepadDevice {
             frame_btns_pressed: Vec::with_capacity(8),
             frame_btn_pressed: None,
             last_btn_seen: None,
+            bt_stats,
         }
     }
 
@@ -687,6 +825,7 @@ impl GamepadDevice {
             stop_bt_discovery_async();
         }
 
+        let bt_stats = BtLinkStats::default();
         let shared = Arc::new(Mutex::new(GamepadLiveState {
             axes,
             keys_down,
@@ -695,6 +834,7 @@ impl GamepadDevice {
             hat_down: false,
             hat_left: false,
             hat_right: false,
+            bt_stats,
             disconnected: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -717,6 +857,7 @@ impl GamepadDevice {
             frame_btns_pressed: Vec::with_capacity(8),
             frame_btn_pressed: None,
             last_btn_seen: None,
+            bt_stats,
         }
     }
 
@@ -1033,6 +1174,12 @@ impl InputManager {
                 value: val,
             };
         }
+        let demo_bt_stats = BtLinkStats {
+            pkt_hz: 100,
+            max_gap_ms: 10,
+            max_burst: 1,
+            hidraw_direct: true,
+        };
         mgr.gamepad = Some(GamepadDevice {
             shared: Arc::new(Mutex::new(GamepadLiveState {
                 axes,
@@ -1042,6 +1189,7 @@ impl InputManager {
                 hat_down: false,
                 hat_left: false,
                 hat_right: false,
+                bt_stats: demo_bt_stats,
                 disconnected: false,
             })),
             stop: Arc::new(AtomicBool::new(true)),
@@ -1055,6 +1203,7 @@ impl InputManager {
             frame_btns_pressed: Vec::new(),
             frame_btn_pressed: None,
             last_btn_seen: None,
+            bt_stats: demo_bt_stats,
         });
         mgr.candidate_count = 1;
         mgr
@@ -1063,6 +1212,21 @@ impl InputManager {
     #[inline]
     pub fn has_controller(&self) -> bool {
         self.gamepad.is_some()
+    }
+
+    /// True when the active controller is connected over Bluetooth (BLE or Classic).
+    #[inline]
+    pub fn is_bluetooth_controller(&self) -> bool {
+        matches!(self.gamepad, Some(ref g) if g.bustype == BUS_BLUETOOTH)
+    }
+
+    /// Live Bluetooth link health metrics when a Bluetooth controller is connected.
+    #[inline]
+    pub fn bt_link_stats(&self) -> Option<BtLinkStats> {
+        match &self.gamepad {
+            Some(g) if g.bustype == BUS_BLUETOOTH => Some(g.bt_stats),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -1769,6 +1933,7 @@ impl InputManager {
             let (hat_up, hat_down, hat_left, hat_right) = if let Ok(mut st) = gp.shared.lock() {
                 gp.axes = st.axes;
                 gp.keys_down = st.keys_down;
+                gp.bt_stats = st.bt_stats;
                 gp.frame_btns_pressed.extend(st.pressed_buttons.drain(..));
                 disconnect = st.disconnected;
                 let hats = (st.hat_up, st.hat_down, st.hat_left, st.hat_right);
@@ -2407,6 +2572,7 @@ mod tests {
                 hat_down: false,
                 hat_left: false,
                 hat_right: false,
+                bt_stats: BtLinkStats::default(),
                 disconnected: false,
             })),
             stop: Arc::new(AtomicBool::new(true)),
@@ -2420,6 +2586,7 @@ mod tests {
             frame_btns_pressed: Vec::new(),
             frame_btn_pressed: None,
             last_btn_seen: None,
+            bt_stats: BtLinkStats::default(),
         };
 
         // 1. Auto-axes on 8-ch ELRS/EdgeTX radio must pick CH1-4 (0..=3) and NEVER shadow CH7(6)/CH8(7)!
@@ -2431,6 +2598,8 @@ mod tests {
         let mut cfg = Config::default();
         let mut mgr = InputManager::new();
         mgr.gamepad = Some(gp);
+        assert!(mgr.is_bluetooth_controller());
+        assert!(mgr.bt_link_stats().is_some());
 
         // 2. Live diagnostics string must include axis 7 (SD) even with 8 active axes
         let summary = mgr.raw_axes_summary();
@@ -2467,6 +2636,41 @@ mod tests {
 
         mgr.gamepad.as_mut().unwrap().axes[7].value = 0;
         assert_eq!(mgr.aux_inputs(&cfg).turtle_switch, Some(false));
+    }
+
+    #[test]
+    fn test_bt_link_tracker_detects_flooding_and_burst_lag() {
+        let t0 = Instant::now();
+        let mut tr = BtLinkTracker::new(true);
+        tr.window_start = t0;
+
+        // 1. Clean 100 Hz BLE link (1 packet every 10 ms) -> healthy!
+        for i in 1..=100 {
+            tr.record(t0 + Duration::from_millis(i * 10), 1);
+        }
+        assert_eq!(tr.published.pkt_hz, 100);
+        assert_eq!(tr.published.max_gap_ms, 10);
+        assert_eq!(tr.published.max_burst, 1);
+        assert!(tr.published.hidraw_direct);
+        assert!(!tr.published.is_rate_too_high());
+        assert!(!tr.published.is_bursty_lag());
+
+        // 2. ExpressLRS left at 250 Hz -> rate_too_high warning fires!
+        let t1 = t0 + Duration::from_millis(1000);
+        for i in 1..=250 {
+            tr.record(t1 + Duration::from_millis(i * 4), 1);
+        }
+        assert!(tr.published.pkt_hz >= 240, "got {}", tr.published.pkt_hz);
+        assert!(tr.published.is_rate_too_high());
+
+        // 3. Stalled BLE link catching up in 6-packet bursts after 80ms stall -> bursty_lag fires!
+        let t2 = t1 + Duration::from_millis(1000);
+        tr.record(t2 + Duration::from_millis(10), 1);
+        tr.record(t2 + Duration::from_millis(90), 6); // 80ms stall + 6-pkt catch-up burst
+        tr.record(t2 + Duration::from_millis(1010), 1);
+        assert!(tr.published.max_gap_ms >= 80);
+        assert!(tr.published.max_burst >= 6);
+        assert!(tr.published.is_bursty_lag());
     }
 
     #[test]

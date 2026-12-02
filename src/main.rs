@@ -44,6 +44,7 @@ extern "C" fn handle_signal(_sig: i32) {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum AppScreen {
     ControllerWarning,
+    BtBriefing,
     MainMenu,
     DroneTuning,
     Flying,
@@ -230,8 +231,17 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     png::save_rgb565_png(&dir.join("monokai-controller-radio.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
     // 10. Controller Setup — Connected BT/USB Radio (DEBUG ON: channel bars + raw evdev ABS)
-    renderer.render_controller_screen(&cfg, &demo_radio, 3, true, None, 0.8);
+    renderer.render_controller_screen(&cfg, &demo_radio, 4, true, None, 0.8);
     png::save_rgb565_png(&dir.join("monokai-controller-debug.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
+    // 10b. First-time ExpressLRS Bluetooth Setup Briefing modal (320x170 LCD & 640x360 HDMI)
+    cfg.bt_briefing_seen = false;
+    renderer.render_bt_briefing(&cfg, &demo_radio, true, None, 0.8);
+    png::save_rgb565_png(&dir.join("monokai-bt-briefing.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    renderer.set_size(640, 360);
+    renderer.render_bt_briefing(&cfg, &demo_radio, false, Some("720p"), 0.8);
+    png::save_rgb565_png(&dir.join("monokai-bt-briefing-640.png"), 640, 360, &*renderer.fb)?;
+    renderer.set_size(SCREEN_W, SCREEN_H);
 
     // 4. Clean zero-overlap Wireframe Bando + Trailing Sticks OSD
     cfg.theme = VisualTheme::Wireframe;
@@ -423,6 +433,7 @@ fn main() {
         AppScreen::MainMenu
     };
     let mut sub_return = AppScreen::MainMenu;
+    let mut bt_briefing_return = AppScreen::MainMenu;
     let mut menu_idx: usize = 0;
     let mut drone_idx: usize = 0;
     let mut pause_idx: usize = 0;
@@ -467,12 +478,40 @@ fn main() {
             break;
         }
 
+        // First-time Bluetooth setup briefing: auto-show once when a Bluetooth controller connects
+        // for the very first time so pilots know the optimal ExpressLRS BLE Joystick settings.
+        if !cfg.bt_briefing_seen
+            && input.is_bluetooth_controller()
+            && matches!(screen, AppScreen::MainMenu | AppScreen::Controller)
+            && input.calib.is_none()
+            && input.aux_wiz.is_none()
+        {
+            bt_briefing_return = screen;
+            screen = AppScreen::BtBriefing;
+        }
+
         match screen {
             AppScreen::ControllerWarning => {
                 if input.has_controller() || !input.needs_controller_warning() || act.select || act.back {
                     screen = AppScreen::MainMenu;
                 }
                 renderer.render_controller_warning(&cfg, &input, hdmi_tag.as_deref());
+            }
+            AppScreen::BtBriefing => {
+                if act.select || act.back {
+                    if !cfg.bt_briefing_seen {
+                        cfg.bt_briefing_seen = true;
+                        cfg.save();
+                    }
+                    screen = bt_briefing_return;
+                }
+                renderer.render_bt_briefing(
+                    &cfg,
+                    &input,
+                    bt_briefing_return == AppScreen::Controller,
+                    hdmi_tag.as_deref(),
+                    menu_time,
+                );
             }
             AppScreen::MainMenu => {
                 if act.up { menu_idx = (menu_idx + 5) % 6; }
@@ -911,7 +950,8 @@ fn main() {
             AppScreen::Controller => {
                 let ctrl_src = input.control_source();
                 let multi_dev = input.candidate_count > 1;
-                let actions = controller_actions(ctrl_src, multi_dev);
+                let is_bt = input.is_bluetooth_controller();
+                let actions = controller_actions(ctrl_src, multi_dev, is_bt);
                 if ctrl_idx >= actions.len() {
                     ctrl_idx = 0;
                 }
@@ -970,6 +1010,10 @@ fn main() {
                             ControllerAction::ToggleThrottleMode => {
                                 cfg.throttle_mode = cfg.throttle_mode.toggle();
                                 cfg.save();
+                            }
+                            ControllerAction::BtBriefing => {
+                                bt_briefing_return = AppScreen::Controller;
+                                screen = AppScreen::BtBriefing;
                             }
                             ControllerAction::ToggleRawDebug => {
                                 ctrl_debug = !ctrl_debug;

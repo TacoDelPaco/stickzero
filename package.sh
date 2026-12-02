@@ -86,65 +86,153 @@ if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/stickzero.conf >/dev/null 2>&1 || true
 fi
 
-# 3. Tune BlueZ [LE] connection parameters for low-latency BLE HID controllers (7.5-11.25ms, 0 latency)
-BT_CONF="/etc/bluetooth/main.conf"
-if [ -f "$BT_CONF" ] && command -v awk >/dev/null 2>&1; then
-    TMP_CONF="$(mktemp /tmp/stickzero-bt.XXXXXX)"
-    awk '
-    function flush_le() {
-        if (!s_min) print "MinConnectionInterval=6"
-        if (!s_max) print "MaxConnectionInterval=9"
-        if (!s_lat) print "ConnectionLatency=0"
-        if (!s_sup) print "ConnectionSupervisionTimeout=400"
-    }
-    BEGIN { in_le = 0; saw_le = 0; s_min = 0; s_max = 0; s_lat = 0; s_sup = 0 }
-    /^\[.*\]/ {
-        if (in_le) {
-            flush_le()
-            in_le = 0
-        }
-        if ($0 ~ /^\[LE\][[:space:]]*$/) {
-            in_le = 1
-            saw_le = 1
-        }
-        print
-        next
-    }
-    in_le && /^[[:space:]]*#?[[:space:]]*MinConnectionInterval[[:space:]]*=/ {
-        if (!s_min) { print "MinConnectionInterval=6"; s_min = 1 }
-        next
-    }
-    in_le && /^[[:space:]]*#?[[:space:]]*MaxConnectionInterval[[:space:]]*=/ {
-        if (!s_max) { print "MaxConnectionInterval=9"; s_max = 1 }
-        next
-    }
-    in_le && /^[[:space:]]*#?[[:space:]]*ConnectionLatency[[:space:]]*=/ {
-        if (!s_lat) { print "ConnectionLatency=0"; s_lat = 1 }
-        next
-    }
-    in_le && /^[[:space:]]*#?[[:space:]]*ConnectionSupervisionTimeout[[:space:]]*=/ {
-        if (!s_sup) { print "ConnectionSupervisionTimeout=400"; s_sup = 1 }
-        next
-    }
-    { print }
-    END {
-        if (in_le) {
-            flush_le()
-        } else if (!saw_le) {
-            print ""
-            print "[LE]"
-            flush_le()
-        }
-    }
-    ' "$BT_CONF" > "$TMP_CONF"
+# 3. Tune BlueZ [LE] defaults AND already-paired BLE HID controller [ConnectionParameters]
+#    to 7.5-8.75ms (Min=6, Max=7, Latency=0, Timeout=600) — matches ExpressLRS ESP32-BLE-Gamepad
+#    and ensures 114-133 Hz drain rate so 100Hz Full never outruns the BLE connection interval.
+if command -v awk >/dev/null 2>&1; then
+    BT_TMPDIR="$(mktemp -d /tmp/stickzero-bt.XXXXXX)"
+    BT_CHANGED=0
 
-    if ! cmp -s "$BT_CONF" "$TMP_CONF"; then
-        cat "$TMP_CONF" > "$BT_CONF"
-        if command -v systemctl >/dev/null 2>&1; then
-            systemctl try-restart bluetooth.service >/dev/null 2>&1 || true
+    BT_CONF="/etc/bluetooth/main.conf"
+    if [ -f "$BT_CONF" ]; then
+        awk '
+        function flush_le() {
+            if (!s_min) print "MinConnectionInterval=6"
+            if (!s_max) print "MaxConnectionInterval=7"
+            if (!s_lat) print "ConnectionLatency=0"
+            if (!s_sup) print "ConnectionSupervisionTimeout=600"
+        }
+        BEGIN { in_le = 0; saw_le = 0; s_min = 0; s_max = 0; s_lat = 0; s_sup = 0 }
+        /^\[.*\]/ {
+            if (in_le) {
+                flush_le()
+                in_le = 0
+            }
+            if ($0 ~ /^\[LE\][[:space:]]*$/) {
+                in_le = 1
+                saw_le = 1
+            }
+            print
+            next
+        }
+        in_le && /^[[:space:]]*#?[[:space:]]*MinConnectionInterval[[:space:]]*=/ {
+            if (!s_min) { print "MinConnectionInterval=6"; s_min = 1 }
+            next
+        }
+        in_le && /^[[:space:]]*#?[[:space:]]*MaxConnectionInterval[[:space:]]*=/ {
+            if (!s_max) { print "MaxConnectionInterval=7"; s_max = 1 }
+            next
+        }
+        in_le && /^[[:space:]]*#?[[:space:]]*ConnectionLatency[[:space:]]*=/ {
+            if (!s_lat) { print "ConnectionLatency=0"; s_lat = 1 }
+            next
+        }
+        in_le && /^[[:space:]]*#?[[:space:]]*ConnectionSupervisionTimeout[[:space:]]*=/ {
+            if (!s_sup) { print "ConnectionSupervisionTimeout=600"; s_sup = 1 }
+            next
+        }
+        { print }
+        END {
+            if (in_le) {
+                flush_le()
+            } else if (!saw_le) {
+                print ""
+                print "[LE]"
+                flush_le()
+            }
+        }
+        ' "$BT_CONF" > "$BT_TMPDIR/main.conf"
+        if ! cmp -s "$BT_CONF" "$BT_TMPDIR/main.conf"; then
+            BT_CHANGED=1
+        else
+            rm -f "$BT_TMPDIR/main.conf"
         fi
     fi
-    rm -f "$TMP_CONF"
+
+    # Stage [ConnectionParameters] updates for any already-paired BLE HID controller/radio
+    INFO_IDX=0
+    for INFO_FILE in /var/lib/bluetooth/*/*/info; do
+        [ -f "$INFO_FILE" ] || continue
+        if grep -Eiq '(00001812-0000-1000-8000-00805f9b34fb|^AddressType=)' "$INFO_FILE" \
+           && grep -Eiq '(^Appearance=0x03c[34]|^Name=.*(ELRS|ExpressLRS|Joystick|Gamepad|Controller|Xbox|8BitDo|RadioMaster|EdgeTX|Jumper|FrSky|BetaFPV|TBS))' "$INFO_FILE"; then
+            INFO_IDX=$((INFO_IDX + 1))
+            STAGE_INFO="$BT_TMPDIR/info_${INFO_IDX}"
+            awk '
+            function flush_cp() {
+                if (!s_min) print "MinInterval=6"
+                if (!s_max) print "MaxInterval=7"
+                if (!s_lat) print "Latency=0"
+                if (!s_sup) print "Timeout=600"
+            }
+            BEGIN { in_cp = 0; saw_cp = 0; s_min = 0; s_max = 0; s_lat = 0; s_sup = 0 }
+            /^\[.*\]/ {
+                if (in_cp) {
+                    flush_cp()
+                    in_cp = 0
+                }
+                if ($0 ~ /^\[ConnectionParameters\][[:space:]]*$/) {
+                    in_cp = 1
+                    saw_cp = 1
+                }
+                print
+                next
+            }
+            in_cp && /^[[:space:]]*MinInterval[[:space:]]*=/ {
+                if (!s_min) { print "MinInterval=6"; s_min = 1 }
+                next
+            }
+            in_cp && /^[[:space:]]*MaxInterval[[:space:]]*=/ {
+                if (!s_max) { print "MaxInterval=7"; s_max = 1 }
+                next
+            }
+            in_cp && /^[[:space:]]*Latency[[:space:]]*=/ {
+                if (!s_lat) { print "Latency=0"; s_lat = 1 }
+                next
+            }
+            in_cp && /^[[:space:]]*Timeout[[:space:]]*=/ {
+                if (!s_sup) { print "Timeout=600"; s_sup = 1 }
+                next
+            }
+            { print }
+            END {
+                if (in_cp) {
+                    flush_cp()
+                } else if (!saw_cp) {
+                    print ""
+                    print "[ConnectionParameters]"
+                    flush_cp()
+                }
+            }
+            ' "$INFO_FILE" > "$STAGE_INFO"
+            if ! cmp -s "$INFO_FILE" "$STAGE_INFO"; then
+                printf '%s\t%s\n' "$STAGE_INFO" "$INFO_FILE" >> "$BT_TMPDIR/info_map"
+                BT_CHANGED=1
+            else
+                rm -f "$STAGE_INFO"
+            fi
+        fi
+    done
+
+    if [ "$BT_CHANGED" -eq 1 ]; then
+        BT_WAS_ACTIVE=0
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet bluetooth.service 2>/dev/null; then
+            BT_WAS_ACTIVE=1
+            # Stop bluetoothd before updating /var/lib/bluetooth/*/*/info so it cannot overwrite our edits
+            systemctl stop bluetooth.service >/dev/null 2>&1 || true
+        fi
+        if [ -f "$BT_TMPDIR/main.conf" ]; then
+            cat "$BT_TMPDIR/main.conf" > "$BT_CONF"
+        fi
+        if [ -f "$BT_TMPDIR/info_map" ]; then
+            while IFS="$(printf '\t')" read -r SRC_INFO DST_INFO; do
+                [ -f "$SRC_INFO" ] && [ -f "$DST_INFO" ] && cat "$SRC_INFO" > "$DST_INFO"
+            done < "$BT_TMPDIR/info_map"
+        fi
+        if [ "$BT_WAS_ACTIVE" -eq 1 ]; then
+            systemctl start bluetooth.service >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -rf "$BT_TMPDIR"
 fi
 
 exit 0
