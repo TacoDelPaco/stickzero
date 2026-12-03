@@ -1040,6 +1040,7 @@ pub struct MenuActions {
     pub respawn: bool,
     pub calibrate: bool,
     pub recenter_imu: bool,
+    pub toggle_imu: bool,
     pub bind_aux: bool,
     pub next_device: bool,
     pub export: bool,
@@ -1246,10 +1247,13 @@ pub struct InputManager {
     kb_r_right: bool,
     kb_throttle: f32,
 
-    // Keyboard edge-triggered AUX toggles
+    // Keyboard edge-triggered AUX toggles & modifiers
     kb_arm_toggle: bool,
     kb_mode_toggle: bool,
     kb_turtle_toggle: bool,
+    kb_shift: bool,
+    /// When true, disables onboard IMU flight so [I] toggles pure keyboard-only flight mode.
+    imu_disabled: bool,
 
     // CardputerZero Esc short/long press tracking
     esc_down_at: Option<Instant>,
@@ -1284,12 +1288,14 @@ impl InputManager {
             kb_arm_toggle: false,
             kb_mode_toggle: false,
             kb_turtle_toggle: false,
+            kb_shift: false,
+            imu_disabled: false,
             esc_down_at: None,
             esc_long_fired: false,
             pending: MenuActions::default(),
         };
         mgr.scan_devices();
-        mgr.imu.set_active(mgr.gamepad.is_none());
+        mgr.imu.set_active(mgr.gamepad.is_none() && !mgr.imu_disabled);
         mgr
     }
 
@@ -1385,11 +1391,30 @@ impl InputManager {
     pub fn control_source(&self) -> FlightControlSource {
         if self.gamepad.is_some() {
             FlightControlSource::Controller
-        } else if self.imu.is_available() {
+        } else if self.imu.is_available() && !self.imu_disabled {
             FlightControlSource::ImuSimplified
         } else {
             FlightControlSource::None
         }
+    }
+
+    #[inline]
+    pub fn is_imu_disabled(&self) -> bool {
+        self.imu_disabled
+    }
+
+    /// Toggle onboard IMU flight on/off so the pilot can switch between IMU Mode and
+    /// full keyboard-only flight (`[I]` while flying). Returns `true` when IMU is now enabled.
+    pub fn toggle_imu_flight(&mut self, airborne: bool) -> bool {
+        self.imu_disabled = !self.imu_disabled;
+        let use_imu = self.gamepad.is_none() && !self.imu_disabled;
+        self.imu.set_active(use_imu);
+        if self.imu_disabled {
+            self.kb_throttle = if airborne { 0.42 } else { 0.0 };
+        } else {
+            self.imu.recenter();
+        }
+        !self.imu_disabled
     }
 
     /// True on launch when no controller is connected and no usable IMU is available
@@ -1421,7 +1446,8 @@ impl InputManager {
     pub fn controller_name(&self) -> String {
         match &self.gamepad {
             Some(g) => Self::friendly_name(&g.name),
-            None if self.imu.is_available() => "CardputerZero IMU".to_string(),
+            None if self.imu.is_available() && !self.imu_disabled => "CardputerZero IMU".to_string(),
+            None if self.imu.is_available() && self.imu_disabled => "Keyboard Only (IMU Off)".to_string(),
             None if self.imu.is_lite => "Controller Required!".to_string(),
             None => "No BT/USB Controller".to_string(),
         }
@@ -2118,8 +2144,8 @@ impl InputManager {
             self.aux_wiz = None;
         }
 
-        // 1b. Keep IMU background thread active only when no physical controller is connected.
-        let use_imu = self.gamepad.is_none();
+        // 1b. Keep IMU background thread active only when no physical controller is connected and IMU is enabled.
+        let use_imu = self.gamepad.is_none() && !self.imu_disabled;
         self.imu.set_active(use_imu);
         if use_imu {
             self.imu.poll();
@@ -2173,11 +2199,16 @@ impl InputManager {
     /// Flight keyboard mapping (Mode 2):
     /// - Left Gimbal (Throttle / Yaw): CardputerZero arrow keys (`F`/`X`/`Z`/`C`, `Up`/`Down`/`Left`/`Right`)
     /// - Right Gimbal (Pitch / Roll): `K` (pitch forward), `N` (pitch back), `B` (roll left), `M` (roll right)
-    /// - Flight shortcuts: `Space` = zero IMU, `E` = cycle flight mode, `T` = turtle, `R` = respawn, `Tab` = arm/disarm
+    /// - Flight shortcuts: `Space` = zero IMU, `I` = toggle IMU / keyboard-only, `E` = cycle flight mode,
+    ///   `T` = turtle, `R` = respawn, `Tab` = arm/disarm
     fn process_key_event(&mut self, code: u16, val: i32, in_menu: bool) {
         let pressed = val == 1;
+        let repeat = val == 1 || val == 2;
         let held = val != 0;
         match code {
+            KEY_LEFTSHIFT | KEY_RIGHTSHIFT => {
+                self.kb_shift = held;
+            }
             KEY_ESC => {
                 if val == 1 {
                     self.esc_down_at = Some(Instant::now());
@@ -2193,41 +2224,43 @@ impl InputManager {
             // Left Gimbal Up (Throttle+ / IMU Climb) + Menu Up
             KEY_F => {
                 set_dir_bit(&mut self.kb_l_up, 0, held);
-                if pressed && in_menu { self.pending.up = true; }
+                if repeat && in_menu { self.pending.up = true; }
             }
             KEY_UP => {
                 set_dir_bit(&mut self.kb_l_up, 1, held);
-                if pressed && in_menu { self.pending.up = true; }
+                if repeat && in_menu { self.pending.up = true; }
             }
             // Left Gimbal Down (Throttle- / IMU Descend) + Menu Down
             KEY_X => {
                 set_dir_bit(&mut self.kb_l_down, 0, held);
-                if pressed && in_menu { self.pending.down = true; }
+                if repeat && in_menu { self.pending.down = true; }
             }
             KEY_DOWN => {
                 set_dir_bit(&mut self.kb_l_down, 1, held);
-                if pressed && in_menu { self.pending.down = true; }
+                if repeat && in_menu { self.pending.down = true; }
             }
             // Left Gimbal Left (Yaw Left) + Menu Left
             KEY_Z => {
                 set_dir_bit(&mut self.kb_l_left, 0, held);
-                if pressed && in_menu { self.pending.left = true; }
+                if repeat && in_menu { self.pending.left = true; }
             }
             KEY_LEFT => {
                 set_dir_bit(&mut self.kb_l_left, 1, held);
-                if pressed && in_menu { self.pending.left = true; }
+                if repeat && in_menu { self.pending.left = true; }
             }
             // Left Gimbal Right (Yaw Right) + Menu Right / Controller Calibrate
             KEY_C => {
                 set_dir_bit(&mut self.kb_l_right, 0, held);
-                if pressed && in_menu {
-                    self.pending.calibrate = true;
+                if repeat && in_menu {
+                    if pressed {
+                        self.pending.calibrate = true;
+                    }
                     self.pending.right = true;
                 }
             }
             KEY_RIGHT => {
                 set_dir_bit(&mut self.kb_l_right, 1, held);
-                if pressed && in_menu { self.pending.right = true; }
+                if repeat && in_menu { self.pending.right = true; }
             }
             // Right Gimbal: K (Pitch Forward), N (Pitch Back), B (Roll Left), M (Roll Right)
             KEY_K => {
@@ -2258,7 +2291,12 @@ impl InputManager {
                 }
             }
             KEY_BACKSPACE => {
-                if pressed {
+                if repeat && in_menu {
+                    self.pending.backspace = true;
+                    if pressed {
+                        self.pending.back = true;
+                    }
+                } else if pressed {
                     self.pending.backspace = true;
                     self.pending.back = true;
                 }
@@ -2278,10 +2316,19 @@ impl InputManager {
             KEY_R => {
                 if pressed { self.pending.respawn = true; }
             }
+            KEY_I => {
+                if pressed && !in_menu {
+                    self.pending.toggle_imu = true;
+                }
+            }
             KEY_TAB => {
                 if pressed {
                     if in_menu {
-                        self.pending.tab_next = true;
+                        if self.kb_shift {
+                            self.pending.tab_prev = true;
+                        } else {
+                            self.pending.tab_next = true;
+                        }
                     } else {
                         self.kb_arm_toggle = true;
                     }
@@ -2501,7 +2548,7 @@ impl InputManager {
                 }
             };
             StickInput { throttle, yaw, pitch, roll }
-        } else if self.imu.is_available() {
+        } else if self.imu.is_available() && !self.imu_disabled {
             // Simplified CardputerZero IMU flight:
             // - Left Gimbal (CardputerZero F/X/Z/C, Arrows, W/S/A/D): Climb/Descend + Yaw
             // - Right Gimbal: CardputerZero IMU Tilt (+ optional K/N/B/M keyboard override)
@@ -2981,5 +3028,53 @@ mod tests {
         mgr.process_key_event(KEY_ENTER, 1, true);
         let kb_act = mgr.take_menu_actions();
         assert!(kb_act.select);
+    }
+
+    #[test]
+    fn test_imu_toggle_key_and_shift_tab_menu_actions() {
+        let cfg = Config::default();
+        let root = std::env::temp_dir().join(format!("sz_imu_toggle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dev = root.join("iio:device0");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("name"), "bmi270\n").unwrap();
+        fs::write(dev.join("in_accel_x_raw"), "0\n").unwrap();
+        fs::write(dev.join("in_accel_y_raw"), "0\n").unwrap();
+        fs::write(dev.join("in_accel_z_raw"), "16384\n").unwrap();
+        fs::write(dev.join("in_accel_scale"), "0.00059855\n").unwrap();
+
+        let mut mgr = InputManager::new();
+        mgr.gamepad = None;
+        mgr.imu = ImuSensor::probe_from_root(&root, false);
+        assert_eq!(mgr.control_source(), FlightControlSource::ImuSimplified);
+
+        // Pressing [I] while flying emits toggle_imu (not in menus)
+        mgr.process_key_event(KEY_I, 1, true);
+        assert!(!mgr.take_menu_actions().toggle_imu);
+        mgr.process_key_event(KEY_I, 1, false);
+        assert!(mgr.take_menu_actions().toggle_imu);
+
+        // Toggling IMU off mid-air switches to Keyboard-only with hover throttle
+        assert!(!mgr.toggle_imu_flight(true));
+        assert!(mgr.is_imu_disabled());
+        assert_eq!(mgr.control_source(), FlightControlSource::None);
+        let st = mgr.flight_sticks(&cfg);
+        assert!((st.throttle - 0.42).abs() < 0.02);
+
+        // Toggling IMU back on restores ImuSimplified
+        assert!(mgr.toggle_imu_flight(true));
+        assert!(!mgr.is_imu_disabled());
+        assert_eq!(mgr.control_source(), FlightControlSource::ImuSimplified);
+
+        // Tab and Shift+Tab emit tab_next and tab_prev in menus
+        mgr.process_key_event(KEY_TAB, 1, true);
+        let a1 = mgr.take_menu_actions();
+        assert!(a1.tab_next && !a1.tab_prev);
+        mgr.process_key_event(KEY_LEFTSHIFT, 1, true);
+        mgr.process_key_event(KEY_TAB, 1, true);
+        mgr.process_key_event(KEY_LEFTSHIFT, 0, true);
+        let a2 = mgr.take_menu_actions();
+        assert!(a2.tab_prev && !a2.tab_next);
+        let _ = fs::remove_dir_all(&root);
     }
 }

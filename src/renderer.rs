@@ -620,6 +620,12 @@ pub struct Renderer {
     dvr_rec_active: bool,
     /// Number of saved `.szr` replay clips shown on the Main Menu DVR briefing card.
     dvr_clip_count: usize,
+    /// Smoothed 5.8 GHz analog RF interference level (0.0 = crystal clear, 1.0 = total snow).
+    analog_noise: f32,
+    /// Monotonic frame counter driving rolling analog hum bars & H-sync jitter.
+    analog_frame: u32,
+    /// Reusable 1-row scratch buffer for zero-allocation analog H-sync tearing.
+    row_scratch: Vec<u16>,
 }
 
 impl Renderer {
@@ -643,6 +649,9 @@ impl Renderer {
             wifi_ui: WifiUi::default(),
             dvr_rec_active: false,
             dvr_clip_count: 0,
+            analog_noise: 0.0,
+            analog_frame: 0,
+            row_scratch: vec![0u16; w],
         }
     }
 
@@ -670,6 +679,7 @@ impl Renderer {
         let len = w * h;
         self.fb.resize(len, 0);
         self.zbuf.resize(len, 0);
+        self.row_scratch.resize(w, 0);
         self.focal = (w as f32) * 0.5;
     }
 
@@ -791,6 +801,7 @@ impl Renderer {
     pub fn reset_stick_trail(&mut self) {
         self.trail_head = 0;
         self.trail_len = 0;
+        self.analog_noise = 0.0;
     }
 
     pub fn push_stick_trail(&mut self, lx: f32, ly: f32, rx: f32, ry: f32) {
@@ -1176,7 +1187,7 @@ impl Renderer {
                     let zu = (iz as i32).clamp(1, 65535) as u16;
                     if zu > self.zbuf[idx] {
                         self.zbuf[idx] = zu;
-                        let is_stroke = zu >= 165 && (((x + y) & 7) == 0 || ((x - y) & 7) == 0);
+                        let is_stroke = zu >= 95 && (((x + y) & 3) == 0 || ((x - y) & 3) == 0);
                         self.fb[idx] = if is_stroke { hatch_color } else { color };
                     }
                     iz += diz_dx;
@@ -1187,7 +1198,7 @@ impl Renderer {
                     let zu = (iz as i32).clamp(1, 65535) as u16;
                     if zu > self.zbuf[idx] {
                         self.zbuf[idx] = zu;
-                        let is_stroke = zu >= 165 && ((x + y) & 7) == 0;
+                        let is_stroke = zu >= 95 && ((x + y) & 3) == 0;
                         self.fb[idx] = if is_stroke { hatch_color } else { color };
                     }
                     iz += diz_dx;
@@ -1487,7 +1498,7 @@ impl Renderer {
                 if let Some((x0, y0, iz0, x1, y1, iz1)) =
                     self.clip_line_2d_z(sv[k].x, sv[k].y, sv[k].iz, sv[n].x, sv[n].y, sv[n].iz)
                 {
-                    self.draw_line_z(x0, y0, iz0, x1, y1, iz1, edge, false);
+                    self.draw_line_z(x0, y0, iz0, x1, y1, iz1, edge, true);
                 }
             }
         }
@@ -1907,9 +1918,9 @@ impl Renderer {
         }
     }
 
-    /// Hard-edged comic cumulus clouds (true 3D sky-dome orientation that banks/inverts with camera),
-    /// stylized stepped comic sun/moon disc, and Night stars.
-    fn draw_cel_sky_detail(&mut self, cam_inv: Quat, theme: VisualTheme, cp: CelPalette) {
+    /// Hard-edged cel/comic cumulus clouds (true 3D sky-dome orientation that banks/inverts with camera),
+    /// stylized stepped sun/moon disc, and Night stars.
+    fn draw_cel_sky_detail(&mut self, cam_inv: Quat, theme: VisualTheme, cp: CelPalette, comic_ink: bool) {
         let s = self.ui_scale();
 
         // 1. Comic Sun / Moon disc (stepped octagon + crisp rim)
@@ -1994,7 +2005,7 @@ impl Renderer {
             }
         }
 
-        // 3. Hard-edged inked cumulus clouds fixed on the 3D sky dome
+        // 3. Hard-edged cumulus clouds fixed on the 3D sky dome (inked outline in Comic Ink only)
         //    Each entry: (direction, width, height) at dome radius R = 100.
         const CLOUDS: [(Vec3, f32, f32); 8] = [
             (Vec3::new(-0.36, 0.23, 0.90), 25.0, 7.8),
@@ -2009,9 +2020,9 @@ impl Renderer {
 
         for &(raw_dir, cw, ch) in &CLOUDS {
             let dir = raw_dir.normalized();
-            // Quick hemisphere cull before building quads
+            // Generous hemisphere cull so wide-FOV clouds never pop out near screen edges
             let c_cam = cam_inv.rotate(dir);
-            if c_cam.z < 0.08 {
+            if c_cam.z < -0.35 {
                 continue;
             }
             let center = dir.scale(100.0);
@@ -2025,12 +2036,14 @@ impl Renderer {
                 [p00, p10, p11, p01]
             };
 
-            let pad_u = 0.028;
-            let pad_v = 0.085;
-            // Layer A: Unified outer ink outline (drawn first so interior seams are overwritten)
-            self.draw_3d_quad_flat(make_quad(-0.50 - pad_u, 0.50 + pad_u, 0.0 - pad_v, 0.40 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
-            self.draw_3d_quad_flat(make_quad(-0.36 - pad_u, 0.06 + pad_u, 0.22 - pad_v, 0.80 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
-            self.draw_3d_quad_flat(make_quad(-0.08 - pad_u, 0.38 + pad_u, 0.24 - pad_v, 1.00 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
+            if comic_ink {
+                let pad_u = 0.032;
+                let pad_v = 0.095;
+                // Layer A: Bold unified comic ink outline (drawn first so interior seams are overwritten)
+                self.draw_3d_quad_flat(make_quad(-0.50 - pad_u, 0.50 + pad_u, 0.0 - pad_v, 0.40 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
+                self.draw_3d_quad_flat(make_quad(-0.36 - pad_u, 0.06 + pad_u, 0.22 - pad_v, 0.80 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
+                self.draw_3d_quad_flat(make_quad(-0.08 - pad_u, 0.38 + pad_u, 0.24 - pad_v, 1.00 + pad_v), Vec3::ZERO, cam_inv, cp.cloud_ink);
+            }
 
             // Layer B: Flat shaded cumulus underside
             self.draw_3d_quad_flat(make_quad(-0.50, 0.50, 0.0, 0.30), Vec3::ZERO, cam_inv, cp.cloud_shade);
@@ -2047,18 +2060,25 @@ impl Renderer {
         let sy = cp.sun_dir.y.max(0.25);
         let sx = -cp.sun_dir.x / sy;
         let sz = -cp.sun_dir.z / sy;
+        let tan_x = self.half_w() / self.focal;
+        let tan_y = self.half_h() / self.focal;
+        let sec_x = (1.0 + tan_x * tan_x).sqrt();
+        let sec_y = (1.0 + tan_y * tan_y).sqrt();
 
         for s in track.structures {
             let c = s.center();
             let hx = (s.max.x - s.min.x) * 0.5;
             let hy = (s.max.y - s.min.y) * 0.5;
             let hz = (s.max.z - s.min.z) * 0.5;
-            let rad = (hx * hx + hy * hy + hz * hz).sqrt() + 9.0;
+            let rad = (hx * hx + hy * hy + hz * hz).sqrt() + 9.5;
             let rel = cam_inv.rotate(c.sub(cam_pos));
-            if rel.z + rad < 0.05 || rel.z - rad > 140.0 {
+            if rel.z + rad < NEAR_Z || rel.z - rad > 160.0 {
                 continue;
             }
-            if rel.z > 0.0 && rel.x.abs() - rad > rel.z * 1.65 {
+            if rel.x.abs() - rel.z * tan_x > rad * sec_x {
+                continue;
+            }
+            if rel.y.abs() - rel.z * tan_y > rad * sec_y {
                 continue;
             }
 
@@ -2274,6 +2294,7 @@ impl Renderer {
     ) {
         let pal = palette(cfg.theme);
         let cel_on = cfg.render_style.is_cel() && !pal.wireframe;
+        let comic_ink = cfg.render_style.has_comic_ink() && cel_on;
         let cel_hatch = cfg.render_style.has_hatching() && cel_on;
         let cp = cel_palette(cfg.theme);
 
@@ -2290,7 +2311,7 @@ impl Renderer {
         if cel_on {
             self.draw_cel_sky_and_ground(cam_rot, cp, cfg.detail_high);
             if cfg.sky_detail || cfg.theme == VisualTheme::Night {
-                self.draw_cel_sky_detail(cam_inv, cfg.theme, cp);
+                self.draw_cel_sky_detail(cam_inv, cfg.theme, cp, comic_ink);
             }
         } else {
             self.draw_sky_and_ground(cam_rot, pal, cfg.detail_high);
@@ -2427,6 +2448,10 @@ impl Renderer {
             }
         };
 
+        let tan_x = self.half_w() / self.focal;
+        let tan_y = self.half_h() / self.focal;
+        let sec_x = (1.0 + tan_x * tan_x).sqrt();
+        let sec_y = (1.0 + tan_y * tan_y).sqrt();
         let struct_in_frustum = |s: &crate::tracks::Structure| -> bool {
             let c = s.center();
             let hx = (s.max.x - s.min.x) * 0.5;
@@ -2434,10 +2459,13 @@ impl Renderer {
             let hz = (s.max.z - s.min.z) * 0.5;
             let rad = (hx * hx + hy * hy + hz * hz).sqrt();
             let rel = cam_inv.rotate(c.sub(cam_pos));
-            if rel.z + rad < 0.05 || rel.z - rad > 185.0 {
+            if rel.z + rad < NEAR_Z || rel.z - rad > 220.0 {
                 return false;
             }
-            if rel.z > 0.0 && rel.x.abs() - rad > rel.z * 1.55 {
+            if rel.x.abs() - rel.z * tan_x > rad * sec_x {
+                return false;
+            }
+            if rel.y.abs() - rel.z * tan_y > rad * sec_y {
                 return false;
             }
             true
@@ -2482,7 +2510,7 @@ impl Renderer {
                     } else {
                         0
                     };
-                    let hcol = if hm > 0 { blend_rgb565(col, cp.ink, 3) } else { col };
+                    let hcol = if hm > 0 { blend_rgb565(col, cp.ink, 5) } else { col };
                     (col, hcol, hm)
                 };
                 let (x0, y0, z0) = (s.min.x, s.min.y, s.min.z);
@@ -2581,8 +2609,11 @@ impl Renderer {
             if !struct_in_frustum(s) {
                 continue;
             }
-            let c_edge = if cel_on {
+            let c_edge = if comic_ink {
                 cp.ink
+            } else if cel_on {
+                let (_, _, _, c_shd) = cel_struct_ramp(s.color, cfg.theme);
+                blend_rgb565(c_shd, cp.ink, 2)
             } else {
                 struct_colors(s.color, pal.wireframe).3
             };
@@ -2662,13 +2693,31 @@ impl Renderer {
             } else {
                 rgb565(225, 230, 235)
             };
-            // In Cel mode, outer Z-buffer silhouette ink wraps every gate post & crossbar cleanly
-            // from the outside, so keeping beam edges vibrant prevents thin distant gates from turning black.
-            let beam_edge = if cel_on { main_col } else { hi_col };
-            let top_edge = if cel_on { hi_col } else { main_col };
-            let banner_edge = if cel_on { cp.ink } else { hi_col };
             let main_side = blend_rgb565(main_col, rgb565(18, 22, 30), 2);
             let hi_side = blend_rgb565(hi_col, main_col, 3);
+            // In Comic Ink mode, outer Z-buffer silhouette ink wraps every gate post & crossbar cleanly
+            // from the outside; in Cel-Shaded mode, clean soft edges keep gates crisp & vibrant.
+            let beam_edge = if comic_ink {
+                main_col
+            } else if cel_on {
+                main_side
+            } else {
+                hi_col
+            };
+            let top_edge = if comic_ink {
+                hi_col
+            } else if cel_on {
+                hi_side
+            } else {
+                main_col
+            };
+            let banner_edge = if comic_ink {
+                cp.ink
+            } else if cel_on {
+                main_side
+            } else {
+                hi_col
+            };
             let wf = pal.wireframe;
 
             match g.kind {
@@ -2677,28 +2726,29 @@ impl Renderer {
                     let fwd = g.forward();
                     let hw = g.width * 0.5;
                     let outer_hw = hw + GATE_POST_HW;
+                    let inner_hw = (hw - GATE_POST_HW).max(0.1);
                     let top_y = g.pos.y + g.height;
                     let (bot_y, bot_hw) = g.bottom_bar_y_hw();
 
-                    // Solid bottom 3D crossbar (flush on y=0 for ground gates, beam at pos.y for elevated gates)
+                    // Solid bottom 3D crossbar spanning strictly between left & right posts (100% symmetrical & flush)
                     let bot_c = Vec3::new(g.pos.x, bot_y, g.pos.z);
                     self.draw_gate_box(
                         bot_c,
                         right,
                         fwd,
-                        outer_hw,
+                        inner_hw,
                         bot_hw,
-                        bot_hw,
+                        GATE_POST_HW,
                         cam_pos,
                         cam_inv,
                         main_col,
-                        hi_col,
+                        main_col,
                         main_side,
                         beam_edge,
                     );
 
-                    // Left & Right vertical 3D posts (strictly between bottom bar and top bar: zero corner overlap)
-                    let post_y0 = bot_y + bot_hw;
+                    // Left & Right vertical 3D posts running continuously from gate base to top crossbar
+                    let post_y0 = bot_y - bot_hw;
                     let post_y1 = top_y - GATE_TOP_HW;
                     if post_y1 > post_y0 {
                         let post_cy = (post_y0 + post_y1) * 0.5;
@@ -2736,7 +2786,7 @@ impl Renderer {
                         );
                     }
 
-                    // Solid top horizontal 3D crossbar (full outer width across posts, zero overlap)
+                    // Solid top horizontal 3D crossbar (full outer width across posts, flush front/back depth)
                     let top_c = Vec3::new(g.pos.x, top_y, g.pos.z);
                     self.draw_gate_box(
                         top_c,
@@ -2744,7 +2794,7 @@ impl Renderer {
                         fwd,
                         outer_hw,
                         GATE_TOP_HW,
-                        GATE_TOP_HW,
+                        GATE_POST_HW,
                         cam_pos,
                         cam_inv,
                         hi_col,
@@ -2886,8 +2936,8 @@ impl Renderer {
             }
         }
 
-        // 4B. Distance-weighted Z-buffer outer silhouette ink pass (Cel-Shaded & Comic Ink)
-        if cel_on {
+        // 4B. Distance-weighted Z-buffer outer silhouette ink pass (Comic Ink only)
+        if comic_ink {
             self.apply_cel_silhouette_ink(cp.ink, cfg.detail_high);
         }
     }
@@ -2945,44 +2995,303 @@ impl Renderer {
             }
         }
 
-        // 7. Optional fast Analog 5.8GHz FPV video filter (NTSC scanlines + vignette + RF grain)
+        // 7. Realistic 5.8GHz Analog FPV video feed (NTSC scanlines, vignette, multipath snow,
+        //    object occlusion breakup, low-altitude Fresnel fade, out-of-bounds rolling bars & tearing)
         if cfg.analog_filter {
-            self.apply_analog_filter(quad.hit_flash > 0.0);
+            let target_noise = Self::compute_analog_interference(quad, track);
+            let alpha = if target_noise > self.analog_noise { 0.38 } else { 0.16 };
+            self.analog_noise += (target_noise - self.analog_noise) * alpha;
+            if self.analog_noise < 0.004 && target_noise == 0.0 {
+                self.analog_noise = 0.0;
+            }
+            self.apply_analog_filter(self.analog_noise);
+        } else {
+            self.analog_noise = 0.0;
         }
 
         // 8. Authentic Betaflight OSD (drawn crisp over analog feed)
         self.draw_osd(quad, cfg, track, sticks, fps, frame_ms);
     }
 
-    fn apply_analog_filter(&mut self, static_burst: bool) {
+    /// Computes realistic 5.8 GHz analog FPV RF interference in `0.0..=1.0` (zero allocations)
+    /// from the pilot ground station at the launch pad to the drone:
+    /// - Out-of-bounds / long-range distance attenuation
+    /// - Ray-AABB object occlusion weighted by material RF absorption (concrete/steel > wood > foliage/hay)
+    /// - Low-to-ground grazing Fresnel / multipath fade when far from the map center
+    /// - Instantaneous impact glitch spike
+    pub fn compute_analog_interference(quad: &QuadState, track: &Track) -> f32 {
+        let rx = Vec3::new(track.start_pos.x, 1.65, track.start_pos.z);
+        let to_q = quad.pos.sub(rx);
+        let horiz_dist = (to_q.x * to_q.x + to_q.z * to_q.z).sqrt();
+        let dist = to_q.len();
+
+        // 1. Out-of-bounds / range attenuation (playable track sits within ~78m of start pad)
+        let oob_h = ((horiz_dist - 76.0) / 76.0).clamp(0.0, 1.0);
+        let oob_loss = 0.16 * oob_h + 0.78 * oob_h * oob_h;
+        let oob_alt = ((quad.pos.y - 50.0) / 48.0).clamp(0.0, 1.0) * 0.65;
+        let range_loss = oob_loss.max(oob_alt);
+
+        // 2. Low-to-ground Fresnel zone & ground-bounce multipath when further from center
+        let fresnel_loss = if horiz_dist > 26.0 && quad.pos.y < 3.6 {
+            let far_f = ((horiz_dist - 26.0) / 60.0).clamp(0.0, 1.0);
+            let low_f = ((3.6 - quad.pos.y) / 3.6).clamp(0.0, 1.0);
+            far_f * low_f * low_f * 0.56
+        } else {
+            0.0
+        };
+
+        // 3. Non-line-of-sight (NLOS) ray-AABB occlusion through solid structures
+        let mut occ_loss = 0.0_f32;
+        if dist > 1.5 {
+            let inv_x = if to_q.x.abs() > 1e-6 { 1.0 / to_q.x } else { f32::INFINITY };
+            let inv_y = if to_q.y.abs() > 1e-6 { 1.0 / to_q.y } else { f32::INFINITY };
+            let inv_z = if to_q.z.abs() > 1e-6 { 1.0 / to_q.z } else { f32::INFINITY };
+
+            for s in track.structures {
+                let (tx0, tx1) = if inv_x.is_finite() {
+                    let a = (s.min.x - rx.x) * inv_x;
+                    let b = (s.max.x - rx.x) * inv_x;
+                    if a < b { (a, b) } else { (b, a) }
+                } else if rx.x >= s.min.x && rx.x <= s.max.x {
+                    (f32::NEG_INFINITY, f32::INFINITY)
+                } else {
+                    continue;
+                };
+
+                let (ty0, ty1) = if inv_y.is_finite() {
+                    let a = (s.min.y - rx.y) * inv_y;
+                    let b = (s.max.y - rx.y) * inv_y;
+                    if a < b { (a, b) } else { (b, a) }
+                } else if rx.y >= s.min.y && rx.y <= s.max.y {
+                    (f32::NEG_INFINITY, f32::INFINITY)
+                } else {
+                    continue;
+                };
+
+                let (tz0, tz1) = if inv_z.is_finite() {
+                    let a = (s.min.z - rx.z) * inv_z;
+                    let b = (s.max.z - rx.z) * inv_z;
+                    if a < b { (a, b) } else { (b, a) }
+                } else if rx.z >= s.min.z && rx.z <= s.max.z {
+                    (f32::NEG_INFINITY, f32::INFINITY)
+                } else {
+                    continue;
+                };
+
+                let tmin = tx0.max(ty0).max(tz0);
+                let tmax = tx1.min(ty1).min(tz1);
+                if tmax > tmin && tmax > 0.01 && tmin < 0.99 {
+                    let seg_t = (tmax.min(0.99) - tmin.max(0.01)).max(0.0);
+                    let thick_m = seg_t * dist;
+                    let add = match s.color {
+                        StructureColor::Concrete | StructureColor::Steel => {
+                            0.28 + (thick_m * 0.065).min(0.36)
+                        }
+                        StructureColor::RedWhite | StructureColor::Wood | StructureColor::DarkWood => {
+                            0.16 + (thick_m * 0.040).min(0.24)
+                        }
+                        StructureColor::Foliage | StructureColor::Hay => {
+                            0.09 + (thick_m * 0.025).min(0.16)
+                        }
+                    };
+                    occ_loss = (occ_loss + add).min(0.86);
+                    if occ_loss >= 0.86 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 4. Instantaneous VTX impact glitch burst
+        let hit_loss = if quad.hit_flash > 0.0 {
+            0.42 * (quad.hit_flash / 0.25).min(1.0)
+        } else {
+            0.0
+        };
+
+        (range_loss + fresnel_loss + occ_loss + hit_loss).clamp(0.0, 1.0)
+    }
+
+    #[inline(always)]
+    fn rgb565_luma_gray(c: u16) -> u16 {
+        let r = ((c >> 11) & 31) as u32;
+        let g = ((c >> 6) & 31) as u32;
+        let b = (c & 31) as u32;
+        let y5 = (r * 2 + g * 5 + b) >> 3;
+        let y6 = (y5 << 1) | (y5 >> 4);
+        ((y5 as u16) << 11) | ((y6 as u16) << 5) | (y5 as u16)
+    }
+
+    fn apply_analog_filter(&mut self, interference: f32) {
+        self.analog_frame = self.analog_frame.wrapping_add(1);
+        let frame = self.analog_frame;
         let mut s = self.rng_state;
-        let grain_mask: u32 = if static_burst { 0x07 } else { 0x3F };
         let sw = self.width;
         let sh = self.height;
         let y_edge_px = (sh / 14).max(12);
         let x_edge_px = (sw / 18).max(18);
+        let noise_lvl = (interference.clamp(0.0, 1.0) * 255.0) as u32;
+
+        // Fast clean-LOS path: subtle NTSC scanlines, corner vignette, light RF micro-grain
+        if noise_lvl < 16 {
+            for y in 0..sh {
+                let row = y * sw;
+                let scanline = (y & 1) == 1;
+                let y_edge = y < y_edge_px || y >= sh - y_edge_px;
+                for x in 0..sw {
+                    let mut c = self.fb[row + x];
+                    if scanline {
+                        c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    }
+                    if y_edge && (x < x_edge_px || x >= sw - x_edge_px) {
+                        c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                    }
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    if (s & 0x3F) == 0 {
+                        let luma = if (s & 0x100) != 0 {
+                            rgb565(200, 200, 200)
+                        } else {
+                            rgb565(40, 40, 40)
+                        };
+                        c = ((c >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                    }
+                    self.fb[row + x] = c;
+                }
+            }
+            self.rng_state = s;
+            return;
+        }
+
+        // Dynamic 5.8 GHz analog interference parameters (pure integer math, zero heap allocs)
+        let scale = (self.ui_scale().max(1)) as usize;
+        let bar_h = ((sh / 12).max(8) + ((noise_lvl as usize * sh) >> 10)).min(sh / 3);
+        let bar1_y = ((frame as usize * (2 * scale)) % sh.max(1)) as i32;
+        let bar2_y = ((frame as usize * (3 * scale) + sh / 2) % sh.max(1)) as i32;
+
+        // Extreme signal loss (> 0.78): slight vertical V-sync roll jitter
+        if noise_lvl > 198 && sh > 8 {
+            let roll = (((frame as usize * 7) + ((s as usize) & 3)) % (sh / 6).max(1)) * sw;
+            if roll > 0 && roll < self.fb.len() {
+                self.fb.rotate_left(roll);
+            }
+        }
+
+        let desat_alpha: u16 = if noise_lvl > 64 {
+            (((noise_lvl - 64) * 8) / 191).min(8) as u16
+        } else {
+            0
+        };
+        let max_tear = if noise_lvl > 44 {
+            (((noise_lvl - 44) as usize * scale) / 24).clamp(1, 14 * scale)
+        } else {
+            0
+        };
+        let mut active_tear: i32 = 0;
+        let mut tear_rows_left: usize = 0;
+
         for y in 0..sh {
             let row = y * sw;
             let scanline = (y & 1) == 1;
             let y_edge = y < y_edge_px || y >= sh - y_edge_px;
+
+            // Check if scanline sits inside a rolling analog hum / interference bar
+            let yi = y as i32;
+            let d1 = (yi - bar1_y).abs().min(sh as i32 - (yi - bar1_y).abs());
+            let d2 = (yi - bar2_y).abs().min(sh as i32 - (yi - bar2_y).abs());
+            let in_bar = (noise_lvl > 34 && d1 < bar_h as i32)
+                || (noise_lvl > 105 && d2 < (bar_h as i32 / 2).max(4));
+
+            // Sporadic horizontal H-sync tearing across thin scanline bands
+            if max_tear > 0 {
+                if tear_rows_left == 0 {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    let tear_thresh = if in_bar { noise_lvl * 2 } else { noise_lvl };
+                    if (s & 0x3FF) < tear_thresh {
+                        let mag = ((s >> 10) as usize % max_tear) + 1;
+                        active_tear = if (s & 0x400) != 0 { mag as i32 } else { -(mag as i32) };
+                        tear_rows_left = ((s >> 16) as usize % (4 * scale)) + 1;
+                    } else {
+                        active_tear = 0;
+                    }
+                } else {
+                    tear_rows_left -= 1;
+                }
+                if active_tear != 0 && sw > 4 {
+                    self.row_scratch[..sw].copy_from_slice(&self.fb[row..row + sw]);
+                    let shift = active_tear.rem_euclid(sw as i32) as usize;
+                    let split = sw - shift;
+                    self.fb[row..row + shift].copy_from_slice(&self.row_scratch[split..sw]);
+                    self.fb[row + shift..row + sw].copy_from_slice(&self.row_scratch[..split]);
+                }
+            }
+
+            // Per-scanline multipath streak trigger probability (out of 1024)
+            let base_prob = (noise_lvl * noise_lvl) >> 7; // 0..508
+            let streak_prob = (base_prob + if in_bar { noise_lvl + 40 } else { 0 }).min(820);
+            let max_streak = (2 + (noise_lvl as usize >> 5)) * scale;
+            let mut streak_rem: usize = 0;
+            let mut streak_col: u16 = 0;
+            let mut streak_solid = false;
+
             for x in 0..sw {
                 let mut c = self.fb[row + x];
                 if scanline {
                     c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
                 }
+                if in_bar {
+                    c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                }
                 if y_edge && (x < x_edge_px || x >= sw - x_edge_px) {
                     c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
                 }
-                s ^= s << 13;
-                s ^= s >> 17;
-                s ^= s << 5;
-                if (s & grain_mask) == 0 {
-                    let luma = if (s & 0x100) != 0 {
-                        rgb565(200, 200, 200)
+                if desat_alpha > 0 {
+                    let gray = Self::rgb565_luma_gray(c);
+                    c = if desat_alpha >= 7 {
+                        gray
                     } else {
-                        rgb565(40, 40, 40)
+                        blend_rgb565(c, gray, desat_alpha)
                     };
-                    c = ((c >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                }
+
+                if streak_rem > 0 {
+                    streak_rem -= 1;
+                    c = if streak_solid {
+                        streak_col
+                    } else {
+                        ((c >> 1) & 0x7BEF) + ((streak_col >> 1) & 0x7BEF)
+                    };
+                } else {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    let r10 = s & 0x3FF;
+                    if r10 < streak_prob {
+                        let bright = (s & 0x400) != 0;
+                        let shade = if bright {
+                            215 + ((s >> 11) & 31) as u8
+                        } else {
+                            12 + ((s >> 11) & 31) as u8
+                        };
+                        streak_col = rgb565(shade, shade, shade);
+                        streak_rem = ((s >> 16) as usize % max_streak.max(1)) + 1;
+                        streak_solid = noise_lvl > 115 || in_bar || (s & 0x800) != 0;
+                        c = if streak_solid {
+                            streak_col
+                        } else {
+                            ((c >> 1) & 0x7BEF) + ((streak_col >> 1) & 0x7BEF)
+                        };
+                    } else if (s & 0x3F) == 0 {
+                        let luma = if (s & 0x100) != 0 {
+                            rgb565(200, 200, 200)
+                        } else {
+                            rgb565(40, 40, 40)
+                        };
+                        c = ((c >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                    }
                 }
                 self.fb[row + x] = c;
             }
@@ -3052,12 +3361,12 @@ impl Renderer {
         self.fill_rect(cx + 2 * s, cy, 4 * s, s, white);
         self.fill_rect(cx, cy - 3 * s, s, 2 * s, white);
 
-        // Top-left: Mode (IMU EASY / ACRO / HORIZON / ANGLE / TURTLE) + Gate / Points
+        // Top-left: Mode (IMU MODE / ACRO / HORIZON / ANGLE / TURTLE) + Gate / Points
         let imu_mode = quad.control_source == FlightControlSource::ImuSimplified;
         let (mode_str, mode_col) = if quad.turtle_mode {
             ("TURTLE", yellow)
         } else if imu_mode {
-            ("IMU EASY", cyan)
+            ("IMU MODE", cyan)
         } else {
             (cfg.flight_mode.name(), white)
         };
@@ -3123,7 +3432,7 @@ impl Renderer {
         }
 
         // Bottom-right: subtle blinking red REC dot while Auto DVR records.
-        // Raised above the "IMU" tilt-pad label in IMU Easy mode so it is never covered.
+        // Raised above the "IMU" tilt-pad label in IMU Mode so it is never covered.
         if self.dvr_rec_active {
             let rec_y = Self::osd_rec_y(h, s, cfg.stick_overlay.is_visible(), imu_mode);
             let blink = ((quad.flight_time * 2.0) as u32) & 1 == 0;
@@ -3157,7 +3466,7 @@ impl Renderer {
             match quad.control_source {
                 FlightControlSource::ImuSimplified => {
                     self.draw_text(cx - 15 * s, cy - 22 * s, "READY", green, s, true);
-                    let hint = "[F/UP] FLY  TILT STEER  [SPC] ZERO";
+                    let hint = "TILT STEER | [SPC] ZERO | [I] KB";
                     self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
                 }
                 FlightControlSource::None => {
@@ -3190,6 +3499,12 @@ impl Renderer {
                 "TURTLE: ROLL TO FLIP"
             };
             self.draw_text(cx - (prompt.len() as i32) * 3 * s, 32 * s, prompt, red, s, true);
+        } else if cfg.analog_filter && self.analog_noise > 0.62 {
+            let warn = if self.analog_noise > 0.82 { "SIGNAL LOSS" } else { "VTX LOW" };
+            let wcol = if self.analog_noise > 0.82 { red } else { yellow };
+            if (self.analog_frame / 12) & 1 == 0 {
+                self.draw_text(cx - (warn.len() as i32) * 3 * s, 32 * s, warn, wcol, s, true);
+            }
         } else if batt_on && quad.cell_voltage < 3.35 {
             self.draw_text(cx - 24 * s, 32 * s, "LAND NOW", red, s, true);
         } else if batt_on && quad.cell_voltage < 3.48 {
@@ -3844,7 +4159,8 @@ impl Renderer {
 
         let (ctrl_dot, ctrl_short) = match input.control_source() {
             FlightControlSource::Controller => (ui.ok, "CTRL OK"),
-            FlightControlSource::ImuSimplified => (ui.tag, "IMU EASY"),
+            FlightControlSource::ImuSimplified => (ui.tag, "IMU MODE"),
+            FlightControlSource::None if input.is_imu_disabled() && input.has_imu() => (ui.val, "KB MODE"),
             FlightControlSource::None => (ui.warn, "NO CTRL"),
         };
         let right_badge = match hdmi_tag {
@@ -3923,7 +4239,7 @@ impl Renderer {
                 self.ui_draw_text(sx, cy + 45, &wt, ui.title, 1, false);
                 self.ui_draw_text(sx, cy + 57, cfg.battery_pack.short_name(), ui.val, 1, false);
                 let fm = if input.control_source() == FlightControlSource::ImuSimplified {
-                    "IMU EASY"
+                    "IMU MODE"
                 } else {
                     cfg.flight_mode.name()
                 };
@@ -3946,7 +4262,7 @@ impl Renderer {
                 let sub: String = track.subtitle.chars().take(30).collect();
                 self.ui_draw_text(cx + 6, cy + 31, &sub, ui.val, 1, false);
                 self.draw_track_minimap(cx + 6, cy + 42, cw - 12, 64, track, ui);
-                self.ui_draw_text(cx + 6, cy + 111, "[Z/C] Switch Track", ui.sel_label, 1, false);
+                self.ui_draw_text(cx + 6, cy + 111, "[Enter] Switch Track", ui.sel_label, 1, false);
                 let mode_lbl = cfg.game_mode.name();
                 self.ui_draw_text(cx + cw - (mode_lbl.len() as i32) * 6 - 6, cy + 111, mode_lbl, ui.tag, 1, false);
             }
@@ -3970,7 +4286,7 @@ impl Renderer {
                     self.draw_slider_bar(cx + 38, sy, 102, 7, *frac, *col, ui, false);
                     self.ui_draw_text(cx + 146, sy, val, ui.title, 1, false);
                 }
-                self.ui_draw_text(cx + 6, cy + 111, "[Z/C] Quad | [Ent] Tune", ui.sel_label, 1, false);
+                self.ui_draw_text(cx + 6, cy + 111, "[Enter] Tune Drone", ui.sel_label, 1, false);
             }
             3 => {
                 self.ui_draw_text(cx + 6, cy + 5, "BLACKBOX DVR", ui.tag, 1, false);
@@ -4024,14 +4340,14 @@ impl Renderer {
                 self.ui_draw_text(cx + 6, cy + 86, &style_s, ui.val, 1, false);
                 let fx = format!("Analog FX: {} | Sky: {}", if cfg.analog_filter { "ON" } else { "OFF" }, if cfg.sky_detail { "ON" } else { "OFF" });
                 self.ui_draw_text(cx + 6, cy + 98, &fx, ui.muted, 1, false);
-                self.ui_draw_text(cx + 6, cy + 111, "[Z/C] Env | Settings: Style", ui.sel_label, 1, false);
+                self.ui_draw_text(cx + 6, cy + 111, "[Enter] Theme | Settings: Style", ui.sel_label, 1, false);
             }
             5 => {
                 self.ui_draw_text(cx + 6, cy + 5, "SIM SETTINGS", ui.tag, 1, false);
                 self.ui_draw_text(cx + cw - 42, cy + 5, "4 TABS", ui.sel_border, 1, false);
 
                 let fm = if input.control_source() == FlightControlSource::ImuSimplified {
-                    "IMU EASY"
+                    "IMU MODE"
                 } else {
                     cfg.flight_mode.name()
                 };
@@ -4086,11 +4402,13 @@ impl Renderer {
                         self.draw_imu_tilt_box(ox + (cx + 102) * s, oy + (cy + 36) * s, 44 * s, sticks.roll, sticks.pitch, false, s);
                         self.ui_draw_text(cx + 38, cy + 84, "ALT", ui.muted, 1, false);
                         self.ui_draw_text(cx + 112, cy + 84, "TILT", ui.tag, 1, false);
-                        self.ui_draw_text(cx + 6, cy + 97, "Tilt Steer | [F/X] Alt", ui.val, 1, false);
+                        self.ui_draw_text(cx + 6, cy + 97, "Tilt Steer | [I] KB Flight", ui.val, 1, false);
                         self.ui_draw_text(cx + 6, cy + 111, "[Enter] IMU & Scan USB/BT", ui.sel_label, 1, false);
                     }
                     FlightControlSource::None => {
-                        let hdr = if input.is_cardputer_lite() {
+                        let hdr = if input.is_imu_disabled() && input.has_imu() {
+                            "Keyboard-Only Mode (IMU Off)"
+                        } else if input.is_cardputer_lite() {
                             "CardputerZero Lite (No IMU)"
                         } else {
                             "No BT/USB Controller"
@@ -4099,7 +4417,7 @@ impl Renderer {
                         self.ui_draw_text(cx + 6, cy + 41, "Plug USB-C ELRS / Radio", ui.title, 1, false);
                         self.ui_draw_text(cx + 6, cy + 54, "or pair a BT Gamepad.", ui.title, 1, false);
                         self.ui_draw_hline(cx + 6, cx + cw - 7, cy + 71, ui.muted);
-                        self.ui_draw_text(cx + 6, cy + 79, "Keyboard fallback:", ui.tag, 1, false);
+                        self.ui_draw_text(cx + 6, cy + 79, "Keyboard flight:", ui.tag, 1, false);
                         self.ui_draw_text(cx + 6, cy + 91, "[FXZC] L-Stk | [KBNM] R-Stk", ui.muted, 1, false);
                         self.ui_draw_text(cx + 6, cy + 111, "[Enter] Controller Setup", ui.sel_label, 1, false);
                     }
@@ -4108,8 +4426,11 @@ impl Renderer {
         }
 
         let footer = match input.control_source() {
-            FlightControlSource::Controller => "[F/X] Nav | [Z/C] Opt | [Ent] OK | [Hold Esc] Exit",
-            FlightControlSource::ImuSimplified => "IMU | [F/X] Nav | [Ent] Select | [Hold Esc] Exit",
+            FlightControlSource::Controller => "[Tab] Next | [Ent] Select | [Hold Esc] Exit",
+            FlightControlSource::ImuSimplified => "IMU MODE | [Ent] Select | [Hold Esc] Exit",
+            FlightControlSource::None if input.is_imu_disabled() && input.has_imu() => {
+                "KB MODE | [Ent] Select | [Hold Esc] Exit"
+            }
             FlightControlSource::None => "Plug USB/BT | [Ent] Select | [Hold Esc] Exit",
         };
         self.draw_footer(footer, Some(ctrl_dot), ui);
@@ -4356,8 +4677,8 @@ impl Renderer {
             self.ui_draw_text(card_x + 88, ry, v, vcol, 1, false);
         }
 
-        // Optional keyboard pitch/roll override tip
-        let tip = "Tip: K/B/N/M also steer pitch & roll.";
+        // Optional keyboard-only flight toggle tip
+        let tip = "Tip: Press [I] in flight for Keyboard-Only mode.";
         self.ui_draw_text(cx - (tip.len() as i32) * 3, my + 126, tip, ui.muted, 1, false);
 
         // Footer bar
@@ -4453,7 +4774,7 @@ impl Renderer {
         self.ui_draw_text(rx + 6, ry + 57, "THR CURVE", ui.tag, 1, false);
         self.draw_throttle_curve(rx + 6, ry + 68, rw - 12, 54, cfg, ui);
 
-        self.draw_footer("[F/X] Nav | [Z/C] Tune | [Ent] Reset | [Esc] Save", None, ui);
+        self.draw_footer("[Tab] Next | [Ent] Change | [Esc] Save", None, ui);
     }
 
     pub fn render_pause_menu(&mut self, cfg: &Config, quad: &QuadState, selected: usize) {
@@ -4556,13 +4877,13 @@ impl Renderer {
             SettingsTab::Flight => {
                 self.ui_draw_panel(6, 42, UI_W - 12, 82, ui.bg, ui.muted, 7);
                 let flight_mode_val = if imu_mode {
-                    "IMU EASY (Locked)".to_string()
+                    "IMU MODE (Locked)".to_string()
                 } else {
                     cfg.flight_mode.name().to_string()
                 };
                 let rows: [(&str, String, &str, bool); 4] = [
                     ("Game Mode", cfg.game_mode.name().to_string(), "Race: timed gate laps | Freestyle: trick combos", false),
-                    ("Flight Mode", flight_mode_val, if imu_mode { "Locked to IMU Easy while no USB/BT controller" } else { "ACRO: manual | HORIZ: level+flip | ANGLE: 45d cap" }, imu_mode),
+                    ("Flight Mode", flight_mode_val, if imu_mode { "Locked to IMU Mode ([I] in flight for KB)" } else { "ACRO: manual | HORIZ: level+flip | ANGLE: 45d cap" }, imu_mode),
                     ("Stick Mode", cfg.stick_mode.name().to_string(), "Mode 2: Thr left, Pit right | Mode 1: Thr right", false),
                     ("Throttle Mode", cfg.throttle_mode.name().to_string(), "RC Full: 0-100% stick | Gamepad: spring-centered", false),
                 ];
@@ -4582,7 +4903,7 @@ impl Renderer {
                 }
                 self.ui_draw_panel(6, 128, UI_W - 12, 24, ui.header_bg, ui.muted, 7);
                 let desc = if focus_tabs {
-                    "[Z/C] Switch tab | [X/Ent] Edit items"
+                    "[Tab] Switch tab | [Ent] Edit items"
                 } else {
                     rows[row.min(rows.len() - 1)].2
                 };
@@ -4916,13 +5237,13 @@ impl Renderer {
         let footer = if tab == SettingsTab::Rates && rate_edit.is_some() {
             "[0-9] Type | [Bksp] Del | [Ent] Set | [Esc] Cancel"
         } else if focus_tabs {
-            "[Z/C] Tab | [X/Ent] Edit | [Tab] Next | [Esc] Save"
+            "[Tab] Next Tab | [Ent] Edit | [Esc] Save"
         } else if tab == SettingsTab::Rates && row == 0 {
-            "[Z/C] Axis Tab | [X] Edit | [F] Tabs | [Esc] Save"
+            "[Tab] Axis | [Ent] Next | [Esc] Save"
         } else if tab == SettingsTab::Rates && row >= 2 {
-            "[Z/C] +-10 | [0-9/Ent] Type | [F/X] Nav | [Esc] OK"
+            "[0-9/Ent] Type | [Tab] Tab | [Esc] Save"
         } else {
-            "[Tab] Next | [F/X] Nav | [Z/C] Edit | [Esc] Save"
+            "[Tab] Next Tab | [Ent] Change | [Esc] Save"
         };
         self.draw_footer(footer, None, ui);
     }
@@ -4976,7 +5297,8 @@ impl Renderer {
         let ctrl_src = input.control_source();
         let (dot_col, header_tag) = match ctrl_src {
             FlightControlSource::Controller => (ui.ok, input.controller_bus_tag()),
-            FlightControlSource::ImuSimplified => (ui.tag, "IMU EASY"),
+            FlightControlSource::ImuSimplified => (ui.tag, "IMU MODE"),
+            FlightControlSource::None if input.is_imu_disabled() && input.has_imu() => (ui.val, "KB MODE"),
             FlightControlSource::None => (ui.warn, "NO INPUT"),
         };
         self.draw_topbar("CONTROLLER", header_tag, Some(dot_col), ui);
@@ -5362,7 +5684,7 @@ impl Renderer {
         let footer = if wizard_active {
             "Follow prompt above | [Esc] Cancel Wizard"
         } else {
-            "[F/X] Nav | [Ent] OK | [Z/C] Opt | [Esc] Back"
+            "[Tab] Next | [Ent] Select | [Esc] Back"
         };
         self.draw_footer(footer, Some(dot_col), ui);
     }
@@ -5559,7 +5881,7 @@ impl Renderer {
             self.ui_draw_rect(px, by + 5, pw, 5, ui.muted);
 
             let ctrl = format!(
-                "[Spc] {} [Z/C] Seek [F/X] Spd [E] {} [Tab] HUD",
+                "[Spc] {} | [E] {} | [R] Rst | [Tab] HUD",
                 if paused { "Play" } else { "Stop" },
                 export_button_label()
             );
@@ -5797,5 +6119,69 @@ mod tests {
             prev_focal = r.focal;
             r.render_settings_menu(&cfg, SettingsTab::Camera, 1, false, RateAxisTab::All, None, false, None, 0.5);
         }
+    }
+
+    #[test]
+    fn test_analog_interference_rf_model_and_wide_fov_frustum() {
+        let dive = &TRACKS[2];
+        let mut cfg = Config::default();
+        cfg.analog_filter = true;
+        let mut q = QuadState::spawn(dive, &cfg);
+        q.on_ground = false;
+
+        // 1. Clear line-of-sight near center: near-zero interference
+        q.pos = Vec3::new(0.0, 5.0, 12.0);
+        let clear = Renderer::compute_analog_interference(&q, dive);
+        assert!(clear < 0.02, "clear LOS near start pad should have minimal static, got {clear:.3}");
+
+        // 2. Behind 26m concrete Dive Tower (x=-3..3, z=44..50): strong NLOS attenuation
+        q.pos = Vec3::new(0.0, 5.0, 56.0);
+        let occluded = Renderer::compute_analog_interference(&q, dive);
+        assert!(occluded > 0.45, "behind concrete tower should cause strong analog static, got {occluded:.3}");
+
+        // 3. Low to the ground far from center (Fresnel multipath fade) vs high at same distance
+        q.pos = Vec3::new(62.0, 0.45, 0.0);
+        let low_far = Renderer::compute_analog_interference(&q, dive);
+        q.pos = Vec3::new(62.0, 8.0, 0.0);
+        let high_far = Renderer::compute_analog_interference(&q, dive);
+        assert!(
+            low_far > high_far + 0.15,
+            "low-to-ground far from center ({low_far:.3}) must add Fresnel multipath over high ({high_far:.3})"
+        );
+
+        // 4. Out-of-bounds far past level edge: heavy RF breakup
+        q.pos = Vec3::new(145.0, 12.0, 0.0);
+        let oob = Renderer::compute_analog_interference(&q, dive);
+        assert!(oob > 0.70, "out-of-bounds should cause heavy analog breakup, got {oob:.3}");
+
+        // 5. Render across interference levels (verifies zero panics at 320x170 and 640x360)
+        let mut r = Renderer::with_size(320, 170);
+        for level in [0.0_f32, 0.25, 0.55, 0.90] {
+            r.apply_analog_filter(level);
+        }
+
+        // 6. Wide-FOV (173d) frustum culling must NOT drop a structure visible near the right edge
+        //    Dive Tower core sits at x=-3..3, y=0..26, z=44..50. Place camera at x=-20, y=5, z=36
+        //    so rel.x = +20, rel.z = +11 -> |x|/z = 1.82 > old hardcoded 1.55, yet squarely in 173d FOV!
+        cfg.analog_filter = false;
+        cfg.fov_deg = FovPreset::Air16x9_173.deg();
+        cfg.render_style = RenderStyle::CelShaded;
+        let mut r_fov = Renderer::with_size(320, 170);
+        q.pos = Vec3::new(-20.0, 5.0, 36.0);
+        q.rot = Quat::IDENTITY;
+        r_fov.render_flight(&q, &cfg, dive, StickInput::default(), 60, 1.0);
+        // Right half of the screen must contain Z-buffer pixels from the Dive Tower!
+        let mut right_edge_z_hits = 0usize;
+        for y in 20..150 {
+            for x in 200..318 {
+                if r_fov.zbuf[y * 320 + x] > 0 {
+                    right_edge_z_hits += 1;
+                }
+            }
+        }
+        assert!(
+            right_edge_z_hits > 100,
+            "Wide-FOV object near right screen edge must remain rendered (not abruptly culled), z_hits={right_edge_z_hits}"
+        );
     }
 }

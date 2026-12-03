@@ -147,6 +147,8 @@ pub const KEY_RIGHT: u16 = 106;
 pub const KEY_DOWN: u16 = 108;
 pub const KEY_BACKSPACE: u16 = 14;
 pub const KEY_TAB: u16 = 15;
+pub const KEY_LEFTSHIFT: u16 = 42;
+pub const KEY_RIGHTSHIFT: u16 = 54;
 
 // Gamepad / joystick buttons
 pub const BTN_SOUTH: u16 = 0x130; // A / Cross

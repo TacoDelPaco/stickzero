@@ -347,6 +347,9 @@ pub struct WifiManager {
     cached: Option<bool>,
     last_probe: Option<Instant>,
     pending: Option<(bool, Instant)>,
+    /// True when Wi-Fi was enabled when StickZero launched (or a prior crash marker was found),
+    /// so closing the app always restores Wi-Fi if it was turned off during the session.
+    initially_enabled: bool,
     auto_paused: bool,
     /// Latched once per flight session so a pre-disabled radio or manual choice isn't re-evaluated.
     session_checked: bool,
@@ -360,8 +363,9 @@ impl WifiManager {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
         let marker = PathBuf::from(home).join(".config").join("stickzero").join("wifi_autopaused");
         let mut wm = Self::with_roots(Path::new(RFKILL_ROOT), Path::new(NET_ROOT), Some(marker), false);
-        // A previous session was killed while Wi-Fi was auto-paused: give the pilot their Wi-Fi back.
+        // A previous session was killed while Wi-Fi was paused/disabled by StickZero: give the pilot their Wi-Fi back.
         if wm.marker.as_ref().is_some_and(|m| m.exists()) {
+            wm.initially_enabled = true;
             wm.clear_marker();
             wm.set_async(true);
         }
@@ -376,6 +380,7 @@ impl WifiManager {
             cached: None,
             last_probe: None,
             pending: None,
+            initially_enabled: false,
             auto_paused: false,
             session_checked: false,
             worker: Arc::new(Worker {
@@ -386,6 +391,7 @@ impl WifiManager {
             simulate,
         };
         wm.probe_now();
+        wm.initially_enabled = wm.cached == Some(true);
         wm
     }
 
@@ -515,27 +521,50 @@ impl WifiManager {
         let target = !cur;
         self.auto_paused = false;
         self.session_checked = true;
-        self.clear_marker();
+        if !target && self.initially_enabled {
+            self.write_marker();
+        } else {
+            self.clear_marker();
+        }
         self.set_async(target);
         Some(target)
     }
 
-    /// Synchronously restores Wi-Fi if StickZero auto-paused it (normal exit, Hold-Esc,
-    /// SIGINT/SIGTERM all flow through here or through `Drop`).
+    /// Synchronously restores Wi-Fi on app exit if Wi-Fi was enabled when StickZero launched
+    /// (or if StickZero auto-paused it). Normal exit, Hold-Esc, SIGINT/SIGTERM and `Drop` all
+    /// flow through here.
     pub fn restore_sync_on_exit(&mut self) {
-        if !self.auto_paused {
+        if !self.auto_paused && !self.initially_enabled {
             return;
         }
+        let was_auto_paused = self.auto_paused;
         self.auto_paused = false;
-        self.pending = Some((true, Instant::now()));
         if self.simulate {
+            if was_auto_paused || self.state() != Some(true) {
+                self.pending = Some((true, Instant::now()));
+            }
+            self.clear_marker();
+            return;
+        }
+        // Fast path: if Wi-Fi was never toggled/paused and is still ON, exit immediately.
+        if !was_auto_paused
+            && self.pending.is_none()
+            && !self.worker.busy.load(Ordering::SeqCst)
+            && probe_wifi_enabled_from(&self.rfkill_root, &self.net_root) == Some(true)
+        {
             self.clear_marker();
             return;
         }
         let _guard = self.worker.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.worker.desired.store(DESIRED_NONE, Ordering::SeqCst);
-        if apply_wifi_blocking(&self.rfkill_root, &self.net_root, true) {
+        let already_on = probe_wifi_enabled_from(&self.rfkill_root, &self.net_root) == Some(true);
+        if already_on {
             self.clear_marker();
+        } else {
+            self.pending = Some((true, Instant::now()));
+            if apply_wifi_blocking(&self.rfkill_root, &self.net_root, true) {
+                self.clear_marker();
+            }
         }
         self.worker.busy.store(false, Ordering::SeqCst);
     }
@@ -737,5 +766,39 @@ mod tests {
         wm.on_flight_state(true, true, true);
         assert!(!wm.ui().auto_paused);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_restore_on_exit_respects_initial_wifi_state() {
+        // Case 1: Wi-Fi was ON at launch, manually disabled inside StickZero -> re-enabled on close
+        let base1 = tmp_root("exit_on");
+        let rf1 = base1.join("rfkill");
+        let net1 = base1.join("net");
+        fs::create_dir_all(&net1).unwrap();
+        mk_rfkill(&rf1, "rfkill0", "wlan", "0", "0");
+        let marker1 = base1.join("wifi_autopaused");
+        let mut wm1 = WifiManager::with_roots(&rf1, &net1, Some(marker1.clone()), true);
+        assert_eq!(wm1.state(), Some(true));
+        assert_eq!(wm1.toggle_manual(), Some(false));
+        assert_eq!(wm1.state(), Some(false));
+        assert!(marker1.exists(), "marker must persist while Wi-Fi is disabled during session");
+        wm1.restore_sync_on_exit();
+        assert_eq!(wm1.state(), Some(true), "Wi-Fi started ON must be re-enabled on app close");
+        assert!(!marker1.exists(), "marker must be cleared after exit restore");
+        let _ = fs::remove_dir_all(&base1);
+
+        // Case 2: Wi-Fi was OFF at launch -> must stay OFF on close
+        let base2 = tmp_root("exit_off");
+        let rf2 = base2.join("rfkill");
+        let net2 = base2.join("net");
+        fs::create_dir_all(&net2).unwrap();
+        mk_rfkill(&rf2, "rfkill0", "wlan", "1", "0");
+        let marker2 = base2.join("wifi_autopaused");
+        let mut wm2 = WifiManager::with_roots(&rf2, &net2, Some(marker2.clone()), true);
+        assert_eq!(wm2.state(), Some(false));
+        wm2.restore_sync_on_exit();
+        assert_eq!(wm2.state(), Some(false), "Wi-Fi started OFF must stay OFF on app close");
+        assert!(wm2.pending.is_none());
+        let _ = fs::remove_dir_all(&base2);
     }
 }

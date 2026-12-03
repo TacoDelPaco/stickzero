@@ -660,8 +660,8 @@ fn main() {
             }
             AppScreen::MainMenu => {
                 const NUM_MAIN: usize = 7;
-                if act.up { menu_idx = (menu_idx + NUM_MAIN - 1) % NUM_MAIN; }
-                if act.down { menu_idx = (menu_idx + 1) % NUM_MAIN; }
+                if act.up || act.tab_prev { menu_idx = (menu_idx + NUM_MAIN - 1) % NUM_MAIN; }
+                if act.down || act.tab_next { menu_idx = (menu_idx + 1) % NUM_MAIN; }
                 if act.left || act.right || act.select {
                     match menu_idx {
                         0 if act.select => {
@@ -743,10 +743,10 @@ fn main() {
                     if dvr_idx >= dvr_entries.len() {
                         dvr_idx = dvr_entries.len() - 1;
                     }
-                    if act.up {
+                    if act.up || act.tab_prev {
                         dvr_idx = (dvr_idx + dvr_entries.len() - 1) % dvr_entries.len();
                     }
-                    if act.down {
+                    if act.down || act.tab_next {
                         dvr_idx = (dvr_idx + 1) % dvr_entries.len();
                     }
                     if act.select {
@@ -902,8 +902,8 @@ fn main() {
                     cfg.save();
                     screen = sub_return;
                 } else {
-                    if act.up { drone_idx = (drone_idx + NUM_DRONE - 1) % NUM_DRONE; }
-                    if act.down { drone_idx = (drone_idx + 1) % NUM_DRONE; }
+                    if act.up || act.tab_prev { drone_idx = (drone_idx + NUM_DRONE - 1) % NUM_DRONE; }
+                    if act.down || act.tab_next { drone_idx = (drone_idx + 1) % NUM_DRONE; }
                     if act.left || act.right || act.select {
                         match drone_idx {
                             0 => {
@@ -996,6 +996,13 @@ fn main() {
                     screen = AppScreen::Paused;
                 } else {
                     let track = &TRACKS[cfg.track_index];
+                    if act.toggle_imu && input.has_imu() && !input.has_controller() {
+                        let imu_on = input.toggle_imu_flight(!quad.on_ground);
+                        quad.control_source = input.control_source();
+                        renderer.reset_stick_trail();
+                        quad.combo_text = if imu_on { "IMU MODE ON" } else { "KEYBOARD MODE" };
+                        quad.combo_timer = 1.2;
+                    }
                     let ctrl_src = input.control_source();
                     if ctrl_src != quad.control_source {
                         quad.control_source = ctrl_src;
@@ -1067,8 +1074,8 @@ fn main() {
                 if act.back {
                     screen = AppScreen::Flying;
                 } else {
-                    if act.up { pause_idx = (pause_idx + NUM_PAUSE - 1) % NUM_PAUSE; }
-                    if act.down { pause_idx = (pause_idx + 1) % NUM_PAUSE; }
+                    if act.up || act.tab_prev { pause_idx = (pause_idx + NUM_PAUSE - 1) % NUM_PAUSE; }
+                    if act.down || act.tab_next { pause_idx = (pause_idx + 1) % NUM_PAUSE; }
                     if act.select {
                         match pause_idx {
                             0 => screen = AppScreen::Flying,
@@ -1165,11 +1172,19 @@ fn main() {
                     cfg.save();
                     screen = sub_return;
                 } else if act.tab_prev {
-                    settings_tab = settings_tab.prev();
-                    settings_row = 0;
+                    if settings_tab == SettingsTab::Rates && !settings_focus_tabs && settings_row == 0 {
+                        rate_axis = rate_axis.prev();
+                    } else {
+                        settings_tab = settings_tab.prev();
+                        settings_row = 0;
+                    }
                 } else if act.tab_next {
-                    settings_tab = settings_tab.next();
-                    settings_row = 0;
+                    if settings_tab == SettingsTab::Rates && !settings_focus_tabs && settings_row == 0 {
+                        rate_axis = rate_axis.next();
+                    } else {
+                        settings_tab = settings_tab.next();
+                        settings_row = 0;
+                    }
                 } else if settings_focus_tabs {
                     if act.left {
                         settings_tab = settings_tab.prev();
@@ -1259,6 +1274,8 @@ fn main() {
                             (SettingsTab::Camera, 0) => {
                                 if act.left {
                                     cfg.camera_tilt_deg = cfg.camera_tilt_deg.saturating_sub(5);
+                                } else if act.select && !act.right && cfg.camera_tilt_deg >= 50 {
+                                    cfg.camera_tilt_deg = 0;
                                 } else {
                                     cfg.camera_tilt_deg = (cfg.camera_tilt_deg + 5).min(50);
                                 }
@@ -1386,10 +1403,10 @@ fn main() {
                     cfg.save();
                     screen = AppScreen::MainMenu;
                 } else {
-                    if act.up {
+                    if act.up || act.tab_prev {
                         ctrl_idx = (ctrl_idx + actions.len() - 1) % actions.len();
                     }
-                    if act.down {
+                    if act.down || act.tab_next {
                         ctrl_idx = (ctrl_idx + 1) % actions.len();
                     }
                     let chosen = actions[ctrl_idx];
@@ -1399,6 +1416,7 @@ fn main() {
                             ControllerAction::ToggleThrottleMode
                                 | ControllerAction::ToggleRawDebug
                                 | ControllerAction::ToggleWifi
+                                | ControllerAction::NextDevice
                         );
                     if act.select || toggle_hit {
                         match chosen {

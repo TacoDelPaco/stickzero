@@ -29,17 +29,31 @@ const MJPEG_H: usize = 170;
 
 static HAS_FFMPEG: OnceLock<bool> = OnceLock::new();
 
-/// Cached check for whether `ffmpeg` is installed on the host / CardputerZero.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+/// Zero-spawn cached check for whether `ffmpeg` is installed on the host / CardputerZero.
+/// Avoids spawning `ffmpeg -version` on the UI thread (which stalls the CM0 when scrolling
+/// over DVR REPLAY in the main menu).
 pub fn has_ffmpeg() -> bool {
     *HAS_FFMPEG.get_or_init(|| {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
+            if is_executable_file(&Path::new(dir).join("ffmpeg")) {
+                return true;
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in path_var.split(':') {
+                if !dir.is_empty() && is_executable_file(&Path::new(dir).join("ffmpeg")) {
+                    return true;
+                }
+            }
+        }
+        false
     })
 }
 

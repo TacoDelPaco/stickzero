@@ -354,12 +354,24 @@ impl QuadState {
             return;
         }
 
-        // Side wall / pillar / gate post / crossbar / underside impact
-        if vn < -1.5 || (!was_wall_sliding && vn < -0.5) {
+        // Underside / ceiling / overhang impact (bridge deck, roof beam, tree canopy bottom, gate top):
+        // resolve cleanly without ever latching into a downward wall-slide trap.
+        if normal.y <= -0.50 {
+            if vn < -1.5 {
+                self.hit_flash = 0.25;
+            }
+            if vn < 0.0 {
+                self.vel = self.vel.sub(normal.scale(vn));
+            }
+            return;
+        }
+
+        // Side wall / pillar / gate post impact
+        if vn < -1.5 || (!was_wall_sliding && vn < -0.8) {
             self.hit_flash = 0.25;
         }
 
-        // Absorb inward velocity cleanly so the quad stays against the object instead of bouncing away
+        // Absorb inward velocity cleanly so the quad stops against the object instead of tunneling
         if vn < 0.0 {
             self.vel = self.vel.sub(normal.scale(vn));
         }
@@ -369,14 +381,20 @@ impl QuadState {
             return;
         }
 
-        // Pilot is actively flying away after peeling off: block clipping without re-latching
+        // Recently escaped a wall or actively flying away: block clipping without re-latching
         // unless slamming hard inward again.
-        if self.wall_escape_cooldown > 0.0 && flying_away && vn > -3.0 {
+        if (self.wall_escape_cooldown > 0.0 || flying_away) && vn > -3.0 {
             return;
         }
 
-        // On fresh airborne contact, damp tangential & upward speed so the drone settles into
-        // a slow fall against the object rather than shooting sideways or climbing the wall.
+        // Gentle grazing or hovering near an object must never grab and pull the drone downward;
+        // only genuine inward impacts enter wall-slide.
+        if !was_wall_sliding && vn > -1.0 {
+            return;
+        }
+
+        // On fresh airborne impact, damp tangential & upward speed so the drone settles into
+        // a controlled slide against the object rather than shooting sideways or climbing the wall.
         if !was_wall_sliding && *substep_wall_hits == 0 {
             self.vel.x *= 0.45;
             self.vel.z *= 0.45;
@@ -392,19 +410,11 @@ impl QuadState {
 
         // Horizontal outward normal pointing away from the object
         let horiz_sq = normal.x * normal.x + normal.z * normal.z;
-        let wall_n = if horiz_sq > 0.04 {
-            let inv = 1.0 / horiz_sq.sqrt();
-            Vec3::new(normal.x * inv, 0.0, normal.z * inv)
-        } else {
-            let (_, _, fwd) = self.rot.basis();
-            let f_sq = fwd.x * fwd.x + fwd.z * fwd.z;
-            if f_sq > 1e-4 {
-                let inv = 1.0 / f_sq.sqrt();
-                Vec3::new(-fwd.x * inv, 0.0, -fwd.z * inv)
-            } else {
-                Vec3::new(0.0, 0.0, -1.0)
-            }
-        };
+        if horiz_sq <= 0.04 {
+            return;
+        }
+        let inv = 1.0 / horiz_sq.sqrt();
+        let wall_n = Vec3::new(normal.x * inv, 0.0, normal.z * inv);
 
         *substep_wall_norm = substep_wall_norm.add(wall_n);
         *substep_wall_hits += 1;
@@ -576,11 +586,11 @@ impl QuadState {
         let (right, up, forward) = self.rot.basis();
         self.inverted = up.y < -0.35;
 
-        // Track ongoing wall-slide contact and check if pilot is actively flying away to regain balance
+        // Track ongoing wall-slide contact and release immediately once separated from the object
         if self.wall_slide {
             self.wall_slide_time += dt;
             self.wall_contact_age += dt;
-            if self.on_ground || self.wall_contact_age > 0.22 {
+            if self.on_ground || self.wall_contact_age > 0.04 {
                 self.wall_slide = false;
                 self.wall_slide_time = 0.0;
             }
@@ -590,24 +600,48 @@ impl QuadState {
         let stick_world = fwd_h.scale(input.pitch).add(right_h.scale(input.roll));
         let stick_mag = (input.pitch * input.pitch + input.roll * input.roll).sqrt();
         let away_cmd = stick_world.dot(self.wall_normal);
+        let up_away = up.dot(self.wall_normal);
         let can_fly_away = self.armed && !self.turtle_active && (!self.battery_empty || !batt_on);
+        let imu_climb = self.control_source == FlightControlSource::ImuSimplified && self.imu_climb_cmd > 0.10;
+        let punch_lift = input.throttle > 0.68 && away_cmd >= -0.20;
         let flying_away = can_fly_away
-            && input.throttle > 0.20
-            && (away_cmd > 0.18 || (stick_mag > 0.35 && away_cmd >= -0.05));
+            && ((input.throttle > 0.20
+                && (away_cmd > 0.12
+                    || (stick_mag > 0.25 && away_cmd >= -0.10)
+                    || up_away > 0.12))
+                || punch_lift
+                || imu_climb);
 
-        if self.wall_slide && self.wall_slide_time > 0.08 && flying_away {
+        if self.wall_slide && self.wall_slide_time > 0.02 && flying_away {
             self.wall_slide = false;
             self.wall_slide_time = 0.0;
-            self.wall_escape_cooldown = 0.45;
-            // Peel cleanly off the object surface and assist un-tipping away from the wall
+            self.wall_escape_cooldown = 0.50;
+            // Peel cleanly off the object surface and un-tip out of the inward wall lean
+            // so Acro/Horizon/Angle thrust immediately carries the quad away instead of back in.
             let vn = self.vel.dot(self.wall_normal);
-            if vn < 1.45 {
-                self.vel = self.vel.add(self.wall_normal.scale(1.45 - vn));
+            if vn < 1.85 {
+                self.vel = self.vel.add(self.wall_normal.scale(1.85 - vn));
             }
-            let tx = Vec3::UP.dot(right);
-            let tz = Vec3::UP.dot(forward);
-            self.omega.x += clampf(tz * 3.5, -2.5, 2.5);
-            self.omega.z += clampf(-tx * 3.5, -2.5, 2.5);
+            if self.vel.y < 0.25 {
+                self.vel.y = 0.25;
+            }
+            let away_up = Vec3::new(
+                self.wall_normal.x * 0.22,
+                0.975,
+                self.wall_normal.z * 0.22,
+            )
+            .normalized();
+            let tx = away_up.dot(right);
+            let ty = away_up.dot(up);
+            let tz = away_up.dot(forward);
+            let cl = (tz * tz + tx * tx).sqrt();
+            if cl > 1e-4 {
+                let err = clampf(ty, -1.0, 1.0).acos();
+                let s = (err * 0.65) / cl;
+                self.rot = self.rot.integrate_body_omega(Vec3::new(tz * s, 0.0, -tx * s), 1.0);
+            }
+            self.omega.x = 0.0;
+            self.omega.z = 0.0;
         }
 
         // Crash Flip / Turtle Mode latch:
@@ -1138,8 +1172,8 @@ impl QuadState {
 
         // 5. Linear Forces: Thrust + Aerodynamic Body Drag + In-Plane Rotor Grip + Hover Drift + Gravity
         if self.wall_slide {
-            // Slowly fall against the object with wall-scrape drag and gentle inward lean
-            // so the drone stays against the object until grounded (unless flying away).
+            // Slowly fall against the object with wall-scrape drag while actively touching,
+            // without magnetically pulling the drone back into the wall once separated.
             let target_fall = if self.armed && !self.turtle_active {
                 2.6 - 0.9 * self.motor_thr.clamp(0.0, 1.0)
             } else {
@@ -1151,7 +1185,8 @@ impl QuadState {
             let vn = self.vel.dot(self.wall_normal);
             let v_horiz = Vec3::new(self.vel.x, 0.0, self.vel.z);
             let v_tan = v_horiz.sub(self.wall_normal.scale(vn));
-            let new_vn = vn + (-0.35 - vn) * (8.0 * dt).min(1.0);
+            let hold_vn = if self.wall_contact_age < 0.015 { -0.06 } else { 0.0 };
+            let new_vn = vn + (hold_vn - vn) * (8.0 * dt).min(1.0);
             let new_v_tan = v_tan.scale((1.0 - 6.0 * dt).max(0.0));
             let new_horiz = new_v_tan.add(self.wall_normal.scale(new_vn));
             self.vel.x = new_horiz.x;
@@ -1366,18 +1401,19 @@ impl QuadState {
                     let fwd_g = g.forward();
                     let hw = g.width * 0.5;
                     let outer_hw = hw + GATE_POST_HW;
+                    let inner_hw = (hw - GATE_POST_HW).max(0.1);
                     let top_y = g.pos.y + g.height;
                     let (bot_y, bot_hw) = g.bottom_bar_y_hw();
 
-                    // Solid bottom crossbar (both ground-level curb bar and elevated bottom beam)
+                    // Solid bottom crossbar spanning cleanly between left & right posts (flush depth)
                     let bot_c = Vec3::new(g.pos.x, bot_y, g.pos.z);
                     self.collide_oriented_box(
                         bot_c,
                         right_g,
                         fwd_g,
-                        outer_hw,
+                        inner_hw,
                         bot_hw,
-                        bot_hw,
+                        GATE_POST_HW,
                         r_xy,
                         r_y,
                         flying_away,
@@ -1386,8 +1422,8 @@ impl QuadState {
                         &mut substep_wall_hits,
                     );
 
-                    // Left & right vertical posts (spanning cleanly between bottom bar and top bar)
-                    let post_y0 = bot_y + bot_hw;
+                    // Left & right vertical posts running continuously from gate base to top crossbar
+                    let post_y0 = bot_y - bot_hw;
                     let post_y1 = top_y - GATE_TOP_HW;
                     if post_y1 > post_y0 {
                         let post_cy = (post_y0 + post_y1) * 0.5;
@@ -1425,7 +1461,7 @@ impl QuadState {
                         );
                     }
 
-                    // Solid top crossbar (full outer width across both posts)
+                    // Solid top crossbar (full outer width across both posts, flush front/back depth)
                     let top_c = Vec3::new(g.pos.x, top_y, g.pos.z);
                     self.collide_oriented_box(
                         top_c,
@@ -1433,7 +1469,7 @@ impl QuadState {
                         fwd_g,
                         outer_hw,
                         GATE_TOP_HW,
-                        GATE_TOP_HW,
+                        GATE_POST_HW,
                         r_xy,
                         r_y,
                         flying_away,
@@ -2942,6 +2978,63 @@ mod tests {
         assert!(
             z_m75 > z_680 && z_680 > z_w65,
             "48g Meteor75 Pro II ({z_m75:.2}m) > 38g Air75 II ({z_680:.2}m) > 27g 65mm Whoop ({z_w65:.2}m) cornering throw"
+        );
+    }
+
+    #[test]
+    fn test_grazing_underside_and_throttle_escape_never_trap_drone() {
+        // 1. Gently brushing a wall face must NOT latch wall_slide or pull the drone down
+        let dive = &TRACKS[2]; // Dive Tower front face at z = 44.0
+        let mut cfg = Config::default();
+        cfg.flight_mode = FlightMode::Acro;
+        let r_xy = cfg.quad.collision_radius_xy();
+        let mut q = QuadState::spawn(dive, &cfg);
+        q.pos = Vec3::new(0.0, 5.0, 44.0 - r_xy - 0.02);
+        q.vel = Vec3::new(0.0, 0.0, 0.4); // gentle brush
+        q.on_ground = false;
+        let hover = StickInput { throttle: 0.45, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..60 {
+            q.step(hover, &mut cfg, dive);
+        }
+        assert!(
+            !q.wall_slide,
+            "Gentle graze near an object must NOT trap drone in wall_slide"
+        );
+
+        // 2. Hitting an underside (bridge deck at y=9.5 on Figure 8) must NOT latch wall_slide
+        let fig8 = &TRACKS[1];
+        let mut qu = QuadState::spawn(fig8, &cfg);
+        qu.pos = Vec3::new(0.0, 9.2, 27.5);
+        qu.vel = Vec3::new(0.0, 4.0, 0.0);
+        qu.on_ground = false;
+        for _ in 0..24 {
+            qu.step(hover, &mut cfg, fig8);
+        }
+        assert!(
+            !qu.wall_slide,
+            "Bumping an overhead underside must NOT engage downward wall_slide"
+        );
+
+        // 3. After slamming into a wall in Acro mode, punching throttle breaks free cleanly
+        //    without snapping back into wall_slide
+        let mut qa = QuadState::spawn(dive, &cfg);
+        qa.pos = Vec3::new(0.0, 6.0, 43.2);
+        qa.vel = Vec3::new(0.0, 0.0, 11.0);
+        qa.on_ground = false;
+        for _ in 0..48 {
+            qa.step(hover, &mut cfg, dive);
+        }
+        assert!(qa.wall_slide);
+        let punch = StickInput { throttle: 0.80, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..96 {
+            qa.step(punch, &mut cfg, dive);
+        }
+        assert!(
+            !qa.wall_slide && qa.pos.y > 6.5 && qa.pos.z < 44.0 - r_xy - 0.5,
+            "Punching throttle must break free cleanly from wall_slide, y={:.2}, z={:.2}, wall_slide={}",
+            qa.pos.y,
+            qa.pos.z,
+            qa.wall_slide
         );
     }
 }

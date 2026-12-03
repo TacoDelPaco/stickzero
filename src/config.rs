@@ -614,8 +614,8 @@ impl RenderStyle {
     pub fn hint(self) -> &'static str {
         match self {
             Self::Classic => "Flat",
-            Self::CelShaded => "Toon+Ink",
-            Self::ComicInk => "Ink+Hatch",
+            Self::CelShaded => "Clean Toon",
+            Self::ComicInk => "Bold Ink+Hatch",
         }
     }
 
@@ -626,6 +626,11 @@ impl RenderStyle {
 
     #[inline(always)]
     pub fn has_hatching(self) -> bool {
+        self == Self::ComicInk
+    }
+
+    #[inline(always)]
+    pub fn has_comic_ink(self) -> bool {
         self == Self::ComicInk
     }
 
