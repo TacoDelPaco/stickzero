@@ -22,16 +22,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const RFKILL_ROOT: &str = "/sys/class/rfkill";
+const DEV_RFKILL: &str = "/dev/rfkill";
 const NET_ROOT: &str = "/sys/class/net";
 const IFF_UP: u32 = 0x1;
 const PROBE_INTERVAL: Duration = Duration::from_millis(1500);
-/// How long the UI trusts an optimistic (pending) target before falling back to sysfs.
+/// Safety cap while a background worker thread is still running.
 const PENDING_TIMEOUT: Duration = Duration::from_secs(6);
 const CMD_TIMEOUT: Duration = Duration::from_millis(2500);
+
+// Linux <linux/rfkill.h> event constants (8-byte struct rfkill_event)
+const RFKILL_TYPE_WLAN: u8 = 1;
+const RFKILL_OP_CHANGE_ALL: u8 = 3;
 
 const DESIRED_NONE: u8 = 0;
 const DESIRED_OFF: u8 = 1;
 const DESIRED_ON: u8 = 2;
+
+const SBIN_DIRS: [&str; 4] = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
 
 /// Snapshot of the Wi-Fi radio for menus (Controller screen & Settings -> System).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -46,12 +53,15 @@ pub struct WifiUi {
 
 /// Reads the Wi-Fi radio state from sysfs roots (parameterised for unit tests).
 ///
-/// - Any `rfkill*` entry of `type == wlan` that is neither soft- nor hard-blocked => `Some(true)`.
-/// - Only blocked `wlan` rfkill entries => `Some(false)`.
+/// - Any `rfkill*` entry of `type == wlan` that is soft- or hard-blocked => `Some(false)`
+///   unless another `wlan` rfkill entry is unblocked.
+/// - When a `wlan*` netdev is present with readable `flags`, `IFF_UP` must also be set
+///   (if `rfkill` was unblocked without bringing `wlan0` UP, Wi-Fi is still off).
 /// - No rfkill `wlan` entry: falls back to `wlan*` interface `IFF_UP` flag.
 /// - No wireless hardware at all => `None`.
 pub fn probe_wifi_enabled_from(rfkill_root: &Path, net_root: &Path) -> Option<bool> {
     let mut found_rfkill = false;
+    let mut rfkill_unblocked = false;
     if let Ok(entries) = fs::read_dir(rfkill_root) {
         for e in entries.flatten() {
             let dir = e.path();
@@ -62,17 +72,25 @@ pub fn probe_wifi_enabled_from(rfkill_root: &Path, net_root: &Path) -> Option<bo
             let soft = read_trim(&dir.join("soft")).unwrap_or_else(|| "0".into());
             let hard = read_trim(&dir.join("hard")).unwrap_or_else(|| "0".into());
             if soft == "0" && hard == "0" {
-                return Some(true);
+                rfkill_unblocked = true;
             }
         }
     }
+    let iface_up = find_wlan_iface(net_root).and_then(|iface| {
+        let flags = read_trim(&net_root.join(iface).join("flags"))?;
+        let bits = u32::from_str_radix(flags.trim_start_matches("0x"), 16).ok()?;
+        Some(bits & IFF_UP != 0)
+    });
+
     if found_rfkill {
-        return Some(false);
+        if !rfkill_unblocked {
+            return Some(false);
+        }
+        // If a wlan interface exists and its flags are readable, require IFF_UP too so we never
+        // report "ON" while wlan0 is still administratively DOWN.
+        return Some(iface_up.unwrap_or(true));
     }
-    let iface = find_wlan_iface(net_root)?;
-    let flags = read_trim(&net_root.join(&iface).join("flags"))?;
-    let flags = u32::from_str_radix(flags.trim_start_matches("0x"), 16).ok()?;
-    Some(flags & IFF_UP != 0)
+    iface_up
 }
 
 fn read_trim(p: &Path) -> Option<String> {
@@ -97,6 +115,29 @@ fn find_wlan_iface(net_root: &Path) -> Option<String> {
     names.into_iter().next()
 }
 
+/// True when any `wlan` rfkill entry in `rfkill_root` is still soft-blocked (when `enable`)
+/// or unblocked (when `!enable`).
+fn rfkill_needs_change(rfkill_root: &Path, enable: bool) -> bool {
+    let Ok(entries) = fs::read_dir(rfkill_root) else {
+        return false;
+    };
+    let mut saw_wlan = false;
+    let mut any_unblocked = false;
+    for e in entries.flatten() {
+        let dir = e.path();
+        if read_trim(&dir.join("type")).as_deref() != Some("wlan") {
+            continue;
+        }
+        saw_wlan = true;
+        let soft = read_trim(&dir.join("soft")).unwrap_or_else(|| "0".into());
+        let hard = read_trim(&dir.join("hard")).unwrap_or_else(|| "0".into());
+        if soft == "0" && hard == "0" {
+            any_unblocked = true;
+        }
+    }
+    saw_wlan && (any_unblocked != enable)
+}
+
 /// Writes the rfkill `soft` flag on every `wlan` entry. Returns true if any write succeeded.
 fn write_rfkill_soft(rfkill_root: &Path, enable: bool) -> bool {
     let mut ok = false;
@@ -113,10 +154,59 @@ fn write_rfkill_soft(rfkill_root: &Path, enable: bool) -> bool {
     ok
 }
 
+/// Writes an 8-byte `rfkill_event` (`RFKILL_OP_CHANGE_ALL` on `RFKILL_TYPE_WLAN`) straight to
+/// `/dev/rfkill`. Works without root when udev `uaccess` or group permissions grant access.
+fn write_dev_rfkill(dev_path: &Path, enable: bool) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(crate::linux_sys::O_NONBLOCK | crate::linux_sys::O_CLOEXEC)
+        .open(dev_path)
+    else {
+        return false;
+    };
+    let mut pkt = [0u8; 8];
+    // idx: u32 = 0 (bytes 0..4), type: u8, op: u8, soft: u8, hard: u8
+    pkt[4] = RFKILL_TYPE_WLAN;
+    pkt[5] = RFKILL_OP_CHANGE_ALL;
+    pkt[6] = u8::from(!enable);
+    pkt[7] = 0;
+    f.write_all(&pkt).is_ok()
+}
+
+/// Resolves system networking utilities even when launched from `APPLaunch.service` where
+/// `/usr/sbin` and `/sbin` are omitted from `PATH`.
+fn resolve_bin(prog: &str) -> Option<String> {
+    if prog.contains('/') {
+        return Path::new(prog).exists().then(|| prog.to_string());
+    }
+    for dir in SBIN_DIRS {
+        let candidate = format!("{dir}/{prog}");
+        if Path::new(&candidate).exists() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = format!("{dir}/{prog}");
+            if Path::new(&candidate).exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Runs a command with all stdio nulled and a hard timeout so a stuck helper never hangs StickZero.
 fn run_quiet(prog: &str, args: &[&str]) -> bool {
     let child = Command::new(prog)
         .args(args)
+        .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -139,46 +229,109 @@ fn run_quiet(prog: &str, args: &[&str]) -> bool {
     }
 }
 
-/// Blocking Wi-Fi enable/disable using every sanctioned path available on Raspberry Pi OS,
-/// stopping as soon as sysfs confirms the requested state.
-fn apply_wifi_blocking(rfkill_root: &Path, net_root: &Path, enable: bool) -> bool {
-    let confirmed = || {
-        std::thread::sleep(Duration::from_millis(60));
-        probe_wifi_enabled_from(rfkill_root, net_root) == Some(enable)
+/// Runs a system tool directly first, falling back to non-interactive `sudo -n` if unprivileged
+/// execution fails (e.g. polkit rejection when launched under `APPLaunch.service`).
+fn run_priv(prog: &str, args: &[&str]) -> bool {
+    let Some(bin) = resolve_bin(prog) else {
+        return false;
     };
-    let word = if enable { "unblock" } else { "block" };
-    let nm = if enable { "on" } else { "off" };
+    if run_quiet(&bin, args) {
+        return true;
+    }
+    let Some(sudo) = resolve_bin("sudo") else {
+        return false;
+    };
+    let mut sudo_args = Vec::with_capacity(args.len() + 2);
+    sudo_args.push("-n");
+    sudo_args.push(bin.as_str());
+    sudo_args.extend_from_slice(args);
+    run_quiet(&sudo, &sudo_args)
+}
 
-    if write_rfkill_soft(rfkill_root, enable) && confirmed() {
-        if enable {
-            // Let NetworkManager know the radio is wanted again so it re-associates promptly.
-            run_quiet("nmcli", &["radio", "wifi", "on"]);
+fn set_rfkill_wlan(rfkill_root: &Path, enable: bool) {
+    let _ = write_rfkill_soft(rfkill_root, enable);
+    let _ = write_dev_rfkill(Path::new(DEV_RFKILL), enable);
+    if rfkill_needs_change(rfkill_root, enable) {
+        let word = if enable { "unblock" } else { "block" };
+        if !run_priv("rfkill", &[word, "wlan"]) {
+            let _ = run_priv("rfkill", &[word, "wifi"]);
         }
-        return true;
     }
-    if run_quiet("rfkill", &[word, "wifi"]) && confirmed() {
-        if enable {
-            run_quiet("nmcli", &["radio", "wifi", "on"]);
-        }
-        return true;
-    }
-    if run_quiet("nmcli", &["radio", "wifi", nm]) && confirmed() {
-        return true;
-    }
-    if run_quiet("sudo", &["-n", "rfkill", word, "wifi"]) && confirmed() {
-        if enable {
-            run_quiet("sudo", &["-n", "nmcli", "radio", "wifi", "on"]);
-        }
-        return true;
-    }
-    // Last resort for images without rfkill/NetworkManager: bring the interface link up/down.
-    if let Some(iface) = find_wlan_iface(net_root) {
-        let state = if enable { "up" } else { "down" };
-        if run_quiet("sudo", &["-n", "ip", "link", "set", &iface, state]) && confirmed() {
+}
+
+fn wait_wifi_state(rfkill_root: &Path, net_root: &Path, enable: bool, max_wait: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if probe_wifi_enabled_from(rfkill_root, net_root) == Some(enable) {
             return true;
         }
+        if t0.elapsed() >= max_wait {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(45));
     }
-    false
+}
+
+/// Blocking Wi-Fi enable/disable using every sanctioned path available on Raspberry Pi OS /
+/// CardputerZero, handling the NetworkManager <-> rfkill <-> netdev `IFF_UP` lifecycle cleanly.
+fn apply_wifi_blocking(rfkill_root: &Path, net_root: &Path, enable: bool) -> bool {
+    if enable {
+        // 1. Clear kernel rfkill soft-block first.
+        set_rfkill_wlan(rfkill_root, true);
+
+        // 2. Enable Wi-Fi in NetworkManager / ConnMan (with sudo fallback when APPLaunch runs
+        //    outside a desktop polkit seat). If NetworkManager previously had WirelessEnabled=false,
+        //    unblocking rfkill alone gets immediately re-blocked by NM unless `radio wifi on` runs.
+        let used_nm = run_priv("nmcli", &["radio", "wifi", "on"]);
+        let _ = run_priv("connmanctl", &["enable", "wifi"]);
+
+        // 3. Clear kernel rfkill again in case NM briefly re-asserted soft-block before processing `on`
+        //    or an external rfkill block remained.
+        set_rfkill_wlan(rfkill_root, true);
+
+        if wait_wifi_state(rfkill_root, net_root, true, Duration::from_millis(350)) {
+            if used_nm {
+                if let Some(iface) = find_wlan_iface(net_root) {
+                    let _ = run_priv("nmcli", &["device", "set", &iface, "autoconnect", "yes"]);
+                }
+            }
+            return true;
+        }
+
+        // 4. Explicit netdev UP + wpa_supplicant / NM kick for images where unblocking rfkill left
+        //    `wlan0` administratively DOWN (`IFF_UP == 0`).
+        set_rfkill_wlan(rfkill_root, true);
+        if let Some(iface) = find_wlan_iface(net_root) {
+            if !run_priv("ip", &["link", "set", &iface, "up"]) {
+                let _ = run_priv("ifconfig", &[&iface, "up"]);
+            }
+            if used_nm {
+                let _ = run_priv("nmcli", &["device", "set", &iface, "autoconnect", "yes"]);
+            } else {
+                let _ = run_priv("wpa_cli", &["-i", &iface, "reconnect"]);
+            }
+        }
+        wait_wifi_state(rfkill_root, net_root, true, Duration::from_millis(900))
+    } else {
+        // 1. Tell NetworkManager / ConnMan first so they stop scanning & don't fight rfkill.
+        let _ = run_priv("nmcli", &["radio", "wifi", "off"]);
+        let _ = run_priv("connmanctl", &["disable", "wifi"]);
+
+        // 2. Soft-block kernel wlan rfkill so the shared CYW4343x 2.4 GHz radio frees antenna time for BT.
+        set_rfkill_wlan(rfkill_root, false);
+
+        if wait_wifi_state(rfkill_root, net_root, false, Duration::from_millis(250)) {
+            return true;
+        }
+
+        // 3. Fallback for images without rfkill: bring the wlan interface link down directly.
+        if let Some(iface) = find_wlan_iface(net_root) {
+            if !run_priv("ip", &["link", "set", &iface, "down"]) {
+                let _ = run_priv("ifconfig", &[&iface, "down"]);
+            }
+        }
+        wait_wifi_state(rfkill_root, net_root, false, Duration::from_millis(500))
+    }
 }
 
 struct Worker {
@@ -239,23 +392,26 @@ impl WifiManager {
     fn probe_now(&mut self) {
         self.cached = probe_wifi_enabled_from(&self.rfkill_root, &self.net_root);
         self.last_probe = Some(Instant::now());
-        if let Some((target, ts)) = self.pending {
-            let busy = self.worker.busy.load(Ordering::Relaxed);
-            if (self.cached == Some(target) && !busy) || ts.elapsed() > PENDING_TIMEOUT {
-                self.pending = None;
+        if !self.simulate {
+            if let Some((_, ts)) = self.pending {
+                let busy = self.worker.busy.load(Ordering::SeqCst);
+                if !busy || ts.elapsed() > PENDING_TIMEOUT {
+                    self.pending = None;
+                }
             }
         }
     }
 
-    /// Cheap sysfs refresh, rate-limited to once per 1.5 s. Call from menus only.
+    /// Cheap sysfs refresh, rate-limited to once per 1.5 s (or immediately when a toggle finishes).
+    /// Call from menus only.
     pub fn refresh_cached(&mut self) {
         let due = self.last_probe.is_none_or(|t| t.elapsed() >= PROBE_INTERVAL);
-        if due || (self.pending.is_some() && !self.worker.busy.load(Ordering::Relaxed)) {
+        if due || (!self.simulate && self.pending.is_some() && !self.worker.busy.load(Ordering::SeqCst)) {
             self.probe_now();
         }
     }
 
-    /// Current Wi-Fi state as the UI should show it (optimistic while a toggle is in flight).
+    /// Current Wi-Fi state as the UI should show it (optimistic while a toggle is actively running).
     pub fn state(&self) -> Option<bool> {
         self.cached?;
         match self.pending {
@@ -268,7 +424,7 @@ impl WifiManager {
         WifiUi {
             state: self.state(),
             auto_paused: self.auto_paused,
-            busy: self.worker.busy.load(Ordering::Relaxed),
+            busy: self.worker.busy.load(Ordering::SeqCst),
         }
     }
 
@@ -281,22 +437,30 @@ impl WifiManager {
         self.worker
             .desired
             .store(if enable { DESIRED_ON } else { DESIRED_OFF }, Ordering::SeqCst);
+        self.worker.busy.store(true, Ordering::SeqCst);
         let worker = Arc::clone(&self.worker);
         let rfkill_root = self.rfkill_root.clone();
         let net_root = self.net_root.clone();
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("sz-wifi".into())
             .spawn(move || {
                 let _guard = worker.lock.lock().unwrap_or_else(|e| e.into_inner());
-                // Latest request wins; earlier queued workers find DESIRED_NONE and exit.
-                let want = worker.desired.swap(DESIRED_NONE, Ordering::SeqCst);
-                if want == DESIRED_NONE {
-                    return;
+                // Drain until no newer request is queued so `busy` stays true across rapid toggles.
+                loop {
+                    let want = worker.desired.swap(DESIRED_NONE, Ordering::SeqCst);
+                    if want == DESIRED_NONE {
+                        worker.busy.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    worker.busy.store(true, Ordering::SeqCst);
+                    apply_wifi_blocking(&rfkill_root, &net_root, want == DESIRED_ON);
                 }
-                worker.busy.store(true, Ordering::SeqCst);
-                apply_wifi_blocking(&rfkill_root, &net_root, want == DESIRED_ON);
-                worker.busy.store(false, Ordering::SeqCst);
-            });
+            })
+            .is_err()
+        {
+            self.worker.busy.store(false, Ordering::SeqCst);
+            self.pending = None;
+        }
     }
 
     fn write_marker(&self) {
@@ -344,6 +508,9 @@ impl WifiManager {
     /// Manual Wi-Fi toggle from the StickZero menus. Returns the new target state, or `None`
     /// when no Wi-Fi radio exists. A manual choice always overrides Auto-WiFi for this session.
     pub fn toggle_manual(&mut self) -> Option<bool> {
+        if !self.simulate && !self.worker.busy.load(Ordering::SeqCst) {
+            self.probe_now();
+        }
         let cur = self.state()?;
         let target = !cur;
         self.auto_paused = false;
@@ -370,6 +537,7 @@ impl WifiManager {
         if apply_wifi_blocking(&self.rfkill_root, &self.net_root, true) {
             self.clear_marker();
         }
+        self.worker.busy.store(false, Ordering::SeqCst);
     }
 }
 
@@ -426,8 +594,14 @@ mod tests {
         fs::write(net.join("wlan0").join("flags"), "0x1002\n").unwrap();
         assert_eq!(probe_wifi_enabled_from(&rf, &net), Some(false));
 
-        // rfkill wlan entry takes priority: soft/hard blocked => off
+        // rfkill wlan entry + wlan0 IFF_UP: both unblocked AND interface UP required for ON
         mk_rfkill(&rf, "rfkill1", "wlan", "0", "0");
+        assert_eq!(
+            probe_wifi_enabled_from(&rf, &net),
+            Some(false),
+            "unblocked rfkill with administratively DOWN wlan0 must report OFF"
+        );
+        fs::write(net.join("wlan0").join("flags"), "0x1003\n").unwrap();
         assert_eq!(probe_wifi_enabled_from(&rf, &net), Some(true));
         set_soft(&rf, "rfkill1", "1");
         assert_eq!(probe_wifi_enabled_from(&rf, &net), Some(false));
@@ -442,6 +616,20 @@ mod tests {
         assert_eq!(read_trim(&rf.join("rfkill0").join("soft")).as_deref(), Some("0"));
         assert!(write_rfkill_soft(&rf, true));
         assert_eq!(probe_wifi_enabled_from(&rf, &net), Some(true));
+
+        // Direct /dev/rfkill 8-byte struct rfkill_event writer
+        let mock_dev = base.join("dev_rfkill");
+        fs::write(&mock_dev, "").unwrap();
+        assert!(write_dev_rfkill(&mock_dev, true));
+        assert_eq!(
+            fs::read(&mock_dev).unwrap(),
+            vec![0, 0, 0, 0, RFKILL_TYPE_WLAN, RFKILL_OP_CHANGE_ALL, 0, 0]
+        );
+        assert!(write_dev_rfkill(&mock_dev, false));
+        assert_eq!(
+            fs::read(&mock_dev).unwrap(),
+            vec![0, 0, 0, 0, RFKILL_TYPE_WLAN, RFKILL_OP_CHANGE_ALL, 1, 0]
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -513,6 +701,30 @@ mod tests {
         assert!(!wm.ui().auto_paused);
         assert_eq!(wm.state(), Some(true));
         assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_finished_worker_clears_optimistic_pending_immediately() {
+        let base = tmp_root("pending_sync");
+        let rf = base.join("rfkill");
+        let net = base.join("net");
+        fs::create_dir_all(&net).unwrap();
+        mk_rfkill(&rf, "rfkill0", "wlan", "1", "0");
+
+        let mut wm = WifiManager::with_roots(&rf, &net, None, false);
+        assert_eq!(wm.state(), Some(false));
+        // Simulate an in-flight toggle to ON while worker is busy, then worker finishes without sysfs changing
+        wm.pending = Some((true, Instant::now()));
+        wm.worker.busy.store(true, Ordering::SeqCst);
+        assert_eq!(wm.state(), Some(true));
+        wm.worker.busy.store(false, Ordering::SeqCst);
+        wm.refresh_cached();
+        assert_eq!(
+            wm.state(),
+            Some(false),
+            "Once worker finishes, UI must sync to real sysfs state instead of sticking on fake ON"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

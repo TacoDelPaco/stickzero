@@ -17,12 +17,14 @@ pub const PHYSICS_DT: f32 = 1.0 / PHYSICS_HZ;
 const GRAVITY: f32 = 10.6;
 
 // Ducted tinywhoop aero & propulsion tuning (Air75 II / Meteor75 Pro II / 65mm Whoop)
-const WHOOP_EDGE_K: f32 = 2.45;
-const WHOOP_AXIAL_K: f32 = 0.75;
-const WHOOP_DUCT_LIN: f32 = 0.42;
-const WHOOP_DUCT_IDLE: f32 = 0.70;
-const WHOOP_FALL_DRAG: f32 = 0.45;
-const WHOOP_BASE_GRIP: f32 = 1.60;
+const WHOOP_EDGE_IDLE_K: f32 = 1.55;
+const WHOOP_EDGE_POWER_K: f32 = 0.90;
+const WHOOP_AXIAL_K: f32 = 0.85;
+const WHOOP_DUCT_LIN: f32 = 0.16;
+const WHOOP_DUCT_IDLE: f32 = 0.18;
+const WHOOP_FALL_DRAG: f32 = 0.38;
+const WHOOP_BASE_GRIP: f32 = 0.78;
+const OPEN_BASE_GRIP: f32 = 0.68;
 const WHOOP_THR_EXP: f32 = 1.22;
 const OPEN_THR_EXP: f32 = 1.18;
 const WHOOP_CLIMB_INFLOW: f32 = 0.026;
@@ -57,6 +59,7 @@ pub struct QuadState {
     pub hit_flash: f32,
     pub prop_wash_phase: f32,
     pub prop_wash_level: f32,
+    pub hover_drift_phase: f32,
     pub turtle_cooldown: f32,
 
     // Object-collision angled wall-slide state
@@ -117,6 +120,7 @@ impl QuadState {
         };
         let start_armed = cfg.aux_arm == AuxBinding::None;
         let half_h = cfg.quad.collision_half_height();
+        let seed_phase = (track.start_pos.x * 0.73 + track.start_pos.z * 0.41 + track.start_yaw * 1.17).abs();
         Self {
             pos: Vec3::new(track.start_pos.x, half_h, track.start_pos.z),
             vel: Vec3::ZERO,
@@ -128,6 +132,7 @@ impl QuadState {
             hit_flash: 0.0,
             prop_wash_phase: 0.0,
             prop_wash_level: 0.0,
+            hover_drift_phase: seed_phase,
             turtle_cooldown: 0.0,
             wall_slide: false,
             wall_normal: Vec3::ZERO,
@@ -551,6 +556,17 @@ impl QuadState {
         let thrust_g = (cfg.thrust_g as f32).max(40.0);
         let ref_auw_g = (params.dry_mass_g + params.ref_batt_g).max(15.0);
         let mass_ratio = (weight_g / ref_auw_g).clamp(0.35, 3.0);
+        // Underslung battery inertia: extra pack mass sits below the frame CG, increasing
+        // pendulum swing, rotational braking carry, and cornering slide super-linearly.
+        let batt_over = (mass_ratio - 1.0).max(0.0);
+        let inertia_mult = mass_ratio * (1.0 + 0.90 * batt_over);
+        // Absolute tinywhoop disc loading (normalized to a nimble 31g whoop baseline) so heavier
+        // 75mm Pro frames & 580/680mAh packs sling noticeably more weight than ultralight 65mm builds.
+        let disc_loading = if is_whoop {
+            (weight_g / 31.0).clamp(0.65, 2.8)
+        } else {
+            mass_ratio
+        };
         let thrust_ratio = (thrust_g / (params.thrust_g as f32).max(40.0)).clamp(0.35, 3.0);
         // Exact Newtonian max upward acceleration from thrust (g) / weight (g) * g
         let max_accel = (thrust_g / weight_g) * GRAVITY;
@@ -790,14 +806,37 @@ impl QuadState {
         let trans_lift =
             1.0 + active_prop * 0.10 * (edge_sq / (edge_sq + 36.0)) * (1.0 - 0.5 * self.motor_thr.powi(3));
 
-        // Smooth prop wash buildup (0.2s lag when descending vertically at low edgewise speed)
+        // Smooth prop wash buildup: vertical descent into own wake + sharp-turn / throw catch washout
         let target_wash = match cfg.prop_wash {
             PropWashLevel::Off => 0.0,
             PropWashLevel::Stock | PropWashLevel::Max => {
-                if self.armed && !self.on_ground && v_up < -0.6 && up.y > 0.25 {
-                    let sink_f = ((-v_up - 0.6) / 6.0).clamp(0.0, 1.0);
-                    let clear_f = 1.0 / (1.0 + edge_speed * 0.32);
-                    sink_f * clear_f
+                if self.armed && !self.on_ground && !self.turtle_active {
+                    let descent_wash = if v_up < -0.6 && up.y > 0.25 {
+                        let sink_f = ((-v_up - 0.6) / 6.0).clamp(0.0, 1.0);
+                        let clear_f = 1.0 / (1.0 + edge_speed * 0.32);
+                        sink_f * clear_f
+                    } else {
+                        0.0
+                    };
+                    // Banking hard into a sharp corner (high sideways `|v_right|` or reverse `-v_fwd`
+                    // slip across small ducts) or catching underside momentum (`-vel.dot(up)`) pushes
+                    // dirty turbulent wake across the prop disc — stronger with heavier battery packs.
+                    let speed_now = self.vel.len();
+                    let catch_wash = if speed_now > 2.6 && self.motor_thr > 0.22 {
+                        let oppose = (-self.vel.dot(up) / speed_now).clamp(0.0, 1.0);
+                        let opp_f = ((oppose - 0.18) / 0.58).clamp(0.0, 1.0);
+                        let lat_back_slip = v_right.abs().max((-v_fwd).max(0.0));
+                        let slip_f = ((lat_back_slip - 2.6) / 6.5).clamp(0.0, 1.0);
+                        let spd_f = ((speed_now - 2.6) / 7.0).clamp(0.0, 1.0);
+                        opp_f.max(slip_f * 0.85)
+                            * spd_f
+                            * (0.35 + 0.65 * self.motor_thr)
+                            * disc_loading.clamp(0.8, 1.65)
+                            * 0.80
+                    } else {
+                        0.0
+                    };
+                    descent_wash.max(catch_wash)
                 } else {
                     0.0
                 }
@@ -940,8 +979,8 @@ impl QuadState {
                 -Self::betaflight_actual(input.roll, roll_center, roll_max, roll_expo),
             );
 
-            let target_omega = match cfg.flight_mode {
-                FlightMode::Acro => acro_omega,
+            let (mut target_omega, acro_wander_scale) = match cfg.flight_mode {
+                FlightMode::Acro => (acro_omega, 1.0),
                 FlightMode::Angle => {
                     // Strict Betaflight ANGLE mode: stick directly commands tilt angle (capped at 55 deg, never flips)
                     let max_tilt = 55.0_f32.to_radians();
@@ -958,10 +997,13 @@ impl QuadState {
                     };
                     let pitch_err = desired_pitch - cur_pitch;
                     let roll_err = desired_roll - cur_roll;
-                    Vec3::new(
-                        clampf(pitch_err * 8.5, -7.5, 7.5),
-                        Self::betaflight_actual(input.yaw, yaw_center, yaw_max * 0.92, yaw_expo),
-                        clampf(-roll_err * 8.5, -7.5, 7.5),
+                    (
+                        Vec3::new(
+                            clampf(pitch_err * 8.5, -7.5, 7.5),
+                            Self::betaflight_actual(input.yaw, yaw_center, yaw_max * 0.92, yaw_expo),
+                            clampf(-roll_err * 8.5, -7.5, 7.5),
+                        ),
+                        0.0,
                     )
                 }
                 FlightMode::Horizon => {
@@ -1017,19 +1059,48 @@ impl QuadState {
                     let angle_omega_x = clampf(err_x * 6.2, -7.5, 7.5);
                     let angle_omega_z = clampf(err_z * 6.2, -7.5, 7.5);
 
-                    Vec3::new(
-                        acro_omega.x * (1.0 - level_s) + angle_omega_x * level_s,
-                        acro_omega.y,
-                        acro_omega.z * (1.0 - level_s) + angle_omega_z * level_s,
+                    (
+                        Vec3::new(
+                            acro_omega.x * (1.0 - level_s) + angle_omega_x * level_s,
+                            acro_omega.y,
+                            acro_omega.z * (1.0 - level_s) + angle_omega_z * level_s,
+                        ),
+                        1.0 - level_s,
                     )
                 }
             };
 
+            // Subtle Acro hover attitude micro-wander from recirculating rotor inflow & air currents
+            // (fades out completely at speed or when Horizon/Angle self-leveling is engaged)
+            if self.armed && !self.on_ground && acro_wander_scale > 0.01 {
+                let horiz_spd = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
+                let rot_hover_env = (1.0 - (horiz_spd / 3.8).min(1.0)).powi(2)
+                    * active_prop
+                    * up.y.clamp(0.0, 1.0)
+                    * acro_wander_scale;
+                if rot_hover_env > 1e-3 {
+                    let p = self.hover_drift_phase;
+                    let w_scale = rot_hover_env * if is_whoop { 0.042 } else { 0.028 } / mass_ratio.powf(0.30);
+                    target_omega.x += (0.65 * (p * 0.61 + 0.4).sin() + 0.35 * (p * 1.73 - 0.9).cos()) * w_scale;
+                    target_omega.y += (0.55 * (p * 0.47 + 1.7).cos() + 0.45 * (p * 1.29).sin()) * w_scale * 0.75;
+                    target_omega.z += (0.65 * (p * 0.71 - 0.5).cos() + 0.35 * (p * 1.97 + 0.8).sin()) * w_scale;
+                }
+            }
+
             let motor_resp_scale =
                 (params.motor_lag_ms as f32 / (cfg.motor_lag_ms as f32).max(5.0)).clamp(0.4, 2.5);
             let base_rot_resp = if is_whoop { 38.0 } else { 34.0 };
+            // Throttle-cut Airmode headroom + underslung heavy-battery rotational inertia:
+            // chopping throttle reduces differential prop torque, and heavy 580/680mAh packs add
+            // real angular momentum when stopping fast snap turns / flips (`decel_scale`).
+            let thr_auth = if is_whoop {
+                0.60 + 0.40 * (self.motor_thr / 0.42).clamp(0.0, 1.0)
+            } else {
+                0.72 + 0.28 * (self.motor_thr / 0.38).clamp(0.0, 1.0)
+            };
+            let inertia_div = inertia_mult.powf(0.75) * if is_whoop { disc_loading.powf(0.30) } else { 1.0 };
             let rot_resp_rp = if self.armed {
-                (base_rot_resp * motor_resp_scale.sqrt()) / mass_ratio.powf(0.35)
+                (base_rot_resp * motor_resp_scale.sqrt() * thr_auth * sag_factor.sqrt()) / inertia_div
             } else {
                 1.0
             };
@@ -1038,11 +1109,19 @@ impl QuadState {
             } else {
                 1.0
             };
-            let alpha_rp = (rot_resp_rp * dt).min(1.0);
-            let alpha_yaw = (rot_resp_yaw * dt).min(1.0);
-            self.omega.x += (target_omega.x - self.omega.x) * alpha_rp;
-            self.omega.y += (target_omega.y - self.omega.y) * alpha_yaw;
-            self.omega.z += (target_omega.z - self.omega.z) * alpha_rp;
+            let decel_mult = if self.armed {
+                (0.82 / (inertia_mult.powf(0.55) * disc_loading.powf(0.25))).clamp(0.42, 0.88)
+            } else {
+                1.0
+            };
+            let step_axis = |cur: f32, tgt: f32, resp: f32| -> f32 {
+                let braking = cur.abs() > 0.35 && tgt * cur < cur * cur * 0.75;
+                let eff_resp = if braking { resp * decel_mult } else { resp };
+                cur + (tgt - cur) * (eff_resp * dt).min(1.0)
+            };
+            self.omega.x = step_axis(self.omega.x, target_omega.x, rot_resp_rp);
+            self.omega.y = step_axis(self.omega.y, target_omega.y, rot_resp_yaw);
+            self.omega.z = step_axis(self.omega.z, target_omega.z, rot_resp_rp);
 
             // Prop wash high-frequency micro-shudder (tinywhoop ~38 Hz)
             if self.prop_wash_level > 0.05 && wash_shake_coeff > 0.0 {
@@ -1057,7 +1136,7 @@ impl QuadState {
             }
         }
 
-        // 5. Linear Forces: Thrust + Aerodynamic Body Drag + In-Plane Rotor Grip + Gravity
+        // 5. Linear Forces: Thrust + Aerodynamic Body Drag + In-Plane Rotor Grip + Hover Drift + Gravity
         if self.wall_slide {
             // Slowly fall against the object with wall-scrape drag and gentle inward lean
             // so the drone stays against the object until grounded (unless flying away).
@@ -1093,52 +1172,108 @@ impl QuadState {
             let v_plane = right_now
                 .scale(self.vel.dot(right_now))
                 .add(fwd_now.scale(self.vel.dot(fwd_now)));
+            let plane_speed = v_plane.len();
             let speed = self.vel.len();
 
             // Aerodynamic drag:
-            // - Ducted tinywhoops (Air75 II, Meteor75 Pro II, 65mm Whoop) have 4 tall cylindrical
-            //   plastic prop guards + underslung battery that catch substantial edgewise air (v_plane)
-            //   so throttle-cuts scrub horizontal glide tightly, while axial air flows through the open
-            //   duct bores so zero-throttle freefall and vertical punchouts stay crisp.
-            // - Open-prop 3"/5" quads keep low sleek drag so dives & zero-throttle throws carry long momentum.
-            // Newtonian a = F/m: the same frame/duct area carrying a heavier pack (Lava II 680mAh)
-            // decelerates proportionally less, so extra battery weight is felt in full.
-            let mass_drag_scale = 1.0 / mass_ratio;
-            let area_to_mass = (35.0 / ref_auw_g).cbrt() * mass_drag_scale;
+            // - Passive frame bluff drag on throttle cut (`WHOOP_EDGE_IDLE_K`) stays clean so chopping
+            //   throttle slings the battery's weight along a real ballistic arc instead of hitting an
+            //   invisible airbrake, while active shrouded-rotor intake drag (`WHOOP_EDGE_POWER_K`)
+            //   builds with throttle to keep powered top speed in the authentic whoop band.
+            // - Heavier batteries (`inertia_mult`, `disc_loading`) reduce deceleration in full (`F = m*a`),
+            //   carrying noticeably further on throws and sweeping wider in sharp turns.
+            let mass_drag_scale =
+                1.0 / (inertia_mult * if is_whoop { disc_loading.powf(0.25) } else { 1.0 });
+            let base_area_ratio = (35.0 / ref_auw_g).cbrt();
+            let area_to_mass = base_area_ratio * mass_drag_scale;
             let drag_coeff = (cfg.air_drag as f32 / 100.0) * 0.048 * area_to_mass;
-            let k_edge = drag_coeff * if is_whoop { WHOOP_EDGE_K } else { 1.0 };
-            let k_axial = drag_coeff * if is_whoop { WHOOP_AXIAL_K } else { 1.25 };
-            // Idle-rotor/duct in-plane intake drag: a light floor at 0% throttle (freewheeling props)
-            // that builds as the props spool up.
+            let axial_drag_coeff =
+                (cfg.air_drag as f32 / 100.0) * 0.048 * base_area_ratio * (1.0 / mass_ratio);
+            let whoop_edge_mult = WHOOP_EDGE_IDLE_K + WHOOP_EDGE_POWER_K * active_prop;
+            let k_edge = drag_coeff * if is_whoop { whoop_edge_mult } else { 1.0 };
+            let k_axial = axial_drag_coeff * if is_whoop { WHOOP_AXIAL_K } else { 1.25 };
+            let low_spd_relief = (plane_speed / 2.2).clamp(0.25, 1.0);
             let duct_lin = if is_whoop {
-                (cfg.air_drag as f32 / 100.0) * WHOOP_DUCT_LIN * (WHOOP_DUCT_IDLE + (1.0 - WHOOP_DUCT_IDLE) * active_prop) * mass_drag_scale
+                (cfg.air_drag as f32 / 100.0)
+                    * WHOOP_DUCT_LIN
+                    * (WHOOP_DUCT_IDLE + (1.0 - WHOOP_DUCT_IDLE) * active_prop)
+                    * low_spd_relief
+                    * mass_drag_scale
             } else {
                 0.0
             };
             let mut plane_drag = v_plane.scale(-(k_edge * speed + duct_lin));
-            // Weighted fall authority for ducted whoops: the tall duct walls that scrub horizontal
-            // glide & cornering slip must not act as a parachute when the whoop is banked, knife-edge
-            // or tumbling through a zero-throttle throw. While descending, the upward (anti-gravity)
-            // share of the edgewise duct drag is relieved so heavier packs drop & arc with real weight.
-            if is_whoop && self.vel.y < 0.0 && plane_drag.y > 0.0 {
-                plane_drag.y *= WHOOP_FALL_DRAG;
+            // Weighted throw & fall authority for ducted whoops: relieve vertical duct drag both while
+            // descending (`vel.y < 0`) AND during zero-throttle upward throws (`vel.y > 0` at cut throttle)
+            // so flicks, powerloop tops, and sharp corner chops hurl & drop with full battery weight.
+            if is_whoop {
+                if self.vel.y < 0.0 && plane_drag.y > 0.0 {
+                    plane_drag.y *= WHOOP_FALL_DRAG;
+                } else if self.vel.y > 0.0 && plane_drag.y < 0.0 {
+                    let throw_relief = WHOOP_FALL_DRAG + (1.0 - WHOOP_FALL_DRAG) * active_prop;
+                    plane_drag.y *= throw_relief;
+                }
             }
             let drag_accel = plane_drag.add(v_axial.scale(-k_axial * speed));
 
-            // In-plane rotor momentum drag / H-force scales with sqrt(active_thrust / g) (physical
-            // rotor inflow mass-flow law: zero at 0% throttle so flips & ballistic coasts stay pure,
-            // strong cornering bite as soon as you bank and catch throttle — especially with ducts!).
+            // In-plane rotor H-force & sharp-turn duct lip washout:
+            // - Near stationary 1g hover (`plane_speed < 2.4 m/s`), recirculating wake reduces viscous
+            //   rotor bite (`hover_bite`) so the quad floats & drifts organically on its air cushion.
+            // - In sharp high-speed turns, high sideways slip across small ducts saturates (`slip_sat`)
+            //   and scales inversely with battery inertia & disc loading, throwing heavier packs wide
+            //   around corners unless the pilot pre-turns, banks steeply, and catches on throttle.
             let active_g = ((thrust_mag - idle_thrust_est).max(0.0) / GRAVITY).clamp(0.0, 10.0);
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
-            let base_grip = if is_whoop { WHOOP_BASE_GRIP } else { 1.15 };
-            let grip_coeff = eff_grip * base_grip * active_g.sqrt() / mass_ratio.powf(0.35);
+            let base_grip = if is_whoop { WHOOP_BASE_GRIP } else { OPEN_BASE_GRIP };
+            let hover_bite = ((plane_speed / 2.4).max((active_g - 1.05) * 1.4)).clamp(0.18, 1.0);
+            let slip_sat = if is_whoop {
+                1.0 / (1.0 + plane_speed * 0.12 * disc_loading)
+            } else {
+                1.0 / (1.0 + plane_speed * 0.05 * mass_ratio.sqrt())
+            };
+            let grip_mass_div = inertia_mult * if is_whoop { disc_loading.powf(0.45) } else { 1.0 };
+            let grip_coeff = eff_grip * base_grip * active_g.sqrt() * hover_bite * slip_sat / grip_mass_div;
             let grip_accel = v_plane.scale(-grip_coeff);
+
+            // Realistic hover drift: self-induced downwash recirculation, ground-effect air-cushion
+            // lateral slip near the floor, and gentle multi-frequency room/field air currents.
+            let hover_drift_accel = if !pinned_on_ground && !self.on_ground && self.armed && !self.turtle_active {
+                self.hover_drift_phase += dt * (0.85 + 0.45 * active_prop);
+                let horiz_spd = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
+                let hover_env =
+                    (1.0 - (horiz_spd / 4.2).min(1.0)).powi(2) * active_prop * up_now.y.clamp(0.0, 1.0);
+                if hover_env > 1e-3 {
+                    let h = (self.pos.y - r_y).max(0.0);
+                    let ge_cushion = (1.0 - (h / 1.40).min(1.0)).powi(2);
+                    let gain = hover_env
+                        * (1.0 + 0.95 * ge_cushion)
+                        * if is_whoop { 1.22 } else { 0.82 }
+                        / mass_ratio.powf(0.30);
+                    let p = self.hover_drift_phase;
+                    let sx = self.pos.x * 0.31 + self.pos.z * 0.19;
+                    let sz = self.pos.z * 0.29 - self.pos.x * 0.23;
+                    let dx = 0.34 * (p * 0.37 + sx).sin()
+                        + 0.24 * (p * 1.19 + 1.1).cos()
+                        + 0.15 * (p * 2.31 - sz).sin();
+                    let dz = 0.34 * (p * 0.43 + 1.9 + sz).cos()
+                        + 0.24 * (p * 1.37 - 0.7).sin()
+                        + 0.15 * (p * 2.07 + sx).cos();
+                    let vert_scale = if imu_simplified { 0.25 } else { 1.0 };
+                    let dy = (0.11 * (p * 0.83 + 0.5).sin() + 0.08 * (p * 1.91 + sx).cos()) * vert_scale;
+                    Vec3::new(dx * gain, dy * gain, dz * gain)
+                } else {
+                    Vec3::ZERO
+                }
+            } else {
+                Vec3::ZERO
+            };
 
             let gravity_accel = Vec3::new(0.0, -GRAVITY, 0.0);
 
             let total_accel = thrust_accel
                 .add(drag_accel)
                 .add(grip_accel)
+                .add(hover_drift_accel)
                 .add(gravity_accel);
             self.vel = self.vel.add(total_accel.scale(dt));
             self.pos = self.pos.add(self.vel.scale(dt));
@@ -2368,7 +2503,8 @@ mod tests {
                     cfg.effective_twr()
                 );
 
-                // Horizontal throttle-cut glide from 12 m/s over 1.0s
+                // Horizontal throttle-cut throw from 12 m/s over 1.0s: carries realistic ballistic
+                // weight (vz > 7.0 m/s) while still shorter than an open-prop 630g 5" quad
                 let mut q = QuadState::spawn(track, &cfg);
                 q.pos = Vec3::new(0.0, 40.0, 0.0);
                 q.vel = Vec3::new(0.0, 0.0, 12.0);
@@ -2377,8 +2513,8 @@ mod tests {
                     q.step(zero, &mut cfg, track);
                 }
                 assert!(
-                    q.pos.z < coast_5 - 2.0 && q.vel.z < 6.8,
-                    "{:?} {:?} should scrub horizontal glide tightly on throttle cut (z={:.2}m vs 5\":{:.2}m, vz={:.2} m/s)",
+                    q.pos.z < coast_5 - 0.8 && q.vel.z > 7.0 && q.vel.z < 9.5,
+                    "{:?} {:?} should sling momentum cleanly on throttle cut while shorter than 5\" (z={:.2}m vs 5\":{:.2}m, vz={:.2} m/s)",
                     quad_cls,
                     pack,
                     q.pos.z,
@@ -2386,7 +2522,8 @@ mod tests {
                     q.vel.z
                 );
 
-                // Tight banked cornering bite: flying +Z at 10 m/s, banked 48 deg right (+X thrust) at 58% throttle
+                // Uncoordinated pure roll (+X thrust, zero -Z thrust): builds strong +X exit speed
+                // while battery weight genuinely drifts/throws wide along +Z instead of rail-braking!
                 let mut qc = QuadState::spawn(track, &cfg);
                 qc.pos = Vec3::new(0.0, 15.0, 0.0);
                 qc.vel = Vec3::new(0.0, 0.0, 10.0);
@@ -2397,12 +2534,35 @@ mod tests {
                     qc.step(corner_thr, &mut cfg, track);
                 }
                 assert!(
-                    qc.vel.x > 6.0 && qc.vel.z < 4.5,
-                    "{:?} {:?} should cut corners sharply under throttle (vx={:.2}, vz={:.2})",
+                    qc.vel.x > 6.0 && qc.vel.z > 5.0 && qc.vel.z < 8.8,
+                    "{:?} {:?} should accelerate into +X while throwing entry weight wide along +Z (vx={:.2}, vz={:.2})",
                     quad_cls,
                     pack,
                     qc.vel.x,
                     qc.vel.z
+                );
+
+                // Coordinated banked apex (yawed 30 deg into +X + banked 52 deg so thrust both brakes +Z and drives +X):
+                // redirects entry momentum crisply around the corner!
+                let mut q_carve = QuadState::spawn(track, &cfg);
+                q_carve.pos = Vec3::new(0.0, 15.0, 0.0);
+                q_carve.vel = Vec3::new(0.0, 0.0, 10.0);
+                let apex_rot = Quat::from_axis_angle(Vec3::UP, 30.0_f32.to_radians())
+                    .mul(Quat::from_axis_angle(Vec3::FORWARD, -52.0_f32.to_radians()));
+                q_carve.rot = apex_rot;
+                q_carve.on_ground = false;
+                let catch_thr = StickInput { throttle: 0.68, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+                for _ in 0..120 {
+                    q_carve.rot = apex_rot;
+                    q_carve.step(catch_thr, &mut cfg, track);
+                }
+                assert!(
+                    q_carve.vel.x > 6.5 && q_carve.vel.z < 4.5,
+                    "{:?} {:?} coordinated banked throttle-catch should carve corner cleanly (vx={:.2}, vz={:.2})",
+                    quad_cls,
+                    pack,
+                    q_carve.vel.x,
+                    q_carve.vel.z
                 );
             }
         }
@@ -2685,6 +2845,103 @@ mod tests {
             spd > 35.0 && spd < 72.0,
             "Air75 II full-send forward speed should sit in realistic 75mm whoop band (35-72 km/h), got {:.1} km/h",
             spd
+        );
+    }
+
+    #[test]
+    fn test_hover_drift_and_heavy_battery_cornering_weight_throw() {
+        use crate::config::QuadClass;
+
+        let track = &TRACKS[0];
+        let hover_in = StickInput { throttle: 0.34, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+
+        // 1. Hands-off hover in both Acro and Angle drifts organically (never frozen like GPS hold),
+        //    and low ground-effect hover near the floor slips wider than high-altitude hover.
+        for mode in [FlightMode::Acro, FlightMode::Angle] {
+            let mut cfg_hi = Config::default();
+            cfg_hi.flight_mode = mode;
+            let mut q_hi = QuadState::spawn(track, &cfg_hi);
+            q_hi.pos = Vec3::new(-30.0, 12.0, -30.0);
+            q_hi.on_ground = false;
+
+            let mut cfg_lo = Config::default();
+            cfg_lo.flight_mode = mode;
+            let mut q_lo = QuadState::spawn(track, &cfg_lo);
+            q_lo.pos = Vec3::new(-30.0, 0.32, -30.0);
+            q_lo.on_ground = false;
+
+            for _ in 0..480 {
+                q_hi.step(hover_in, &mut cfg_hi, track);
+                if q_lo.pos.y < 0.22 {
+                    q_lo.pos.y = 0.28;
+                    q_lo.vel.y = q_lo.vel.y.max(0.0);
+                }
+                q_lo.step(hover_in, &mut cfg_lo, track);
+            }
+            let drift_hi = ((q_hi.pos.x + 30.0).powi(2) + (q_hi.pos.z + 30.0).powi(2)).sqrt();
+            let drift_lo = ((q_lo.pos.x + 30.0).powi(2) + (q_lo.pos.z + 30.0).powi(2)).sqrt();
+            assert!(
+                drift_hi > 0.35 && drift_hi < 6.5,
+                "{:?}: 2s hands-off mid-air hover should drift organically (0.35..6.5m), got {:.2}m",
+                mode,
+                drift_hi
+            );
+            assert!(
+                drift_lo > drift_hi,
+                "{:?}: low ground-effect cushion hover ({:.2}m) should slip wider than high hover ({:.2}m)",
+                mode,
+                drift_lo,
+                drift_hi
+            );
+        }
+
+        // 2. Sharp-turn throttle-chop -> snap-bank entry: heavier batteries (Stock -> 580mAh -> 680mAh)
+        //    and heavier tinywhoops (Whoop65 -> Air75II -> Meteor75ProII) throw more weight wide!
+        let measure_turn_slide = |quad_cls: QuadClass, pack: BatteryPack| -> (f32, f32) {
+            let mut cfg = Config::default();
+            cfg.set_quad(quad_cls);
+            cfg.set_battery_pack(pack);
+            let mut q = QuadState::spawn(track, &cfg);
+            q.pos = Vec3::new(0.0, 25.0, 0.0);
+            q.vel = Vec3::new(0.0, 0.0, 11.5);
+            q.on_ground = false;
+
+            // Phase A (0.25s): chop throttle while whipping yaw + roll into a sharp 90-deg right turn
+            let chop_turn = StickInput { throttle: 0.0, yaw: 0.85, pitch: 0.15, roll: 0.85 };
+            for _ in 0..60 {
+                q.step(chop_turn, &mut cfg, track);
+            }
+            // Phase B (0.45s): banked 52 deg into +X, catch on 62% throttle -> measure wide +Z slide & peak wash
+            let catch_rot = Quat::from_axis_angle(Vec3::UP, 75.0_f32.to_radians())
+                .mul(Quat::from_axis_angle(Vec3::RIGHT, 52.0_f32.to_radians()));
+            q.rot = catch_rot;
+            let catch = StickInput { throttle: 0.62, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+            let mut peak_wash = 0.0_f32;
+            for _ in 0..108 {
+                q.rot = catch_rot;
+                q.step(catch, &mut cfg, track);
+                peak_wash = peak_wash.max(q.prop_wash_level);
+            }
+            (q.pos.z, peak_wash)
+        };
+
+        let (z_stock, _) = measure_turn_slide(QuadClass::Air75II, BatteryPack::Stock);
+        let (z_580, _) = measure_turn_slide(QuadClass::Air75II, BatteryPack::LavaII580);
+        let (z_680, wash_680) = measure_turn_slide(QuadClass::Air75II, BatteryPack::LavaII680);
+        assert!(
+            z_580 > z_stock && z_680 > z_580,
+            "Heavier packs on Air75 II must sling wider through sharp turns: Stock={z_stock:.2}m < 580={z_580:.2}m < 680={z_680:.2}m"
+        );
+        assert!(
+            wash_680 > 0.05,
+            "Catching a sharp high-speed turn on a heavy 680mAh pack should excite cornering propwash, got {wash_680:.3}"
+        );
+
+        let (z_w65, _) = measure_turn_slide(QuadClass::Whoop65, BatteryPack::Stock);
+        let (z_m75, _) = measure_turn_slide(QuadClass::Meteor75ProII, BatteryPack::LavaII680);
+        assert!(
+            z_m75 > z_680 && z_680 > z_w65,
+            "48g Meteor75 Pro II ({z_m75:.2}m) > 38g Air75 II ({z_680:.2}m) > 27g 65mm Whoop ({z_w65:.2}m) cornering throw"
         );
     }
 }

@@ -18,6 +18,7 @@ mkdir -p \
     "$STAGE/DEBIAN" \
     "$STAGE/usr/lib/tmpfiles.d" \
     "$STAGE/usr/lib/udev/rules.d" \
+    "$STAGE/usr/share/polkit-1/rules.d" \
     "$STAGE/usr/share/APPLaunch/applications" \
     "$STAGE/usr/share/APPLaunch/bin" \
     "$STAGE/usr/share/APPLaunch/share/images" \
@@ -52,14 +53,29 @@ ACTION=="add|change", SUBSYSTEM=="hidraw", KERNELS=="0003:*", ATTRS{name}=="*Ope
 ACTION=="add|change", SUBSYSTEM=="hidraw", KERNELS=="0003:*", ATTRS{name}=="*RadioMaster*", GROUP="input", MODE="0660", TAG+="uaccess"
 ACTION=="add|change", SUBSYSTEM=="hidraw", ATTRS{name}=="*ELRS*", GROUP="input", MODE="0660", TAG+="uaccess"
 ACTION=="add|change", SUBSYSTEM=="hidraw", ATTRS{name}=="*ExpressLRS*", GROUP="input", MODE="0660", TAG+="uaccess"
+KERNEL=="rfkill", GROUP="netdev", MODE="0664", TAG+="uaccess"
 EOF
 chmod 644 "$STAGE/usr/lib/udev/rules.d/70-stickzero.rules"
 
 cat > "$STAGE/usr/lib/tmpfiles.d/stickzero.conf" <<'EOF'
-# Allow StickZero (video group) to dim/restore CardputerZero's built-in LCD backlight when HDMI is active.
+# Allow StickZero (video / netdev groups) to manage LCD backlight and Wi-Fi rfkill state cleanly.
 z /sys/class/backlight/*/brightness 0664 root video -
+z /dev/rfkill 0664 root netdev -
+z /sys/class/rfkill/*/soft 0664 root netdev -
 EOF
 chmod 644 "$STAGE/usr/lib/tmpfiles.d/stickzero.conf"
+
+cat > "$STAGE/usr/share/polkit-1/rules.d/70-stickzero.rules" <<'EOF'
+// Allow StickZero (launched via APPLaunch user service) to toggle Wi-Fi in NetworkManager without interactive polkit prompts.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.NetworkManager.enable-disable-wifi" ||
+         action.id == "org.freedesktop.NetworkManager.network-control") &&
+        (subject.isInGroup("netdev") || subject.isInGroup("sudo") || subject.isInGroup("input"))) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+chmod 644 "$STAGE/usr/share/polkit-1/rules.d/70-stickzero.rules"
 
 cat > "$STAGE/usr/share/APPLaunch/applications/stickzero.desktop" <<'EOF'
 [Desktop Entry]
@@ -75,14 +91,15 @@ cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 
-# 1. Reload udev rules so USB/BT controllers (/dev/input/event*, /dev/hidraw*) get access immediately
+# 1. Reload udev rules so USB/BT controllers (/dev/input/event*, /dev/hidraw*) and /dev/rfkill get access immediately
 if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules >/dev/null 2>&1 || true
     udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
     udevadm trigger --subsystem-match=hidraw >/dev/null 2>&1 || true
+    udevadm trigger --name-match=rfkill >/dev/null 2>&1 || true
 fi
 
-# 2. Apply tmpfiles.d rule so /sys/class/backlight/*/brightness is writable by video group
+# 2. Apply tmpfiles.d rule so /sys/class/backlight/*/brightness and rfkill soft flags are writable
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/stickzero.conf >/dev/null 2>&1 || true
 fi

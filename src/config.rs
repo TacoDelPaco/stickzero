@@ -95,8 +95,8 @@ impl QuadClass {
 
     pub fn params(self) -> QuadParams {
         match self {
-            // BetaFPV Air75 II Freestyle 75mm (~21g dry + 13.5g Lava580 = 35g AUW, or 37g w/ Lava680)
-            // 0802SE 23000KV + 40mm props: ~155g static thrust (~4.4:1 TWR on 580mAh, ~4.2:1 on 680mAh)
+            // BetaFPV Air75 II Freestyle 75mm (~21g dry + 12g Stock 450mAh = 33g, 36g w/ Lava580, 38g w/ Lava680)
+            // 0802SE 23000KV + 40mm props: ~155g static thrust (~4.3:1 TWR on 580mAh, ~4.1:1 on 680mAh)
             Self::Air75II => QuadParams {
                 thrust_g: 155,
                 air_drag: 46,     // 0.46 ducted tinywhoop bluff drag
@@ -105,16 +105,16 @@ impl QuadClass {
                 thr_mid: 32,      // 0.32
                 idle_accel: 0.22,
                 dry_mass_g: 21.0,
-                ref_batt_g: 13.5,
+                ref_batt_g: 12.0,
                 mah: 450.0,
                 full_amp: 15.5,
             },
-            // BetaFPV Meteor75 Pro II 75mm (~31g dry + 13.5g Lava580 = 45g AUW, 45mm 3-blade props)
-            // 1102 22000KV + 45mm props: ~205g static thrust (~4.6:1 TWR on 580mAh, ~4.4:1 on 680mAh)
+            // BetaFPV Meteor75 Pro II 75mm (~31g dry + 13.5g Stock 550mAh = 45g, 46g w/ Lava580, 48g w/ Lava680)
+            // 1102 22000KV + 45mm props: ~205g static thrust (~4.5:1 TWR on 580mAh, ~4.3:1 on 680mAh)
             Self::Meteor75ProII => QuadParams {
                 thrust_g: 205,
                 air_drag: 44,     // 0.44
-                rotor_grip: 62,   // 0.62 45mm tri-blade + duct cornering bite
+                rotor_grip: 56,   // 0.56 heavier 45mm Pro frame carries wider cornering arc
                 motor_lag_ms: 14, // 14 ms
                 thr_mid: 32,      // 0.32
                 idle_accel: 0.22,
@@ -245,9 +245,22 @@ impl BatteryPack {
 
     /// Returns (capacity_mah, mass_g, sag_factor) where lower sag_factor = higher C-rating.
     pub fn specs(self, quad: &QuadParams) -> (f32, f32, f32) {
+        let is_1s_whoop = quad.dry_mass_g <= 40.0;
         match self {
-            Self::LavaII580 => (580.0, 13.5, 0.22),
-            Self::LavaII680 => (680.0, 15.5, 0.20),
+            Self::LavaII580 => {
+                if is_1s_whoop {
+                    (580.0, 14.4, 0.22)
+                } else {
+                    (quad.mah * 1.15, (quad.ref_batt_g * 1.12).round(), 0.22)
+                }
+            }
+            Self::LavaII680 => {
+                if is_1s_whoop {
+                    (680.0, 16.9, 0.20)
+                } else {
+                    (quad.mah * 1.35, (quad.ref_batt_g * 1.28).round(), 0.20)
+                }
+            }
             Self::Stock => (quad.mah, quad.ref_batt_g, 0.34),
             Self::Off => (quad.mah, quad.ref_batt_g, 0.0),
         }
