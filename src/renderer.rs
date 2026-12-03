@@ -4067,6 +4067,96 @@ impl Renderer {
         self.ui_draw_text(cx - (footer.len() as i32) * 3, my + 139, footer, ui.sel_label, 1, false);
     }
 
+    /// First-time IMU flight briefing modal showing CardputerZero BMI270 tilt controls
+    /// and Fn-free keyboard bindings before taking off in IMU simplified mode.
+    pub fn render_imu_briefing(
+        &mut self,
+        cfg: &Config,
+        input: &InputManager,
+        hdmi_tag: Option<&str>,
+        menu_time: f32,
+    ) {
+        self.render_main_menu(cfg, 0, input, hdmi_tag, menu_time);
+
+        let ui = ui_colors(cfg.ui_theme);
+        self.fill_rect_alpha(0, 0, self.w(), self.h(), ui.header_bg, 5);
+
+        let mx = 8;
+        let my = 7;
+        let mw = UI_W - 16; // 304
+        let mh = UI_H - 14; // 156
+        let cx = UI_W / 2;
+
+        let imu_accent = rgb565(90, 225, 165);
+        let banner_bg = blend_rgb565(ui.header_bg, imu_accent, 2);
+
+        self.ui_fill_rect(mx, my, mw, mh, ui.bg);
+        self.ui_draw_rect(mx, my, mw, mh, imu_accent);
+        self.ui_draw_rect(mx + 1, my + 1, mw - 2, mh - 2, blend_rgb565(ui.bg, imu_accent, 4));
+
+        // Header banner
+        self.ui_fill_rect(mx + 2, my + 2, mw - 4, 17, banner_bg);
+        self.ui_fill_rect(mx + 2, my + 2, 3, 17, imu_accent);
+        self.ui_draw_hline(mx + 2, mx + mw - 3, my + 19, imu_accent);
+        self.ui_draw_text(mx + 9, my + 7, "IMU FLIGHT BRIEFING", ui.title, 1, false);
+
+        // Right pill
+        let badge_txt = if !cfg.imu_briefing_seen { "1ST FLIGHT" } else { "IMU GUIDE" };
+        let pill_w = (badge_txt.len() as i32) * 6 + 6;
+        let pill_x = mx + mw - pill_w - 6;
+        self.ui_fill_rect(pill_x, my + 5, pill_w, 11, ui.header_bg);
+        self.ui_draw_rect(pill_x, my + 5, pill_w, 11, imu_accent);
+        self.ui_draw_text(pill_x + 3, my + 7, badge_txt, imu_accent, 1, false);
+
+        // Lead line
+        let lead = "Tilt CardputerZero to fly! Auto-hover active.";
+        self.ui_draw_text(cx - (lead.len() as i32) * 3, my + 23, lead, ui.ok, 1, false);
+
+        // Controls & keybinds card
+        let card_x = mx + 6;
+        let card_y = my + 34;
+        let card_w = mw - 12; // 292
+        let card_h = 89;
+        self.ui_fill_rect(card_x, card_y, card_w, card_h, ui.header_bg);
+        self.ui_draw_rect(card_x, card_y, card_w, card_h, ui.muted);
+        self.ui_fill_rect(card_x + 1, card_y + 1, card_w - 2, 12, blend_rgb565(ui.header_bg, ui.bg, 4));
+        self.ui_draw_hline(card_x + 1, card_x + card_w - 2, card_y + 13, ui.muted);
+        self.ui_draw_text(
+            card_x + 6,
+            card_y + 3,
+            "IMU SIMPLIFIED CONTROLS (BMI270)",
+            imu_accent,
+            1,
+            false,
+        );
+
+        let rows: [(&str, &str, u16); 6] = [
+            ("Tilt Device", "Pitch / Roll + Bank-to-Turn", ui.ok),
+            ("F / X (Up/Dn)", "Climb / Descend (Release=Hover)", ui.val),
+            ("Z / C (Lt/Rt)", "Manual Yaw Left / Right", ui.val),
+            ("Space", "Zero / Recenter IMU Level", ui.tag),
+            ("Tab / R / T", "Arm/Disarm | Respawn | Turtle", ui.val),
+            ("Esc (Short)", "Pause Menu (Hold 0.7s = Exit)", ui.muted),
+        ];
+        for (i, &(k, v, vcol)) in rows.iter().enumerate() {
+            let ry = card_y + 17 + (i as i32) * 12;
+            if i == 0 {
+                self.ui_fill_rect(card_x + 2, ry - 1, card_w - 4, 10, blend_rgb565(ui.header_bg, imu_accent, 1));
+            }
+            self.ui_draw_text(card_x + 6, ry, k, ui.label, 1, false);
+            self.ui_draw_text(card_x + 88, ry, v, vcol, 1, false);
+        }
+
+        // Optional keyboard pitch/roll override tip
+        let tip = "Tip: K/B/N/M also steer pitch & roll.";
+        self.ui_draw_text(cx - (tip.len() as i32) * 3, my + 126, tip, ui.muted, 1, false);
+
+        // Footer bar
+        self.ui_draw_hline(mx + 8, mx + mw - 9, my + 137, ui.muted);
+        let footer = "[Enter/Space/Esc] Zero IMU & Fly!";
+        self.ui_draw_text(cx - (footer.len() as i32) * 3, my + 142, footer, ui.sel_label, 1, false);
+    }
+
     pub fn render_drone_tuning_menu(&mut self, cfg: &Config, selected: usize, menu_time: f32) {
         let ui = ui_colors(cfg.ui_theme);
         self.render_menu_backdrop(cfg, menu_time, 5);

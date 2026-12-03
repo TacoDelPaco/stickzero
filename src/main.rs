@@ -51,6 +51,7 @@ extern "C" fn handle_signal(_sig: i32) {
 enum AppScreen {
     ControllerWarning,
     BtBriefing,
+    ImuBriefing,
     MainMenu,
     DroneTuning,
     DvrBrowser,
@@ -599,6 +600,15 @@ fn main() {
             screen = AppScreen::BtBriefing;
         }
 
+        // First-time IMU flight briefing: auto-show once if flying with the onboard IMU sensor
+        // (covers both starting a flight and mid-flight fallback if a controller is unplugged).
+        if !cfg.imu_briefing_seen
+            && screen == AppScreen::Flying
+            && input.control_source() == FlightControlSource::ImuSimplified
+        {
+            screen = AppScreen::ImuBriefing;
+        }
+
         match screen {
             AppScreen::ControllerWarning => {
                 if input.has_controller() || !input.needs_controller_warning() || act.select || act.back {
@@ -622,6 +632,27 @@ fn main() {
                     menu_time,
                 );
             }
+            AppScreen::ImuBriefing => {
+                if act.select || act.back {
+                    if !cfg.imu_briefing_seen {
+                        cfg.imu_briefing_seen = true;
+                        cfg.save();
+                    }
+                    if input.control_source() == FlightControlSource::ImuSimplified {
+                        input.recenter_imu();
+                    }
+                    if quad.armed {
+                        audio.trigger_arm();
+                    }
+                    screen = AppScreen::Flying;
+                }
+                renderer.render_imu_briefing(
+                    &cfg,
+                    &input,
+                    hdmi_tag.as_deref(),
+                    menu_time,
+                );
+            }
             AppScreen::MainMenu => {
                 const NUM_MAIN: usize = 7;
                 if act.up { menu_idx = (menu_idx + NUM_MAIN - 1) % NUM_MAIN; }
@@ -638,10 +669,14 @@ fn main() {
                             dvr.reset_flight();
                             renderer.reset_stick_trail();
                             phys_accum = 0.0;
-                            if quad.armed {
-                                audio.trigger_arm();
+                            if quad.control_source == FlightControlSource::ImuSimplified && !cfg.imu_briefing_seen {
+                                screen = AppScreen::ImuBriefing;
+                            } else {
+                                if quad.armed {
+                                    audio.trigger_arm();
+                                }
+                                screen = AppScreen::Flying;
                             }
-                            screen = AppScreen::Flying;
                         }
                         1 => {
                             cfg.track_index = if act.left {
