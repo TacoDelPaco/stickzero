@@ -68,6 +68,31 @@ impl QuadClass {
         matches!(self, Self::Air75II | Self::Meteor75ProII | Self::Whoop65)
     }
 
+    /// Horizontal (XZ) collision radius in meters (compact for 65mm/75mm tinywhoops, wider for 3"/5").
+    #[inline]
+    pub const fn collision_radius_xy(self) -> f32 {
+        match self {
+            Self::Whoop65 => 0.085,
+            Self::Air75II => 0.095,
+            Self::Meteor75ProII => 0.100,
+            Self::Toothpick3 => 0.135,
+            Self::Freestyle5 | Self::Racer5 => 0.185,
+        }
+    }
+
+    /// Vertical half-height (ground & overhead clearance) in meters.
+    /// Tinywhoops are flat, low-profile frames (~5cm eye/half-height) rather than tall spheres.
+    #[inline]
+    pub const fn collision_half_height(self) -> f32 {
+        match self {
+            Self::Whoop65 => 0.045,
+            Self::Air75II => 0.050,
+            Self::Meteor75ProII => 0.055,
+            Self::Toothpick3 => 0.075,
+            Self::Freestyle5 | Self::Racer5 => 0.100,
+        }
+    }
+
     pub fn params(self) -> QuadParams {
         match self {
             // BetaFPV Air75 II Freestyle 75mm (~21g dry + 13.5g Lava580 = 35g AUW, or 37g w/ Lava680)

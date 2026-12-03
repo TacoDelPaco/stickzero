@@ -6,21 +6,29 @@
 use crate::config::{AuxBinding, BatteryPack, Config, FlightMode, GameMode, PropWashLevel};
 use crate::input::{AuxInputs, FlightControlSource};
 use crate::math::{clampf, Quat, Vec3};
-use crate::tracks::{GateKind, Track};
+use crate::tracks::{
+    GateKind, Track, GATE_BANNER_H, GATE_BANNER_HD, GATE_DIVE_HW, GATE_POST_HW, GATE_STILT_HW,
+    GATE_TOP_HW,
+};
 
 pub const PHYSICS_HZ: f32 = 240.0;
 pub const PHYSICS_DT: f32 = 1.0 / PHYSICS_HZ;
 /// ~1.08g planted gravity feel (similar to StickTime's 1.1g tuning)
 const GRAVITY: f32 = 10.6;
 
-// Ducted tinywhoop aero tuning (Air75 II / Meteor75 Pro II / 65mm Whoop)
+// Ducted tinywhoop aero & propulsion tuning (Air75 II / Meteor75 Pro II / 65mm Whoop)
 const WHOOP_EDGE_K: f32 = 2.45;
 const WHOOP_AXIAL_K: f32 = 0.75;
 const WHOOP_DUCT_LIN: f32 = 0.42;
 const WHOOP_DUCT_IDLE: f32 = 0.70;
 const WHOOP_FALL_DRAG: f32 = 0.45;
-const WHOOP_BASE_GRIP: f32 = 1.55;
-const QUAD_RADIUS: f32 = 0.22;
+const WHOOP_BASE_GRIP: f32 = 1.60;
+const WHOOP_THR_EXP: f32 = 1.22;
+const OPEN_THR_EXP: f32 = 1.18;
+const WHOOP_CLIMB_INFLOW: f32 = 0.026;
+const WHOOP_PITCH_KNEE_MPS: f32 = 5.5;
+const WHOOP_PITCH_SPEED_K: f32 = 0.018;
+const WHOOP_YAW_RESP_SCALE: f32 = 0.72;
 
 /// Normalized RC stick inputs.
 #[derive(Copy, Clone, Debug, Default)]
@@ -96,6 +104,8 @@ pub struct QuadState {
     pub combo_timer: f32,
     pub flip_accum: f32,
     pub roll_accum: f32,
+    pub flip_saw_inverted: bool,
+    pub roll_saw_inverted: bool,
     pub inverted_time: f32,
 }
 
@@ -106,8 +116,9 @@ impl QuadState {
             BatteryPack::Stock => 4.20,
         };
         let start_armed = cfg.aux_arm == AuxBinding::None;
+        let half_h = cfg.quad.collision_half_height();
         Self {
-            pos: Vec3::new(track.start_pos.x, QUAD_RADIUS, track.start_pos.z),
+            pos: Vec3::new(track.start_pos.x, half_h, track.start_pos.z),
             vel: Vec3::ZERO,
             rot: Quat::from_axis_angle(Vec3::UP, track.start_yaw),
             omega: Vec3::ZERO,
@@ -151,6 +162,8 @@ impl QuadState {
             combo_timer: 0.0,
             flip_accum: 0.0,
             roll_accum: 0.0,
+            flip_saw_inverted: false,
+            roll_saw_inverted: false,
             inverted_time: 0.0,
         }
     }
@@ -302,6 +315,7 @@ impl QuadState {
     fn resolve_object_contact(
         &mut self,
         normal: Vec3,
+        quad_hh: f32,
         flying_away: bool,
         was_wall_sliding: bool,
         substep_wall_norm: &mut Vec3,
@@ -328,6 +342,8 @@ impl QuadState {
                 self.wall_slide_time = 0.0;
                 self.flip_accum = 0.0;
                 self.roll_accum = 0.0;
+                self.flip_saw_inverted = false;
+                self.roll_saw_inverted = false;
                 self.inverted_time = 0.0;
             }
             return;
@@ -344,7 +360,7 @@ impl QuadState {
         }
 
         // Already grounded at the base of an object: stay grounded rather than starting a wall-slide
-        if self.on_ground || self.pos.y <= QUAD_RADIUS + 0.05 {
+        if self.on_ground || self.pos.y <= quad_hh + 0.04 {
             return;
         }
 
@@ -364,6 +380,8 @@ impl QuadState {
             }
             self.flip_accum = 0.0;
             self.roll_accum = 0.0;
+            self.flip_saw_inverted = false;
+            self.roll_saw_inverted = false;
             self.inverted_time = 0.0;
         }
 
@@ -387,12 +405,74 @@ impl QuadState {
         *substep_wall_hits += 1;
     }
 
-    /// Collide quad sphere against a 3D line segment (gate posts, crossbars, stilts).
+    /// Collide oblate quad envelope `(r_xy, r_y)` against a yaw-oriented 3D solid box
+    /// (gate posts, solid bottom/top crossbars, top banner, stilts, dive frame beams).
+    #[allow(clippy::too_many_arguments)]
+    fn collide_oriented_box(
+        &mut self,
+        center: Vec3,
+        ax_x: Vec3,
+        ax_z: Vec3,
+        hx: f32,
+        hy: f32,
+        hz: f32,
+        r_xy: f32,
+        r_y: f32,
+        flying_away: bool,
+        was_wall_sliding: bool,
+        substep_wall_norm: &mut Vec3,
+        substep_wall_hits: &mut u32,
+    ) {
+        let rel = self.pos.sub(center);
+        let lx = rel.dot(ax_x);
+        let ly = rel.y;
+        let lz = rel.dot(ax_z);
+        let ex = hx + r_xy;
+        let ey = hy + r_y;
+        let ez = hz + r_xy;
+        if lx.abs() < ex && ly.abs() < ey && lz.abs() < ez {
+            let px = ex - lx.abs();
+            let py = ey - ly.abs();
+            let pz = ez - lz.abs();
+            let normal = if py <= px && py <= pz {
+                if ly >= 0.0 {
+                    self.pos.y = center.y + ey;
+                    Vec3::UP
+                } else {
+                    self.pos.y = center.y - ey;
+                    Vec3::new(0.0, -1.0, 0.0)
+                }
+            } else if px <= pz {
+                let s = if lx >= 0.0 { 1.0 } else { -1.0 };
+                let n = ax_x.scale(s);
+                self.pos = self.pos.add(n.scale(px));
+                n
+            } else {
+                let s = if lz >= 0.0 { 1.0 } else { -1.0 };
+                let n = ax_z.scale(s);
+                self.pos = self.pos.add(n.scale(pz));
+                n
+            };
+            self.resolve_object_contact(
+                normal,
+                r_y,
+                flying_away,
+                was_wall_sliding,
+                substep_wall_norm,
+                substep_wall_hits,
+            );
+        }
+    }
+
+    /// Collide oblate quad envelope against a 3D line segment (race flags).
+    #[allow(clippy::too_many_arguments)]
     fn collide_segment(
         &mut self,
         a: Vec3,
         b: Vec3,
         tube_radius: f32,
+        r_xy: f32,
+        r_y: f32,
         flying_away: bool,
         was_wall_sliding: bool,
         substep_wall_norm: &mut Vec3,
@@ -406,18 +486,32 @@ impl QuadState {
         let t = clampf(self.pos.sub(a).dot(ab) / len_sq, 0.0, 1.0);
         let closest = a.add(ab.scale(t));
         let diff = self.pos.sub(closest);
-        let dist_sq = diff.len_sq();
-        let min_dist = QUAD_RADIUS + tube_radius;
-        if dist_sq < min_dist * min_dist {
-            let dist = dist_sq.sqrt();
-            let normal = if dist > 1e-4 {
-                diff.scale(1.0 / dist)
+        let min_xy = r_xy + tube_radius;
+        let min_y = r_y + tube_radius;
+        let nx = diff.x / min_xy;
+        let ny = diff.y / min_y;
+        let nz = diff.z / min_xy;
+        let norm_sq = nx * nx + ny * ny + nz * nz;
+        if norm_sq < 1.0 {
+            let norm_len = norm_sq.sqrt();
+            let normal = if norm_len > 1e-4 {
+                Vec3::new(nx / min_xy, ny / min_y, nz / min_xy).normalized()
             } else {
                 Vec3::UP
             };
-            self.pos = closest.add(normal.scale(min_dist));
+            if norm_len > 1e-4 {
+                let scale = 1.0 / norm_len;
+                self.pos = Vec3::new(
+                    closest.x + diff.x * scale,
+                    closest.y + diff.y * scale,
+                    closest.z + diff.z * scale,
+                );
+            } else {
+                self.pos.y = closest.y + min_y;
+            }
             self.resolve_object_contact(
                 normal,
+                r_y,
                 flying_away,
                 was_wall_sliding,
                 substep_wall_norm,
@@ -430,6 +524,10 @@ impl QuadState {
     pub fn step(&mut self, input: StickInput, cfg: &mut Config, track: &Track) {
         let dt = PHYSICS_DT;
         let params = cfg.quad.params();
+        let is_whoop = cfg.quad.is_ducted();
+        let r_xy = cfg.quad.collision_radius_xy();
+        let r_y = cfg.quad.collision_half_height();
+        let thr_exp = if is_whoop { WHOOP_THR_EXP } else { OPEN_THR_EXP };
 
         if self.hit_flash > 0.0 {
             self.hit_flash = (self.hit_flash - dt).max(0.0);
@@ -487,8 +585,8 @@ impl QuadState {
             self.wall_escape_cooldown = 0.45;
             // Peel cleanly off the object surface and assist un-tipping away from the wall
             let vn = self.vel.dot(self.wall_normal);
-            if vn < 1.25 {
-                self.vel = self.vel.add(self.wall_normal.scale(1.25 - vn));
+            if vn < 1.45 {
+                self.vel = self.vel.add(self.wall_normal.scale(1.45 - vn));
             }
             let tx = Vec3::UP.dot(right);
             let tz = Vec3::UP.dot(forward);
@@ -510,7 +608,7 @@ impl QuadState {
         } else if self.turtle_mode {
             if self.on_ground {
                 self.turtle_active = true;
-            } else if self.turtle_active && self.pos.y > QUAD_RADIUS + 1.4 {
+            } else if self.turtle_active && self.pos.y > r_y + 1.4 {
                 self.turtle_active = false;
             }
         } else if auto_turtle {
@@ -538,7 +636,7 @@ impl QuadState {
             let climb = clampf(self.imu_climb_cmd, -1.0, 1.0);
             if self.on_ground && climb <= 0.05 {
                 0.0
-            } else if !self.on_ground && climb < -0.1 && self.pos.y <= QUAD_RADIUS + 0.30 && self.vel.y <= 0.25 {
+            } else if !self.on_ground && climb < -0.1 && self.pos.y <= r_y + 0.28 && self.vel.y <= 0.25 {
                 0.0
             } else {
                 let up_y_eff = up.y.clamp(0.55, 1.0);
@@ -549,7 +647,7 @@ impl QuadState {
                 };
                 let idle_a = params.idle_accel / mass_ratio;
                 let needed_curve = ((GRAVITY / (sag_est * up_y_eff) - idle_a).max(0.5) / max_accel).clamp(0.05, 0.90);
-                let hover_thr = needed_curve.powf(1.0 / 1.18);
+                let hover_thr = needed_curve.powf(1.0 / thr_exp);
                 let target_vy = if climb > 0.05 {
                     3.2 * climb
                 } else if climb < -0.05 {
@@ -621,7 +719,7 @@ impl QuadState {
             if spd > self.max_speed_kmh {
                 self.max_speed_kmh = spd;
             }
-            if !self.on_ground && self.pos.y > QUAD_RADIUS + 0.25 && !self.turtle_active {
+            if !self.on_ground && self.pos.y > r_y + 0.25 && !self.turtle_active {
                 self.has_flown = true;
             }
         }
@@ -633,15 +731,22 @@ impl QuadState {
         let edge_speed = edge_sq.sqrt();
 
         // Compute static + aerodynamic thrust (StickTime-style climb loss, descent cushion, translational lift)
-        let thr_curve = self.motor_thr.powf(1.18);
+        // Ducted tinywhoops use a progressive 1.34 curve so hover sits naturally around 32-35% stick
+        // with fine low-end altitude resolution and punchy top-end power.
+        let thr_curve = self.motor_thr.powf(thr_exp);
         let sag_factor = if batt_on {
             (self.cell_voltage / 4.0).clamp(0.72, 1.05)
         } else {
             1.0
         };
-        let ge = if self.pos.y < 0.60 && up.y > 0.3 {
-            let h = (self.pos.y - QUAD_RADIUS).max(0.0);
-            1.0 + 0.06 * (1.0 - h / 0.38).clamp(0.0, 1.0) / (1.0 + edge_sq / 80.0)
+        let (ge_span, ge_gain) = if is_whoop { (0.28, 0.09) } else { (0.42, 0.06) };
+        let ge = if up.y > 0.3 {
+            let h = (self.pos.y - r_y).max(0.0);
+            if h < ge_span {
+                1.0 + ge_gain * (1.0 - h / ge_span).clamp(0.0, 1.0) / (1.0 + edge_sq / 64.0)
+            } else {
+                1.0
+            }
         } else {
             1.0
         };
@@ -664,15 +769,21 @@ impl QuadState {
         // Scale axial inflow damping & translational lift with active prop throttle so
         // 0% throttle drops, powerloop coasts, and zero-throttle dives fall freely with no cushion.
         let active_prop = (self.motor_thr * 4.0).clamp(0.0, 1.0);
+        let climb_inflow = if is_whoop { WHOOP_CLIMB_INFLOW } else { 0.028 };
+        let pitch_sat = if is_whoop { WHOOP_PITCH_SPEED_K } else { 0.0 };
+        let catch_gain = if is_whoop { 0.11 } else { 0.08 };
         let raw_inflow = if v_up > 0.0 {
-            // Climbing through air reduces effective prop angle of attack gently
-            1.0 / (1.0 + v_up * 0.028)
+            // Climbing/accelerating through air reduces effective prop angle of attack;
+            // small 31-45mm tinywhoop props stay punchy at low-to-mid inflow speeds and
+            // saturate smoothly above their pitch-speed knee (~5.5 m/s axial inflow).
+            let knee = (v_up - WHOOP_PITCH_KNEE_MPS).max(0.0);
+            1.0 / (1.0 + v_up * climb_inflow + knee * knee * pitch_sat)
         } else {
-            // Mild descent cushion only when actively applying throttle (fades in fast dives)
+            // Active-throttle dive catch / descent cushion (fades in very fast dives)
             let sink = -v_up;
             let x = (sink / 5.5).min(1.8);
-            let cushion = 1.0 + 0.08 * (2.0 * x - x * x).max(-0.12);
-            cushion.clamp(0.88, 1.09)
+            let cushion = 1.0 + catch_gain * (2.0 * x - x * x).max(-0.12);
+            cushion.clamp(0.88, 1.12)
         };
         let inflow_factor = 1.0 + active_prop * (raw_inflow - 1.0);
         // Translational lift when flying forward/edgewise under active throttle
@@ -916,13 +1027,22 @@ impl QuadState {
 
             let motor_resp_scale =
                 (params.motor_lag_ms as f32 / (cfg.motor_lag_ms as f32).max(5.0)).clamp(0.4, 2.5);
-            let rot_resp = if self.armed {
-                (34.0 * motor_resp_scale.sqrt()) / mass_ratio.powf(0.35)
+            let base_rot_resp = if is_whoop { 38.0 } else { 34.0 };
+            let rot_resp_rp = if self.armed {
+                (base_rot_resp * motor_resp_scale.sqrt()) / mass_ratio.powf(0.35)
             } else {
                 1.0
             };
-            let rot_alpha = (rot_resp * dt).min(1.0);
-            self.omega = self.omega.add(target_omega.sub(self.omega).scale(rot_alpha));
+            let rot_resp_yaw = if self.armed {
+                rot_resp_rp * if is_whoop { WHOOP_YAW_RESP_SCALE } else { 0.85 }
+            } else {
+                1.0
+            };
+            let alpha_rp = (rot_resp_rp * dt).min(1.0);
+            let alpha_yaw = (rot_resp_yaw * dt).min(1.0);
+            self.omega.x += (target_omega.x - self.omega.x) * alpha_rp;
+            self.omega.y += (target_omega.y - self.omega.y) * alpha_yaw;
+            self.omega.z += (target_omega.z - self.omega.z) * alpha_rp;
 
             // Prop wash high-frequency micro-shudder (tinywhoop ~38 Hz)
             if self.prop_wash_level > 0.05 && wash_shake_coeff > 0.0 {
@@ -981,7 +1101,6 @@ impl QuadState {
             //   so throttle-cuts scrub horizontal glide tightly, while axial air flows through the open
             //   duct bores so zero-throttle freefall and vertical punchouts stay crisp.
             // - Open-prop 3"/5" quads keep low sleek drag so dives & zero-throttle throws carry long momentum.
-            let is_whoop = cfg.quad.is_ducted();
             // Newtonian a = F/m: the same frame/duct area carrying a heavier pack (Lava II 680mAh)
             // decelerates proportionally less, so extra battery weight is felt in full.
             let mass_drag_scale = 1.0 / mass_ratio;
@@ -1026,8 +1145,8 @@ impl QuadState {
         }
 
         // 6. Ground collision (smooth zero-bounce touchdown + realistic skids drag)
-        if self.pos.y <= QUAD_RADIUS {
-            self.pos.y = QUAD_RADIUS;
+        if self.pos.y <= r_y {
+            self.pos.y = r_y;
             if self.vel.y < -5.5 {
                 self.hit_flash = 0.25;
                 self.vel.y = -self.vel.y * 0.08;
@@ -1044,19 +1163,21 @@ impl QuadState {
             self.wall_slide_time = 0.0;
             self.flip_accum = 0.0;
             self.roll_accum = 0.0;
+            self.flip_saw_inverted = false;
+            self.roll_saw_inverted = false;
             self.inverted_time = 0.0;
         } else {
             self.on_ground = false;
         }
 
-        // 7. Structure AABB collisions
+        // 7. Structure AABB collisions (oblate quad envelope: r_xy horizontally, low-profile r_y vertically)
         let was_wall_sliding = self.wall_slide;
         let mut substep_wall_norm = Vec3::ZERO;
         let mut substep_wall_hits: u32 = 0;
 
         for s in track.structures {
-            let ex_min = Vec3::new(s.min.x - QUAD_RADIUS, s.min.y - QUAD_RADIUS, s.min.z - QUAD_RADIUS);
-            let ex_max = Vec3::new(s.max.x + QUAD_RADIUS, s.max.y + QUAD_RADIUS, s.max.z + QUAD_RADIUS);
+            let ex_min = Vec3::new(s.min.x - r_xy, s.min.y - r_y, s.min.z - r_xy);
+            let ex_max = Vec3::new(s.max.x + r_xy, s.max.y + r_y, s.max.z + r_xy);
             if self.pos.x > ex_min.x
                 && self.pos.x < ex_max.x
                 && self.pos.y > ex_min.y
@@ -1092,6 +1213,7 @@ impl QuadState {
                 };
                 self.resolve_object_contact(
                     normal,
+                    r_y,
                     flying_away,
                     was_wall_sliding,
                     &mut substep_wall_norm,
@@ -1100,39 +1222,228 @@ impl QuadState {
             }
         }
 
-        // 7b. Solid 3D Gate Frame Collisions
-        for g in track.gates {
+        // 7b. Solid 3D Gate Frame Collisions (1:1 matched to rendered box prisms: posts, top crossbar,
+        //     solid bottom crossbar, active top banner, elevated stilts, and dive frame beams)
+        for (idx, g) in track.gates.iter().enumerate() {
             match g.kind {
                 GateKind::Box => {
-                    let r = g.right().scale(g.width * 0.5);
-                    let p_bl = g.pos.sub(r);
-                    let p_br = g.pos.add(r);
-                    let p_tl = Vec3::new(p_bl.x, g.pos.y + g.height, p_bl.z);
-                    let p_tr = Vec3::new(p_br.x, g.pos.y + g.height, p_br.z);
-                    self.collide_segment(p_bl, p_tl, 0.16, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
-                    self.collide_segment(p_br, p_tr, 0.16, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
-                    self.collide_segment(p_tl, p_tr, 0.20, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
+                    let right_g = g.right();
+                    let fwd_g = g.forward();
+                    let hw = g.width * 0.5;
+                    let outer_hw = hw + GATE_POST_HW;
+                    let top_y = g.pos.y + g.height;
+                    let (bot_y, bot_hw) = g.bottom_bar_y_hw();
+
+                    // Solid bottom crossbar (both ground-level curb bar and elevated bottom beam)
+                    let bot_c = Vec3::new(g.pos.x, bot_y, g.pos.z);
+                    self.collide_oriented_box(
+                        bot_c,
+                        right_g,
+                        fwd_g,
+                        outer_hw,
+                        bot_hw,
+                        bot_hw,
+                        r_xy,
+                        r_y,
+                        flying_away,
+                        was_wall_sliding,
+                        &mut substep_wall_norm,
+                        &mut substep_wall_hits,
+                    );
+
+                    // Left & right vertical posts (spanning cleanly between bottom bar and top bar)
+                    let post_y0 = bot_y + bot_hw;
+                    let post_y1 = top_y - GATE_TOP_HW;
+                    if post_y1 > post_y0 {
+                        let post_cy = (post_y0 + post_y1) * 0.5;
+                        let post_hy = (post_y1 - post_y0) * 0.5;
+                        let r_vec = right_g.scale(hw);
+                        let p_l = Vec3::new(g.pos.x - r_vec.x, post_cy, g.pos.z - r_vec.z);
+                        let p_r = Vec3::new(g.pos.x + r_vec.x, post_cy, g.pos.z + r_vec.z);
+                        self.collide_oriented_box(
+                            p_l,
+                            right_g,
+                            fwd_g,
+                            GATE_POST_HW,
+                            post_hy,
+                            GATE_POST_HW,
+                            r_xy,
+                            r_y,
+                            flying_away,
+                            was_wall_sliding,
+                            &mut substep_wall_norm,
+                            &mut substep_wall_hits,
+                        );
+                        self.collide_oriented_box(
+                            p_r,
+                            right_g,
+                            fwd_g,
+                            GATE_POST_HW,
+                            post_hy,
+                            GATE_POST_HW,
+                            r_xy,
+                            r_y,
+                            flying_away,
+                            was_wall_sliding,
+                            &mut substep_wall_norm,
+                            &mut substep_wall_hits,
+                        );
+                    }
+
+                    // Solid top crossbar (full outer width across both posts)
+                    let top_c = Vec3::new(g.pos.x, top_y, g.pos.z);
+                    self.collide_oriented_box(
+                        top_c,
+                        right_g,
+                        fwd_g,
+                        outer_hw,
+                        GATE_TOP_HW,
+                        GATE_TOP_HW,
+                        r_xy,
+                        r_y,
+                        flying_away,
+                        was_wall_sliding,
+                        &mut substep_wall_norm,
+                        &mut substep_wall_hits,
+                    );
+
+                    // Solid top banner whenever displayed (Freestyle or active Race gate) so drones
+                    // cannot clip through the upper gate header
+                    let has_banner = cfg.game_mode == GameMode::Freestyle || idx == self.next_gate;
+                    if has_banner {
+                        let banner_cy = top_y + GATE_TOP_HW + GATE_BANNER_H * 0.5;
+                        let banner_c = Vec3::new(g.pos.x, banner_cy, g.pos.z);
+                        self.collide_oriented_box(
+                            banner_c,
+                            right_g,
+                            fwd_g,
+                            outer_hw,
+                            GATE_BANNER_H * 0.5,
+                            GATE_BANNER_HD,
+                            r_xy,
+                            r_y,
+                            flying_away,
+                            was_wall_sliding,
+                            &mut substep_wall_norm,
+                            &mut substep_wall_hits,
+                        );
+                    }
+
+                    // Elevated gate stilts from ground up to the underside of the bottom crossbar
                     if g.pos.y > 0.2 {
-                        let g_bl = Vec3::new(p_bl.x, 0.0, p_bl.z);
-                        let g_br = Vec3::new(p_br.x, 0.0, p_br.z);
-                        self.collide_segment(g_bl, p_bl, 0.12, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
-                        self.collide_segment(g_br, p_br, 0.12, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
+                        let stilt_top = bot_y - bot_hw;
+                        if stilt_top > 0.02 {
+                            let stilt_cy = stilt_top * 0.5;
+                            let stilt_hy = stilt_top * 0.5;
+                            let r_vec = right_g.scale(hw);
+                            let s_l = Vec3::new(g.pos.x - r_vec.x, stilt_cy, g.pos.z - r_vec.z);
+                            let s_r = Vec3::new(g.pos.x + r_vec.x, stilt_cy, g.pos.z + r_vec.z);
+                            self.collide_oriented_box(
+                                s_l,
+                                right_g,
+                                fwd_g,
+                                GATE_STILT_HW,
+                                stilt_hy,
+                                GATE_STILT_HW,
+                                r_xy,
+                                r_y,
+                                flying_away,
+                                was_wall_sliding,
+                                &mut substep_wall_norm,
+                                &mut substep_wall_hits,
+                            );
+                            self.collide_oriented_box(
+                                s_r,
+                                right_g,
+                                fwd_g,
+                                GATE_STILT_HW,
+                                stilt_hy,
+                                GATE_STILT_HW,
+                                r_xy,
+                                r_y,
+                                flying_away,
+                                was_wall_sliding,
+                                &mut substep_wall_norm,
+                                &mut substep_wall_hits,
+                            );
+                        }
                     }
                 }
                 GateKind::Dive => {
                     let hw = g.width * 0.5;
-                    let c0 = Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z - hw);
-                    let c1 = Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z - hw);
-                    let c2 = Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z + hw);
-                    let c3 = Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z + hw);
-                    self.collide_segment(c0, c1, 0.18, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
-                    self.collide_segment(c1, c2, 0.18, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
-                    self.collide_segment(c2, c3, 0.18, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
-                    self.collide_segment(c3, c0, 0.18, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
+                    let outer_hw = hw + GATE_DIVE_HW;
+                    let inner_hw = (hw - GATE_DIVE_HW).max(0.1);
+                    // North & South full-width bars + East & West inner bars (matches rendered frame 1:1)
+                    self.collide_oriented_box(
+                        Vec3::new(g.pos.x, g.pos.y, g.pos.z - hw),
+                        Vec3::RIGHT,
+                        Vec3::FORWARD,
+                        outer_hw,
+                        GATE_DIVE_HW,
+                        GATE_DIVE_HW,
+                        r_xy,
+                        r_y,
+                        flying_away,
+                        was_wall_sliding,
+                        &mut substep_wall_norm,
+                        &mut substep_wall_hits,
+                    );
+                    self.collide_oriented_box(
+                        Vec3::new(g.pos.x, g.pos.y, g.pos.z + hw),
+                        Vec3::RIGHT,
+                        Vec3::FORWARD,
+                        outer_hw,
+                        GATE_DIVE_HW,
+                        GATE_DIVE_HW,
+                        r_xy,
+                        r_y,
+                        flying_away,
+                        was_wall_sliding,
+                        &mut substep_wall_norm,
+                        &mut substep_wall_hits,
+                    );
+                    self.collide_oriented_box(
+                        Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z),
+                        Vec3::RIGHT,
+                        Vec3::FORWARD,
+                        GATE_DIVE_HW,
+                        GATE_DIVE_HW,
+                        inner_hw,
+                        r_xy,
+                        r_y,
+                        flying_away,
+                        was_wall_sliding,
+                        &mut substep_wall_norm,
+                        &mut substep_wall_hits,
+                    );
+                    self.collide_oriented_box(
+                        Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z),
+                        Vec3::RIGHT,
+                        Vec3::FORWARD,
+                        GATE_DIVE_HW,
+                        GATE_DIVE_HW,
+                        inner_hw,
+                        r_xy,
+                        r_y,
+                        flying_away,
+                        was_wall_sliding,
+                        &mut substep_wall_norm,
+                        &mut substep_wall_hits,
+                    );
                 }
                 GateKind::Flag => {
                     let top = Vec3::new(g.pos.x, g.height, g.pos.z);
-                    self.collide_segment(g.pos, top, 0.14, flying_away, was_wall_sliding, &mut substep_wall_norm, &mut substep_wall_hits);
+                    self.collide_segment(
+                        g.pos,
+                        top,
+                        0.14,
+                        r_xy,
+                        r_y,
+                        flying_away,
+                        was_wall_sliding,
+                        &mut substep_wall_norm,
+                        &mut substep_wall_hits,
+                    );
                 }
             }
         }
@@ -1231,22 +1542,66 @@ impl QuadState {
         }
 
         // 9. Freestyle trick detection
+        // A genuine Barrel Roll / Power Flip must actually pass inverted (`up.y < -0.50`) and
+        // complete back upright (`up.y > 0.20`), while upright circling / banked turns decay
+        // cleanly so flying in circles never awards fake barrel-roll points.
         if self.armed && !self.on_ground && self.pos.y > 1.5 {
-            self.flip_accum += self.omega.x * dt;
-            self.roll_accum += self.omega.z * dt;
-            if self.flip_accum.abs() >= std::f32::consts::TAU * 0.92 {
+            let (_, up_trick, _) = self.rot.basis();
+            let yaw_abs = self.omega.y.abs();
+
+            let flipping_active = self.omega.x.abs() > 1.8 && self.omega.x.abs() >= yaw_abs * 0.65;
+            if flipping_active || up_trick.y < 0.25 {
+                self.flip_accum += self.omega.x * dt;
+            } else {
+                self.flip_accum *= (1.0 - 5.0 * dt).max(0.0);
+                if self.flip_accum.abs() < 0.35 {
+                    self.flip_saw_inverted = false;
+                }
+            }
+            if up_trick.y < -0.50 && self.flip_accum.abs() > 0.75 {
+                self.flip_saw_inverted = true;
+            }
+            if up_trick.y > 0.30 && !self.flip_saw_inverted {
+                self.flip_accum = clampf(self.flip_accum, -1.85, 1.85);
+            }
+            if self.flip_saw_inverted
+                && up_trick.y > 0.20
+                && self.flip_accum.abs() >= std::f32::consts::TAU * 0.90
+            {
                 self.flip_accum = 0.0;
+                self.flip_saw_inverted = false;
                 self.score += 250;
                 self.combo_text = "POWER FLIP +250";
                 self.combo_timer = 1.2;
             }
-            if self.roll_accum.abs() >= std::f32::consts::TAU * 0.92 {
+
+            let rolling_active = self.omega.z.abs() > 1.8 && self.omega.z.abs() >= yaw_abs * 0.65;
+            if rolling_active || up_trick.y < 0.25 {
+                self.roll_accum += self.omega.z * dt;
+            } else {
+                self.roll_accum *= (1.0 - 5.0 * dt).max(0.0);
+                if self.roll_accum.abs() < 0.35 {
+                    self.roll_saw_inverted = false;
+                }
+            }
+            if up_trick.y < -0.50 && self.roll_accum.abs() > 0.75 {
+                self.roll_saw_inverted = true;
+            }
+            if up_trick.y > 0.30 && !self.roll_saw_inverted {
+                self.roll_accum = clampf(self.roll_accum, -1.85, 1.85);
+            }
+            if self.roll_saw_inverted
+                && up_trick.y > 0.20
+                && self.roll_accum.abs() >= std::f32::consts::TAU * 0.90
+            {
                 self.roll_accum = 0.0;
+                self.roll_saw_inverted = false;
                 self.score += 200;
                 self.combo_text = "BARREL ROLL +200";
                 self.combo_timer = 1.2;
             }
-            if self.inverted {
+
+            if up_trick.y < -0.35 {
                 self.inverted_time += dt;
                 if self.inverted_time >= 1.2 {
                     self.inverted_time = 0.0;
@@ -1257,6 +1612,12 @@ impl QuadState {
             } else {
                 self.inverted_time = 0.0;
             }
+        } else {
+            self.flip_accum = 0.0;
+            self.roll_accum = 0.0;
+            self.flip_saw_inverted = false;
+            self.roll_saw_inverted = false;
+            self.inverted_time = 0.0;
         }
     }
 }
@@ -1582,12 +1943,13 @@ mod tests {
 
     #[test]
     fn test_object_collision_slow_angled_fall_until_grounded() {
-        // Dive Tower core AABB: x=-3..3, y=0..26, z=44..50 (front face at z = 44.0 - QUAD_RADIUS = 43.78)
+        // Dive Tower core AABB: x=-3..3, y=0..26, z=44..50 (front face at z = 44.0 - r_xy)
         let track = &TRACKS[2];
 
         for mode in [FlightMode::Acro, FlightMode::Horizon, FlightMode::Angle] {
             let mut cfg = Config::default();
             cfg.flight_mode = mode;
+            let r_xy = cfg.quad.collision_radius_xy();
             let mut quad = QuadState::spawn(track, &cfg);
             quad.pos = Vec3::new(0.0, 5.0, 43.2);
             quad.vel = Vec3::new(0.0, 0.0, 12.0);
@@ -1607,9 +1969,10 @@ mod tests {
                 mode
             );
             assert!(
-                (quad.pos.z - (44.0 - QUAD_RADIUS)).abs() < 0.12,
-                "{:?}: should stay against the object face (z≈43.78), got z={:.3}",
+                (quad.pos.z - (44.0 - r_xy)).abs() < 0.12,
+                "{:?}: should stay against the object face (z≈{:.3}), got z={:.3}",
                 mode,
+                44.0 - r_xy,
                 quad.pos.z
             );
             assert!(
@@ -1680,10 +2043,12 @@ mod tests {
                 "{:?}: flying away should exit wall_slide",
                 mode
             );
+            let wall_z = 44.0 - cfg.quad.collision_radius_xy();
             assert!(
-                quad.pos.z < 42.5,
-                "{:?}: should fly clearly away from wall (z=43.78), got z={:.3}",
+                quad.pos.z < wall_z - 1.25,
+                "{:?}: should fly clearly away from wall (z={:.3}), got z={:.3}",
                 mode,
+                wall_z,
                 quad.pos.z
             );
             assert!(
@@ -1800,7 +2165,8 @@ mod tests {
         }
         assert!(!q.wall_slide, "Landing on top of a flat roof should NOT trigger wall_slide");
         assert!(q.on_ground, "Drone should settle grounded on top of the flat roof");
-        assert!((q.pos.y - (28.5 + QUAD_RADIUS)).abs() < 0.05, "Should rest on roof surface, y={:.3}", q.pos.y);
+        let hh = cfg.quad.collision_half_height();
+        assert!((q.pos.y - (28.5 + hh)).abs() < 0.05, "Should rest on roof surface, y={:.3}", q.pos.y);
     }
 
     #[test]
@@ -2129,5 +2495,196 @@ mod tests {
         assert!((roll_dps - 800.0).abs() < 15.0, "roll expected ~800 d/s, got {roll_dps:.1}");
         assert!((pitch_dps - 400.0).abs() < 15.0, "pitch expected ~400 d/s, got {pitch_dps:.1}");
         assert!((yaw_dps - 300.0).abs() < 15.0, "yaw expected ~300 d/s, got {yaw_dps:.1}");
+    }
+
+    #[test]
+    fn test_tinywhoop_compact_low_profile_collision_envelope() {
+        use crate::config::QuadClass;
+
+        let track = &TRACKS[0]; // Meadow Loop: hay bale at x=5.5..8.2, y=0..1.4, z=34.0..36.2
+        let mut cfg_whoop = Config::default();
+        cfg_whoop.set_quad(QuadClass::Air75II);
+        let mut cfg_5 = Config::default();
+        cfg_5.set_quad(QuadClass::Freestyle5);
+
+        let qw = QuadState::spawn(track, &cfg_whoop);
+        let q5 = QuadState::spawn(track, &cfg_5);
+        assert!(
+            qw.pos.y <= 0.06 && qw.pos.y < q5.pos.y,
+            "Air75 II should rest low like a tinywhoop (y={:.3}m) and shorter than 5\" (y={:.3}m)",
+            qw.pos.y,
+            q5.pos.y
+        );
+
+        // Skimming 9cm above a 1.4m hay bale (y=1.49): tinywhoop (half_h=0.05) clears cleanly!
+        let mut q_skim = QuadState::spawn(track, &cfg_whoop);
+        q_skim.pos = Vec3::new(6.8, 1.49, 33.5);
+        q_skim.vel = Vec3::new(0.0, 0.0, 10.0);
+        q_skim.on_ground = false;
+        let hover = StickInput { throttle: 0.34, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..60 {
+            q_skim.step(hover, &mut cfg_whoop, track);
+        }
+        assert!(
+            !q_skim.wall_slide && q_skim.pos.z > 35.0,
+            "Low-profile tinywhoop should skim cleanly 9cm over hay bale without snagging, z={:.2}, wall_slide={}",
+            q_skim.pos.z,
+            q_skim.wall_slide
+        );
+    }
+
+    #[test]
+    fn test_circling_never_scores_barrel_roll_but_real_roll_does() {
+        let track = &TRACKS[0];
+
+        // 1. Flying in continuous pitched/banked circles in Acro, Horizon, and Angle must NEVER
+        //    award BARREL ROLL points (even after multiple full 360-deg orbits!)
+        for mode in [FlightMode::Acro, FlightMode::Horizon, FlightMode::Angle] {
+            let mut cfg = Config::default();
+            cfg.flight_mode = mode;
+            cfg.game_mode = GameMode::Freestyle;
+            let mut q = QuadState::spawn(track, &cfg);
+            q.pos = Vec3::new(0.0, 35.0, 0.0);
+            q.on_ground = false;
+            // Pitch forward 35 deg and circle steadily with yaw + small coordinated roll
+            if mode == FlightMode::Acro {
+                q.rot = Quat::from_axis_angle(Vec3::RIGHT, 32.0_f32.to_radians());
+            }
+            let circle = if mode == FlightMode::Acro {
+                // Coordinated level-ish turn in Acro (yaw + matching roll, never going inverted)
+                StickInput { throttle: 0.44, yaw: 0.55, pitch: 0.0, roll: 0.12 }
+            } else {
+                // Pitched forward + banked turn in Angle / Horizon
+                StickInput { throttle: 0.48, yaw: 0.70, pitch: 0.45, roll: 0.35 }
+            };
+            for _ in 0..1200 {
+                // Keep altitude above trick floor while circling for 5 full seconds
+                if q.pos.y < 20.0 {
+                    q.pos.y = 35.0;
+                }
+                q.step(circle, &mut cfg, track);
+                // Guard against Acro drifting past 90 deg during synthetic open-loop circle
+                if mode == FlightMode::Acro && q.rot.basis().1.y < 0.35 {
+                    q.rot = Quat::from_axis_angle(Vec3::RIGHT, 32.0_f32.to_radians());
+                }
+            }
+            assert_eq!(
+                q.score, 0,
+                "{:?}: flying in circles must NEVER award barrel roll points, got score={} ({})",
+                mode, q.score, q.combo_text
+            );
+        }
+
+        // 2. A genuine 360-deg barrel roll (passing inverted and completing upright) MUST score +200
+        let mut cfg = Config::default();
+        cfg.flight_mode = FlightMode::Acro;
+        cfg.game_mode = GameMode::Freestyle;
+        let mut qr = QuadState::spawn(track, &cfg);
+        qr.pos = Vec3::new(0.0, 35.0, 0.0);
+        qr.on_ground = false;
+        let full_roll = StickInput { throttle: 0.40, yaw: 0.0, pitch: 0.0, roll: 1.0 };
+        for _ in 0..240 {
+            qr.step(full_roll, &mut cfg, track);
+        }
+        assert!(
+            qr.score >= 200,
+            "Genuine 360-deg barrel roll must award BARREL ROLL +200, got score={}",
+            qr.score
+        );
+    }
+
+    #[test]
+    fn test_gate_bottom_and_top_banner_are_solid() {
+        let track = &TRACKS[0]; // Meadow Loop: Gate 0 ground at (0,0,22), Gate 2 elevated at (52,2.0,66, yaw=90)
+        let mut cfg = Config::default();
+        cfg.game_mode = GameMode::Freestyle;
+
+        // 1. Ground gate solid bottom bar (z=22, y=0.0..0.24): low drone hitting it must collide!
+        let mut q_bot = QuadState::spawn(track, &cfg);
+        q_bot.pos = Vec3::new(0.0, 0.14, 21.5);
+        q_bot.vel = Vec3::new(0.0, 0.0, 10.0);
+        q_bot.on_ground = false;
+        let idle = StickInput { throttle: 0.25, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..24 {
+            q_bot.step(idle, &mut cfg, track);
+        }
+        assert!(
+            q_bot.pos.z < 22.0,
+            "Ground gate bottom crossbar must be solid and block passing through at y=0.14, got z={:.2}",
+            q_bot.pos.z
+        );
+
+        // 2. Elevated gate (Meadow Gate 2 at x=52, y=2.0, z=66, yaw=90 -> forward is +X):
+        //    Flying horizontally into its bottom crossbar at y=2.0 must collide cleanly!
+        let mut q_elev = QuadState::spawn(track, &cfg);
+        q_elev.pos = Vec3::new(51.4, 2.0, 66.0);
+        q_elev.vel = Vec3::new(10.0, 0.0, 0.0);
+        q_elev.on_ground = false;
+        for _ in 0..24 {
+            q_elev.step(idle, &mut cfg, track);
+        }
+        assert!(
+            q_elev.pos.x < 52.0 && q_elev.vel.x < 4.0,
+            "Elevated gate bottom crossbar must be solid, got x={:.2}, vx={:.2}",
+            q_elev.pos.x,
+            q_elev.vel.x
+        );
+
+        // 3. Top banner above Gate 0 (top_y=3.6, crossbar 3.42..3.78, banner 3.78..4.14):
+        //    Flying into the top banner at y=3.95 must collide instead of clipping through!
+        let mut q_top = QuadState::spawn(track, &cfg);
+        q_top.pos = Vec3::new(0.0, 3.95, 21.5);
+        q_top.vel = Vec3::new(0.0, 0.0, 10.0);
+        q_top.on_ground = false;
+        for _ in 0..24 {
+            q_top.step(idle, &mut cfg, track);
+        }
+        assert!(
+            q_top.pos.z < 22.0 && q_top.vel.z < 4.0,
+            "Gate top banner must be solid (no clipping through top of gate), got z={:.2}, vz={:.2}",
+            q_top.pos.z,
+            q_top.vel.z
+        );
+    }
+
+    #[test]
+    fn test_tinywhoop_hover_sweet_spot_and_realistic_top_speed() {
+        use crate::config::QuadClass;
+
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Air75II);
+        cfg.set_battery_pack(BatteryPack::LavaII580);
+
+        // 1. At 33% throttle (near thr_mid=32), Air75 II should hover calmly (not rocket upward!)
+        let mut qh = QuadState::spawn(track, &cfg);
+        qh.pos = Vec3::new(0.0, 15.0, 0.0);
+        qh.on_ground = false;
+        let hover_stick = StickInput { throttle: 0.33, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..240 {
+            qh.step(hover_stick, &mut cfg, track);
+        }
+        assert!(
+            qh.vel.y.abs() < 2.2,
+            "Air75 II should hover calmly near 33% throttle, got vy={:.2} m/s",
+            qh.vel.y
+        );
+
+        // 2. Full-throttle pitched-forward cruise on Air75 II should stay in realistic 75mm whoop speed band (~35-68 km/h)
+        let mut qs = QuadState::spawn(track, &cfg);
+        qs.pos = Vec3::new(0.0, 20.0, 0.0);
+        qs.rot = Quat::from_axis_angle(Vec3::RIGHT, 35.0_f32.to_radians());
+        qs.on_ground = false;
+        let fast = StickInput { throttle: 0.90, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..480 {
+            qs.rot = Quat::from_axis_angle(Vec3::RIGHT, 35.0_f32.to_radians());
+            qs.step(fast, &mut cfg, track);
+        }
+        let spd = qs.speed_kmh();
+        assert!(
+            spd > 35.0 && spd < 72.0,
+            "Air75 II full-send forward speed should sit in realistic 75mm whoop band (35-72 km/h), got {:.1} km/h",
+            spd
+        );
     }
 }

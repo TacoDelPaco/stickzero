@@ -13,14 +13,17 @@ use crate::math::{clampf, Quat, Vec3};
 use crate::physics::{QuadState, StickInput};
 use crate::dvr::{ReplayClip, ReplayEntry};
 use crate::dvr_export::{export_button_label, export_format_badge};
-use crate::tracks::{GateKind, StructureColor, Track, TRACKS};
+use crate::tracks::{
+    GateKind, StructureColor, Track, GATE_BANNER_H, GATE_BANNER_HD, GATE_DIVE_HW, GATE_POST_HW,
+    GATE_STILT_HW, GATE_TOP_HW, TRACKS,
+};
 use crate::wifi::WifiUi;
 
 const UI_W: i32 = SCREEN_W as i32;
 const UI_H: i32 = SCREEN_H as i32;
-const NEAR_Z: f32 = 0.16;
-/// Scale factor mapping 1/z (0 ..= 6.25) into u16 Z-buffer (0 ..= 65000). Larger = closer.
-const IZ_SCALE: f32 = 10400.0;
+const NEAR_Z: f32 = 0.06;
+/// Scale factor mapping 1/z (0 ..= 16.67) into u16 Z-buffer (0 ..= 65000). Larger = closer.
+const IZ_SCALE: f32 = 3900.0;
 const STICK_TRAIL_LEN: usize = 18;
 
 #[inline(always)]
@@ -1359,28 +1362,6 @@ impl Renderer {
         }
     }
 
-    /// Draw a Z-tested 3D line without writing to the Z-buffer (occluded by obstacles,
-    /// but excluded from the post-pass cel silhouette ink outline).
-    fn draw_3d_line_z_tested(&mut self, a: Vec3, b: Vec3, cam_pos: Vec3, cam_inv: Quat, color: u16) {
-        let mut ca = Self::world_to_cam(a, cam_pos, cam_inv);
-        let mut cb = Self::world_to_cam(b, cam_pos, cam_inv);
-        if ca.z < NEAR_Z && cb.z < NEAR_Z {
-            return;
-        }
-        if ca.z < NEAR_Z {
-            let t = (NEAR_Z - ca.z) / (cb.z - ca.z);
-            ca = ca.add(cb.sub(ca).scale(t));
-        } else if cb.z < NEAR_Z {
-            let t = (NEAR_Z - cb.z) / (ca.z - cb.z);
-            cb = cb.add(ca.sub(cb).scale(t));
-        }
-        let sa = self.project_sv(ca);
-        let sb = self.project_sv(cb);
-        if let Some((x0, y0, iz0, x1, y1, iz1)) = self.clip_line_2d_z(sa.x, sa.y, sa.iz, sb.x, sb.y, sb.iz) {
-            self.draw_line_z(x0, y0, iz0, x1, y1, iz1, color, false);
-        }
-    }
-
     /// Sutherland-Hodgman clip a 3D quad against `z >= NEAR_Z` and project to screen vertices.
     fn clip_project_quad(
         &self,
@@ -1512,26 +1493,71 @@ impl Renderer {
         }
     }
 
-    /// Draw a solid 3D gate beam/post (two crossed orthogonal ribbons) so gates have true volume,
-    /// write to the Z-buffer, and NEVER vanish from any viewing angle!
-    fn draw_gate_beam(
+    /// Draw a solid, backface-culled 3D oriented box prism (gate posts, crossbars, bottom rail,
+    /// top banner, stilts) so gates have true solid volume with ZERO self-intersection or Z-fighting.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gate_box(
         &mut self,
-        a: Vec3,
-        b: Vec3,
-        axis_u: Vec3,
-        axis_v: Vec3,
-        half_w: f32,
+        center: Vec3,
+        ax_x: Vec3,
+        ax_z: Vec3,
+        hx: f32,
+        hy: f32,
+        hz: f32,
         cam_pos: Vec3,
         cam_inv: Quat,
-        fill: u16,
+        col_front: u16,
+        col_top: u16,
+        col_side: u16,
         edge: u16,
-        wireframe: bool,
     ) {
-        let u = axis_u.scale(half_w);
-        let v = axis_v.scale(half_w);
-        let _ = wireframe;
-        self.draw_3d_quad_z([a.sub(u), a.add(u), b.add(u), b.sub(u)], cam_pos, cam_inv, fill, edge, false);
-        self.draw_3d_quad_z([a.sub(v), a.add(v), b.add(v), b.sub(v)], cam_pos, cam_inv, fill, edge, false);
+        let rel = cam_pos.sub(center);
+        let dx = rel.dot(ax_x);
+        let dy = rel.y;
+        let dz = rel.dot(ax_z);
+        let ux = ax_x.scale(hx);
+        let uy = Vec3::new(0.0, hy, 0.0);
+        let uz = ax_z.scale(hz);
+
+        if dz > hz {
+            let fc = center.add(uz);
+            self.draw_3d_quad_z(
+                [fc.sub(ux).sub(uy), fc.add(ux).sub(uy), fc.add(ux).add(uy), fc.sub(ux).add(uy)],
+                cam_pos, cam_inv, col_front, edge, false,
+            );
+        } else if dz < -hz {
+            let fc = center.sub(uz);
+            self.draw_3d_quad_z(
+                [fc.sub(ux).sub(uy), fc.add(ux).sub(uy), fc.add(ux).add(uy), fc.sub(ux).add(uy)],
+                cam_pos, cam_inv, col_front, edge, false,
+            );
+        }
+        if dy > hy {
+            let fc = center.add(uy);
+            self.draw_3d_quad_z(
+                [fc.sub(ux).sub(uz), fc.add(ux).sub(uz), fc.add(ux).add(uz), fc.sub(ux).add(uz)],
+                cam_pos, cam_inv, col_top, edge, false,
+            );
+        } else if dy < -hy {
+            let fc = center.sub(uy);
+            self.draw_3d_quad_z(
+                [fc.sub(ux).sub(uz), fc.add(ux).sub(uz), fc.add(ux).add(uz), fc.sub(ux).add(uz)],
+                cam_pos, cam_inv, col_side, edge, false,
+            );
+        }
+        if dx > hx {
+            let fc = center.add(ux);
+            self.draw_3d_quad_z(
+                [fc.sub(uz).sub(uy), fc.add(uz).sub(uy), fc.add(uz).add(uy), fc.sub(uz).add(uy)],
+                cam_pos, cam_inv, col_side, edge, false,
+            );
+        } else if dx < -hx {
+            let fc = center.sub(ux);
+            self.draw_3d_quad_z(
+                [fc.sub(uz).sub(uy), fc.add(uz).sub(uy), fc.add(uz).add(uy), fc.sub(uz).add(uy)],
+                cam_pos, cam_inv, col_side, edge, false,
+            );
+        }
     }
 
     /// Ultra-fast zero-per-pixel-float smooth sky & ground gradient renderer at EVERY roll angle (0-360 deg),
@@ -2137,8 +2163,9 @@ impl Renderer {
             return;
         }
         let s = self.ui_scale().max(1) as usize;
-        // Distance threshold for heavier near-camera silhouette ink (~14m: iz = 10400/14 ≈ 740)
-        let near_z: u16 = 740;
+        // Distance threshold for heavier near-camera silhouette ink (~14m)
+        let near_z: u16 = (IZ_SCALE / 14.0) as u16;
+        let min_thr: u16 = ((IZ_SCALE / 470.0) as u16).max(8);
         let extra_px: usize = if detail_high { s.min(2) } else { 0 };
         let zbuf = &self.zbuf;
         let fb = &mut self.fb;
@@ -2155,7 +2182,7 @@ impl Renderer {
                 }
                 if z0 > z1 {
                     let diff = z0 - z1;
-                    let thr = (z0 >> 2).max(22);
+                    let thr = (z0 >> 2).max(min_thr);
                     if z1 == 0 || diff > thr {
                         fb[i + 1] = ink_col;
                         if extra_px > 0 && z0 >= near_z {
@@ -2171,7 +2198,7 @@ impl Renderer {
                     }
                 } else if z1 > z0 {
                     let diff = z1 - z0;
-                    let thr = (z1 >> 2).max(22);
+                    let thr = (z1 >> 2).max(min_thr);
                     if z0 == 0 || diff > thr {
                         fb[i] = ink_col;
                         if extra_px > 0 && z1 >= near_z {
@@ -2202,7 +2229,7 @@ impl Renderer {
                 }
                 if z0 > z1 {
                     let diff = z0 - z1;
-                    let thr = (z0 >> 2).max(22);
+                    let thr = (z0 >> 2).max(min_thr);
                     if z1 == 0 || diff > thr {
                         fb[i1] = ink_col;
                         if extra_px > 0 && z0 >= near_z {
@@ -2218,7 +2245,7 @@ impl Renderer {
                     }
                 } else if z1 > z0 {
                     let diff = z1 - z0;
-                    let thr = (z1 >> 2).max(22);
+                    let thr = (z1 >> 2).max(min_thr);
                     if z0 == 0 || diff > thr {
                         fb[i0] = ink_col;
                         if extra_px > 0 && z1 >= near_z {
@@ -2640,52 +2667,215 @@ impl Renderer {
             let beam_edge = if cel_on { main_col } else { hi_col };
             let top_edge = if cel_on { hi_col } else { main_col };
             let banner_edge = if cel_on { cp.ink } else { hi_col };
+            let main_side = blend_rgb565(main_col, rgb565(18, 22, 30), 2);
+            let hi_side = blend_rgb565(hi_col, main_col, 3);
             let wf = pal.wireframe;
 
             match g.kind {
                 GateKind::Box => {
                     let right = g.right();
                     let fwd = g.forward();
-                    let r = right.scale(g.width * 0.5);
-                    let p_bl = g.pos.sub(r);
-                    let p_br = g.pos.add(r);
-                    let p_tl = Vec3::new(p_bl.x, g.pos.y + g.height, p_bl.z);
-                    let p_tr = Vec3::new(p_br.x, g.pos.y + g.height, p_br.z);
+                    let hw = g.width * 0.5;
+                    let outer_hw = hw + GATE_POST_HW;
+                    let top_y = g.pos.y + g.height;
+                    let (bot_y, bot_hw) = g.bottom_bar_y_hw();
 
-                    // Left & Right vertical 3D posts
-                    self.draw_gate_beam(p_bl, p_tl, right, fwd, 0.14, cam_pos, cam_inv, main_col, beam_edge, wf);
-                    self.draw_gate_beam(p_br, p_tr, right, fwd, 0.14, cam_pos, cam_inv, main_col, beam_edge, wf);
-                    // Top horizontal 3D crossbar + banner
-                    self.draw_gate_beam(p_tl, p_tr, Vec3::UP, fwd, 0.18, cam_pos, cam_inv, hi_col, top_edge, wf);
+                    // Solid bottom 3D crossbar (flush on y=0 for ground gates, beam at pos.y for elevated gates)
+                    let bot_c = Vec3::new(g.pos.x, bot_y, g.pos.z);
+                    self.draw_gate_box(
+                        bot_c,
+                        right,
+                        fwd,
+                        outer_hw,
+                        bot_hw,
+                        bot_hw,
+                        cam_pos,
+                        cam_inv,
+                        main_col,
+                        hi_col,
+                        main_side,
+                        beam_edge,
+                    );
+
+                    // Left & Right vertical 3D posts (strictly between bottom bar and top bar: zero corner overlap)
+                    let post_y0 = bot_y + bot_hw;
+                    let post_y1 = top_y - GATE_TOP_HW;
+                    if post_y1 > post_y0 {
+                        let post_cy = (post_y0 + post_y1) * 0.5;
+                        let post_hy = (post_y1 - post_y0) * 0.5;
+                        let r_vec = right.scale(hw);
+                        let p_l = Vec3::new(g.pos.x - r_vec.x, post_cy, g.pos.z - r_vec.z);
+                        let p_r = Vec3::new(g.pos.x + r_vec.x, post_cy, g.pos.z + r_vec.z);
+                        self.draw_gate_box(
+                            p_l,
+                            right,
+                            fwd,
+                            GATE_POST_HW,
+                            post_hy,
+                            GATE_POST_HW,
+                            cam_pos,
+                            cam_inv,
+                            main_col,
+                            hi_col,
+                            main_side,
+                            beam_edge,
+                        );
+                        self.draw_gate_box(
+                            p_r,
+                            right,
+                            fwd,
+                            GATE_POST_HW,
+                            post_hy,
+                            GATE_POST_HW,
+                            cam_pos,
+                            cam_inv,
+                            main_col,
+                            hi_col,
+                            main_side,
+                            beam_edge,
+                        );
+                    }
+
+                    // Solid top horizontal 3D crossbar (full outer width across posts, zero overlap)
+                    let top_c = Vec3::new(g.pos.x, top_y, g.pos.z);
+                    self.draw_gate_box(
+                        top_c,
+                        right,
+                        fwd,
+                        outer_hw,
+                        GATE_TOP_HW,
+                        GATE_TOP_HW,
+                        cam_pos,
+                        cam_inv,
+                        hi_col,
+                        hi_col,
+                        hi_side,
+                        top_edge,
+                    );
+
+                    // Solid top banner stacked cleanly ABOVE the top crossbar (zero coplanar Z-fighting!)
                     if is_next && !wf {
-                        let b_tl = Vec3::new(p_tl.x, p_tl.y + 0.52, p_tl.z);
-                        let b_tr = Vec3::new(p_tr.x, p_tr.y + 0.52, p_tr.z);
-                        self.draw_3d_quad_z([p_tl, p_tr, b_tr, b_tl], cam_pos, cam_inv, main_col, banner_edge, false);
+                        let banner_cy = top_y + GATE_TOP_HW + GATE_BANNER_H * 0.5;
+                        let banner_c = Vec3::new(g.pos.x, banner_cy, g.pos.z);
+                        self.draw_gate_box(
+                            banner_c,
+                            right,
+                            fwd,
+                            outer_hw,
+                            GATE_BANNER_H * 0.5,
+                            GATE_BANNER_HD,
+                            cam_pos,
+                            cam_inv,
+                            main_col,
+                            hi_col,
+                            main_side,
+                            banner_edge,
+                        );
                     }
-                    // Base line + stilts
-                    if cel_on && g.pos.y <= 0.2 {
-                        self.draw_3d_line_z_tested(p_bl, p_br, cam_pos, cam_inv, main_col);
-                    } else {
-                        self.draw_3d_line_z(p_bl, p_br, cam_pos, cam_inv, main_col, false);
-                    }
+
+                    // Elevated gate stilts from ground cleanly up to underside of bottom crossbar
                     if g.pos.y > 0.2 {
-                        let g_bl = Vec3::new(p_bl.x, 0.0, p_bl.z);
-                        let g_br = Vec3::new(p_br.x, 0.0, p_br.z);
-                        let stilt_col = if cel_on { rgb565(92, 102, 118) } else { rgb565(100, 108, 120) };
-                        self.draw_3d_line_z(g_bl, p_bl, cam_pos, cam_inv, stilt_col, true);
-                        self.draw_3d_line_z(g_br, p_br, cam_pos, cam_inv, stilt_col, true);
+                        let stilt_top = bot_y - bot_hw;
+                        if stilt_top > 0.02 {
+                            let stilt_cy = stilt_top * 0.5;
+                            let stilt_hy = stilt_top * 0.5;
+                            let r_vec = right.scale(hw);
+                            let stilt_col = if cel_on { rgb565(92, 102, 118) } else { rgb565(100, 108, 120) };
+                            let stilt_side = blend_rgb565(stilt_col, rgb565(25, 30, 40), 3);
+                            let stilt_edge = if cel_on { stilt_col } else { rgb565(145, 155, 170) };
+                            let s_l = Vec3::new(g.pos.x - r_vec.x, stilt_cy, g.pos.z - r_vec.z);
+                            let s_r = Vec3::new(g.pos.x + r_vec.x, stilt_cy, g.pos.z + r_vec.z);
+                            self.draw_gate_box(
+                                s_l,
+                                right,
+                                fwd,
+                                GATE_STILT_HW,
+                                stilt_hy,
+                                GATE_STILT_HW,
+                                cam_pos,
+                                cam_inv,
+                                stilt_col,
+                                stilt_col,
+                                stilt_side,
+                                stilt_edge,
+                            );
+                            self.draw_gate_box(
+                                s_r,
+                                right,
+                                fwd,
+                                GATE_STILT_HW,
+                                stilt_hy,
+                                GATE_STILT_HW,
+                                cam_pos,
+                                cam_inv,
+                                stilt_col,
+                                stilt_col,
+                                stilt_side,
+                                stilt_edge,
+                            );
+                        }
                     }
                 }
                 GateKind::Dive => {
                     let hw = g.width * 0.5;
-                    let c0 = Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z - hw);
-                    let c1 = Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z - hw);
-                    let c2 = Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z + hw);
-                    let c3 = Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z + hw);
-                    self.draw_gate_beam(c0, c1, Vec3::UP, Vec3::FORWARD, 0.16, cam_pos, cam_inv, hi_col, top_edge, wf);
-                    self.draw_gate_beam(c1, c2, Vec3::UP, Vec3::RIGHT, 0.16, cam_pos, cam_inv, main_col, beam_edge, wf);
-                    self.draw_gate_beam(c2, c3, Vec3::UP, Vec3::FORWARD, 0.16, cam_pos, cam_inv, hi_col, top_edge, wf);
-                    self.draw_gate_beam(c3, c0, Vec3::UP, Vec3::RIGHT, 0.16, cam_pos, cam_inv, main_col, beam_edge, wf);
+                    let outer_hw = hw + GATE_DIVE_HW;
+                    let inner_hw = (hw - GATE_DIVE_HW).max(0.1);
+                    self.draw_gate_box(
+                        Vec3::new(g.pos.x, g.pos.y, g.pos.z - hw),
+                        Vec3::RIGHT,
+                        Vec3::FORWARD,
+                        outer_hw,
+                        GATE_DIVE_HW,
+                        GATE_DIVE_HW,
+                        cam_pos,
+                        cam_inv,
+                        hi_col,
+                        hi_col,
+                        hi_side,
+                        top_edge,
+                    );
+                    self.draw_gate_box(
+                        Vec3::new(g.pos.x, g.pos.y, g.pos.z + hw),
+                        Vec3::RIGHT,
+                        Vec3::FORWARD,
+                        outer_hw,
+                        GATE_DIVE_HW,
+                        GATE_DIVE_HW,
+                        cam_pos,
+                        cam_inv,
+                        hi_col,
+                        hi_col,
+                        hi_side,
+                        top_edge,
+                    );
+                    self.draw_gate_box(
+                        Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z),
+                        Vec3::RIGHT,
+                        Vec3::FORWARD,
+                        GATE_DIVE_HW,
+                        GATE_DIVE_HW,
+                        inner_hw,
+                        cam_pos,
+                        cam_inv,
+                        main_col,
+                        hi_col,
+                        main_side,
+                        beam_edge,
+                    );
+                    self.draw_gate_box(
+                        Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z),
+                        Vec3::RIGHT,
+                        Vec3::FORWARD,
+                        GATE_DIVE_HW,
+                        GATE_DIVE_HW,
+                        inner_hw,
+                        cam_pos,
+                        cam_inv,
+                        main_col,
+                        hi_col,
+                        main_side,
+                        beam_edge,
+                    );
                 }
                 GateKind::Flag => {
                     let top = Vec3::new(g.pos.x, g.height, g.pos.z);
@@ -2945,7 +3135,7 @@ impl Renderer {
         // Bottom-center: Betaflight Craft Name + Speed / Altitude
         let craft = cfg.quad.craft_name();
         self.draw_text(cx - (craft.len() as i32) * 3 * s, h - 20 * s, craft, rgb565(215, 225, 235), s, true);
-        let spd = format!("{:3.0}KPH {:2.0}M", quad.speed_kmh(), (quad.pos.y - 0.22).max(0.0));
+        let spd = format!("{:3.0}KPH {:2.0}M", quad.speed_kmh(), (quad.pos.y - cfg.quad.collision_half_height()).max(0.0));
         self.draw_text(cx - (spd.len() as i32) * 3 * s, h - 10 * s, &spd, white, s, true);
 
         // Center Betaflight Warnings & Score Popups

@@ -910,6 +910,9 @@ fn main() {
                                 let next_q = if act.left { cfg.quad.prev() } else { cfg.quad.next() };
                                 cfg.set_quad(next_q);
                                 audio.set_quad_class(cfg.quad);
+                                if quad.on_ground && quad.pos.y < 0.25 {
+                                    quad.pos.y = cfg.quad.collision_half_height();
+                                }
                             }
                             1 => {
                                 let next_b = if act.left {

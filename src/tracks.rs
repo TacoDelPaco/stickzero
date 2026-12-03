@@ -2,6 +2,16 @@
 
 use crate::math::Vec3;
 
+/// Shared 3D solid gate beam half-extents (matched 1:1 between renderer and physics).
+pub const GATE_POST_HW: f32 = 0.14;
+pub const GATE_TOP_HW: f32 = 0.18;
+pub const GATE_BOT_HW_ELEV: f32 = 0.14;
+pub const GATE_BOT_HW_GROUND: f32 = 0.12;
+pub const GATE_BANNER_H: f32 = 0.36;
+pub const GATE_BANNER_HD: f32 = 0.05;
+pub const GATE_STILT_HW: f32 = 0.09;
+pub const GATE_DIVE_HW: f32 = 0.16;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GateKind {
     /// Standard upright rectangular racing gate.
@@ -65,6 +75,18 @@ impl Gate {
     #[inline]
     pub fn right(&self) -> Vec3 {
         Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin())
+    }
+
+    /// Center Y and vertical/depth half-width of the solid bottom crossbar of a box gate.
+    /// Ground-level gates sit flush on y=0 (`center_y = pos.y + 0.12`, `hw = 0.12`);
+    /// elevated gates center the bottom beam at `pos.y` (`hw = 0.14`).
+    #[inline]
+    pub fn bottom_bar_y_hw(&self) -> (f32, f32) {
+        if self.pos.y > 0.2 {
+            (self.pos.y, GATE_BOT_HW_ELEV)
+        } else {
+            (self.pos.y + GATE_BOT_HW_GROUND, GATE_BOT_HW_GROUND)
+        }
     }
 
     /// Center of the gate opening in world coordinates.
