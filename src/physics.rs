@@ -12,6 +12,14 @@ pub const PHYSICS_HZ: f32 = 240.0;
 pub const PHYSICS_DT: f32 = 1.0 / PHYSICS_HZ;
 /// ~1.08g planted gravity feel (similar to StickTime's 1.1g tuning)
 const GRAVITY: f32 = 10.6;
+
+// Ducted tinywhoop aero tuning (Air75 II / Meteor75 Pro II / 65mm Whoop)
+const WHOOP_EDGE_K: f32 = 2.45;
+const WHOOP_AXIAL_K: f32 = 0.75;
+const WHOOP_DUCT_LIN: f32 = 0.42;
+const WHOOP_DUCT_IDLE: f32 = 0.70;
+const WHOOP_FALL_DRAG: f32 = 0.45;
+const WHOOP_BASE_GRIP: f32 = 1.55;
 const QUAD_RADIUS: f32 = 0.22;
 
 /// Normalized RC stick inputs.
@@ -637,10 +645,15 @@ impl QuadState {
         } else {
             1.0
         };
+        // Betaflight airmode idle: props only produce static idle lift once the pilot is actually
+        // feeding throttle. At 0% stick the props freewheel in the oncoming airflow (near-zero net
+        // lift), so zero-throttle drops & throws fall with the quad's full weight instead of
+        // hanging on ~6% of phantom idle thrust (or being pushed sideways when banked/inverted).
+        let idle_prop = (self.motor_thr * 4.0).clamp(0.0, 1.0);
         let idle_thrust_est = if !self.armed || self.turtle_active {
             0.0
         } else {
-            (params.idle_accel / mass_ratio) * sag_factor * ge
+            (params.idle_accel / mass_ratio) * sag_factor * ge * (0.12 + 0.88 * idle_prop)
         };
         let base_thrust = if !self.armed || self.turtle_active {
             0.0
@@ -969,30 +982,36 @@ impl QuadState {
             //   duct bores so zero-throttle freefall and vertical punchouts stay crisp.
             // - Open-prop 3"/5" quads keep low sleek drag so dives & zero-throttle throws carry long momentum.
             let is_whoop = cfg.quad.is_ducted();
-            let mass_drag_scale = if is_whoop {
-                1.0 / mass_ratio.powf(0.55)
-            } else {
-                1.0 / mass_ratio
-            };
+            // Newtonian a = F/m: the same frame/duct area carrying a heavier pack (Lava II 680mAh)
+            // decelerates proportionally less, so extra battery weight is felt in full.
+            let mass_drag_scale = 1.0 / mass_ratio;
             let area_to_mass = (35.0 / ref_auw_g).cbrt() * mass_drag_scale;
             let drag_coeff = (cfg.air_drag as f32 / 100.0) * 0.048 * area_to_mass;
-            let k_edge = drag_coeff * if is_whoop { 2.45 } else { 1.0 };
-            let k_axial = drag_coeff * if is_whoop { 0.85 } else { 1.25 };
+            let k_edge = drag_coeff * if is_whoop { WHOOP_EDGE_K } else { 1.0 };
+            let k_axial = drag_coeff * if is_whoop { WHOOP_AXIAL_K } else { 1.25 };
+            // Idle-rotor/duct in-plane intake drag: a light floor at 0% throttle (freewheeling props)
+            // that builds as the props spool up.
             let duct_lin = if is_whoop {
-                (cfg.air_drag as f32 / 100.0) * 0.42 * mass_drag_scale
+                (cfg.air_drag as f32 / 100.0) * WHOOP_DUCT_LIN * (WHOOP_DUCT_IDLE + (1.0 - WHOOP_DUCT_IDLE) * active_prop) * mass_drag_scale
             } else {
                 0.0
             };
-            let drag_accel = v_plane
-                .scale(-(k_edge * speed + duct_lin))
-                .add(v_axial.scale(-k_axial * speed));
+            let mut plane_drag = v_plane.scale(-(k_edge * speed + duct_lin));
+            // Weighted fall authority for ducted whoops: the tall duct walls that scrub horizontal
+            // glide & cornering slip must not act as a parachute when the whoop is banked, knife-edge
+            // or tumbling through a zero-throttle throw. While descending, the upward (anti-gravity)
+            // share of the edgewise duct drag is relieved so heavier packs drop & arc with real weight.
+            if is_whoop && self.vel.y < 0.0 && plane_drag.y > 0.0 {
+                plane_drag.y *= WHOOP_FALL_DRAG;
+            }
+            let drag_accel = plane_drag.add(v_axial.scale(-k_axial * speed));
 
             // In-plane rotor momentum drag / H-force scales with sqrt(active_thrust / g) (physical
             // rotor inflow mass-flow law: zero at 0% throttle so flips & ballistic coasts stay pure,
             // strong cornering bite as soon as you bank and catch throttle — especially with ducts!).
             let active_g = ((thrust_mag - idle_thrust_est).max(0.0) / GRAVITY).clamp(0.0, 10.0);
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
-            let base_grip = if is_whoop { 1.55 } else { 1.15 };
+            let base_grip = if is_whoop { WHOOP_BASE_GRIP } else { 1.15 };
             let grip_coeff = eff_grip * base_grip * active_g.sqrt() / mass_ratio.powf(0.35);
             let grip_accel = v_plane.scale(-grip_coeff);
 
@@ -2021,6 +2040,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_air75_680mah_falls_with_weight_and_carries_zero_throttle_throw() {
+        use crate::config::QuadClass;
+
+        let track = &TRACKS[0];
+        let zero = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        let toss_sticks = StickInput { throttle: 0.0, yaw: 0.0, pitch: -0.5, roll: 0.8 };
+
+        // (vy@1s, vy@3s) upright, vy@2s banked 75deg, toss (drop, forward carry)
+        let run = |pack: BatteryPack| -> (f32, f32, f32, f32, f32) {
+            let mut cfg = Config::default();
+            cfg.set_quad(QuadClass::Air75II);
+            cfg.set_battery_pack(pack);
+
+            let mut q = QuadState::spawn(track, &cfg);
+            q.pos = Vec3::new(0.0, 300.0, 0.0);
+            q.on_ground = false;
+            let mut v1 = 0.0;
+            for i in 0..720 {
+                q.step(zero, &mut cfg, track);
+                if i == 239 {
+                    v1 = q.vel.y;
+                }
+            }
+            let v3 = q.vel.y;
+
+            let mut qb = QuadState::spawn(track, &cfg);
+            qb.pos = Vec3::new(0.0, 300.0, 0.0);
+            qb.on_ground = false;
+            qb.rot = Quat::from_axis_angle(Vec3::FORWARD, -75.0_f32.to_radians());
+            for _ in 0..480 {
+                qb.step(zero, &mut cfg, track);
+            }
+
+            let mut qt = QuadState::spawn(track, &cfg);
+            qt.pos = Vec3::new(0.0, 100.0, 0.0);
+            qt.vel = Vec3::new(0.0, 7.0, 11.0);
+            qt.on_ground = false;
+            for _ in 0..360 {
+                qt.step(toss_sticks, &mut cfg, track);
+            }
+            (v1, v3, qb.vel.y, 100.0 - qt.pos.y, qt.pos.z)
+        };
+
+        let stock = run(BatteryPack::Stock);
+        let heavy = run(BatteryPack::LavaII680);
+
+        // 1. Zero-throttle freefall: no phantom idle lift, near-full gravity in the first second
+        assert!(heavy.0 < -9.95, "680mAh 1s freefall should be near full gravity, got vy={:.2}", heavy.0);
+        assert!(heavy.1 < -21.0, "680mAh 3s dive should exceed 21 m/s, got vy={:.2}", heavy.1);
+        assert!(heavy.1 < stock.1, "680mAh ({:.2}) must dive faster than stock ({:.2})", heavy.1, stock.1);
+
+        // 2. Banked/tumbling freefall must not hit a sideways duct airbrake
+        assert!(heavy.2 < -14.5, "680mAh banked 75deg fall after 2s should exceed 14.5 m/s, got vy={:.2}", heavy.2);
+        assert!(heavy.2 < stock.2, "680mAh banked fall ({:.2}) must outpace stock ({:.2})", heavy.2, stock.2);
+
+        // 3. Zero-throttle toss: drops with real weight and the heavier pack carries further
+        assert!(heavy.3 > 15.2, "680mAh toss should drop >15.2m in 1.5s, got {:.2}m", heavy.3);
+        assert!(heavy.4 > stock.4, "680mAh toss carry ({:.2}m) must exceed stock ({:.2}m)", heavy.4, stock.4);
     }
 
     #[test]

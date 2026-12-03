@@ -12,6 +12,7 @@ use crate::input::{FlightControlSource, InputManager};
 use crate::math::{clampf, Quat, Vec3};
 use crate::physics::{QuadState, StickInput};
 use crate::tracks::{GateKind, StructureColor, Track, TRACKS};
+use crate::wifi::WifiUi;
 
 const UI_W: i32 = SCREEN_W as i32;
 const UI_H: i32 = SCREEN_H as i32;
@@ -103,7 +104,7 @@ impl SettingsTab {
             Self::Flight => 4,
             Self::Rates => 5,
             Self::Camera => 5,
-            Self::System => 8,
+            Self::System => 10,
         }
     }
 }
@@ -114,6 +115,7 @@ pub enum ControllerAction {
     BindAux,
     ToggleThrottleMode,
     BtBriefing,
+    ToggleWifi,
     ToggleRawDebug,
     NextDevice,
     ResetMapping,
@@ -129,6 +131,7 @@ impl ControllerAction {
             Self::BindAux => "BIND AUX",
             Self::ToggleThrottleMode => "THROTTLE",
             Self::BtBriefing => "ELRS BT",
+            Self::ToggleWifi => "WI-FI",
             Self::ToggleRawDebug => "DEBUG",
             Self::NextDevice => "NEXT DEV",
             Self::ResetMapping => "RESET MAP",
@@ -152,6 +155,7 @@ pub fn controller_actions(
             ControllerAction::BindAux,
             ControllerAction::ToggleThrottleMode,
             ControllerAction::BtBriefing,
+            ControllerAction::ToggleWifi,
             ControllerAction::ToggleRawDebug,
             ControllerAction::NextDevice,
             ControllerAction::ResetMapping,
@@ -161,6 +165,7 @@ pub fn controller_actions(
             ControllerAction::BindAux,
             ControllerAction::ToggleThrottleMode,
             ControllerAction::BtBriefing,
+            ControllerAction::ToggleWifi,
             ControllerAction::ToggleRawDebug,
             ControllerAction::ResetMapping,
         ],
@@ -189,9 +194,24 @@ pub fn controller_actions(
         FlightControlSource::None => &[
             ControllerAction::ScanDevices,
             ControllerAction::BtBriefing,
+            ControllerAction::ToggleWifi,
             ControllerAction::ResetMapping,
             ControllerAction::Back,
         ],
+    }
+}
+
+/// Max action rows shown at once on the Controller left rail (scrolls with a 2px thumb beyond this).
+pub const CONTROLLER_VISIBLE_ROWS: usize = 7;
+
+/// Compact Wi-Fi radio badge text/colour for menus.
+fn wifi_badge(w: WifiUi, ui: UiColors) -> (&'static str, u16) {
+    match w.state {
+        None => ("N/A", ui.muted),
+        _ if w.busy => ("...", ui.tag),
+        Some(false) if w.auto_paused => ("AUTO", ui.tag),
+        Some(false) => ("OFF", ui.tag),
+        Some(true) => ("ON", ui.warn),
     }
 }
 
@@ -589,6 +609,8 @@ pub struct Renderer {
     stick_trail: [(f32, f32, f32, f32); STICK_TRAIL_LEN],
     trail_head: usize,
     trail_len: usize,
+    /// Latest Wi-Fi radio snapshot for Controller / Settings -> System menus.
+    wifi_ui: WifiUi,
 }
 
 impl Renderer {
@@ -609,7 +631,13 @@ impl Renderer {
             stick_trail: [(0.0, 0.0, 0.0, 0.0); STICK_TRAIL_LEN],
             trail_head: 0,
             trail_len: 0,
+            wifi_ui: WifiUi::default(),
         }
+    }
+
+    /// Updates the Wi-Fi radio snapshot shown in menus (cheap copy, no allocation).
+    pub fn set_wifi_ui(&mut self, wifi: WifiUi) {
+        self.wifi_ui = wifi;
     }
 
     /// Dynamically switch internal render resolution (e.g. 320x170 <-> 640x360 <-> 960x540).
@@ -3973,7 +4001,7 @@ impl Renderer {
             ("Packet Rate", "50Hz (zero CM0 lag; 100Hz OK)", ui.ok),
             ("Switch Mode", "8ch (Full 16-bit even @ 50Hz)", ui.val),
             ("Telem Ratio", "Off (no RF link over BLE)", ui.val),
-            ("Cardputer", "Wi-Fi OFF (shared 2.4GHz chip)", ui.tag),
+            ("Cardputer", if cfg.bt_wifi_autopause { "Auto Wi-Fi OFF in flight (ON)" } else { "Wi-Fi OFF (shared 2.4GHz chip)" }, ui.tag),
         ];
         for (i, &(k, v, vcol)) in rows.iter().enumerate() {
             let ry = card_y + 17 + (i as i32) * 12;
@@ -4444,6 +4472,8 @@ impl Renderer {
                     "Display",
                     "HDMI Res",
                     "LCD on HDMI",
+                    "Wi-Fi",
+                    "BT Auto-WiFi",
                 ];
                 const VISIBLE: usize = 7;
                 let total = labels.len();
@@ -4499,10 +4529,29 @@ impl Renderer {
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
                         }
-                        _ => {
+                        7 => {
                             let s = cfg.hdmi_lcd_backlight.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                        }
+                        8 => {
+                            let w = self.wifi_ui;
+                            match w.state {
+                                None => self.ui_draw_text(120, y + 2, "N/A", ui.muted, 1, false),
+                                Some(on) => self.draw_toggle_pill(120, y, on, ui, is_sel),
+                            }
+                            let (hint, hcol) = match w.state {
+                                None => ("No Wi-Fi radio", ui.muted),
+                                _ if w.busy => ("Switching...", ui.tag),
+                                Some(false) if w.auto_paused => ("Paused for BT", ui.tag),
+                                Some(false) => ("BT lag-free", ui.ok),
+                                Some(true) => ("Can lag BT", ui.warn),
+                            };
+                            self.ui_draw_text(162, y + 2, hint, hcol, 1, false);
+                        }
+                        _ => {
+                            self.draw_toggle_pill(120, y, cfg.bt_wifi_autopause, ui, is_sel);
+                            self.ui_draw_text(162, y + 2, "Off in BT flight", ui.muted, 1, false);
                         }
                     }
                 }
@@ -4598,16 +4647,28 @@ impl Renderer {
         let nav_h = 128;
         self.ui_draw_panel(nav_x, nav_y, nav_w, nav_h, ui.bg, ui.muted, 7);
 
-        let (row_step, row_h, start_y) = if actions.len() >= 7 {
+        let total = actions.len();
+        let visible = total.min(CONTROLLER_VISIBLE_ROWS);
+        let scrolls = total > CONTROLLER_VISIBLE_ROWS;
+        let start = if scrolls && sel >= CONTROLLER_VISIBLE_ROWS {
+            (sel + 1 - CONTROLLER_VISIBLE_ROWS).min(total - CONTROLLER_VISIBLE_ROWS)
+        } else {
+            0
+        };
+        let (row_step, row_h, start_y) = if visible >= 7 {
             (17, 15, nav_y + 4)
-        } else if actions.len() >= 6 {
+        } else if visible >= 6 {
             (20, 17, nav_y + 4)
         } else {
             (23, 19, nav_y + 4)
         };
+        // Leave room for the 2px scrollbar when the rail scrolls
+        let row_w = if scrolls { nav_w - 12 } else { nav_w - 8 };
+        let badge_r = nav_x + 4 + row_w - 5;
 
-        for (i, &act) in actions.iter().enumerate() {
-            let y = start_y + (i as i32) * row_step;
+        for (slot, i) in (start..start + visible).enumerate() {
+            let act = actions[i];
+            let y = start_y + (slot as i32) * row_step;
             let is_sel = !wizard_active && i == sel;
             let is_primary = i == 0 && ctrl_src != FlightControlSource::Controller;
             let bg = if is_sel && is_primary {
@@ -4624,8 +4685,8 @@ impl Renderer {
             } else {
                 blend_rgb565(ui.bg, ui.muted, 4)
             };
-            self.ui_fill_rect(nav_x + 4, y, nav_w - 8, row_h, bg);
-            self.ui_draw_rect(nav_x + 4, y, nav_w - 8, row_h, border);
+            self.ui_fill_rect(nav_x + 4, y, row_w, row_h, bg);
+            self.ui_draw_rect(nav_x + 4, y, row_w, row_h, border);
             if is_sel {
                 self.ui_fill_rect(
                     nav_x + 4,
@@ -4652,23 +4713,38 @@ impl Renderer {
                         crate::config::ThrottleMode::RcFull => "RC",
                         crate::config::ThrottleMode::GamepadCenter => "PAD",
                     };
-                    let bx = nav_x + nav_w - 9 - (badge.len() as i32) * 6;
+                    let bx = badge_r - (badge.len() as i32) * 6;
                     self.ui_draw_text(bx, ty, badge, if is_sel { ui.sel_val } else { ui.tag }, 1, false);
                 }
                 ControllerAction::BtBriefing => {
                     let badge = "TIP";
                     let bcol = if is_sel { ui.sel_val } else { rgb565(90, 205, 255) };
-                    let bx = nav_x + nav_w - 9 - (badge.len() as i32) * 6;
+                    let bx = badge_r - (badge.len() as i32) * 6;
+                    self.ui_draw_text(bx, ty, badge, bcol, 1, false);
+                }
+                ControllerAction::ToggleWifi => {
+                    let (badge, bcol) = wifi_badge(self.wifi_ui, ui);
+                    let bx = badge_r - (badge.len() as i32) * 6;
                     self.ui_draw_text(bx, ty, badge, bcol, 1, false);
                 }
                 ControllerAction::ToggleRawDebug => {
                     let badge = if raw_debug { "ON" } else { "OFF" };
                     let bcol = if raw_debug { ui.ok } else { ui.muted };
-                    let bx = nav_x + nav_w - 9 - (badge.len() as i32) * 6;
+                    let bx = badge_r - (badge.len() as i32) * 6;
                     self.ui_draw_text(bx, ty, badge, bcol, 1, false);
                 }
                 _ => {}
             }
+        }
+        if scrolls {
+            // Sleek 2px scrollbar thumb matching Drone Workbench / Settings -> System
+            let sb_x = nav_x + nav_w - 6;
+            let sb_y = start_y;
+            let sb_h = (visible as i32) * row_step - (row_step - row_h);
+            self.ui_fill_rect(sb_x, sb_y, 2, sb_h, ui.header_bg);
+            let thumb_h = ((sb_h * visible as i32) / total as i32).max(12);
+            let thumb_y = sb_y + ((sb_h - thumb_h) * start as i32) / (total - visible).max(1) as i32;
+            self.ui_fill_rect(sb_x, thumb_y, 2, thumb_h, ui.tag);
         }
 
         // --- Right Contextual Setup / Monitor Card ---
@@ -4967,7 +5043,7 @@ mod tests {
         assert_eq!(SettingsTab::Flight.row_count(), 4);
         assert_eq!(SettingsTab::Rates.row_count(), 5);
         assert_eq!(SettingsTab::Camera.row_count(), 5);
-        assert_eq!(SettingsTab::System.row_count(), 8);
+        assert_eq!(SettingsTab::System.row_count(), 10);
     }
 
     #[test]
@@ -5038,6 +5114,15 @@ mod tests {
         let ctrl_bt_multi = controller_actions(FlightControlSource::Controller, true, true);
         assert!(ctrl_bt_multi.contains(&ControllerAction::BtBriefing));
         assert!(ctrl_bt_multi.contains(&ControllerAction::NextDevice));
+
+        // Wi-Fi toggle is offered wherever Bluetooth matters (BT controller or pairing with none)
+        assert!(ctrl_bt.contains(&ControllerAction::ToggleWifi));
+        assert!(ctrl_bt_multi.contains(&ControllerAction::ToggleWifi));
+        assert!(none_acts.contains(&ControllerAction::ToggleWifi));
+        assert!(!ctrl_usb.contains(&ControllerAction::ToggleWifi));
+        // Only the BT + multi-device list needs the scrolling rail
+        assert!(ctrl_bt.len() <= CONTROLLER_VISIBLE_ROWS);
+        assert!(ctrl_bt_multi.len() > CONTROLLER_VISIBLE_ROWS);
     }
 
     #[test]
@@ -5075,6 +5160,19 @@ mod tests {
                 r.render_controller_screen(&cfg, &input, 0, true, Some("Devices rescanned"), 0.5);
                 r.render_controller_screen(&cfg, &demo_bt, 3, false, None, 0.5);
                 r.render_controller_screen(&cfg, &demo_bt, 4, true, None, 0.5);
+                for wifi in [
+                    WifiUi { state: Some(true), auto_paused: false, busy: false },
+                    WifiUi { state: Some(false), auto_paused: true, busy: false },
+                    WifiUi { state: Some(false), auto_paused: false, busy: true },
+                    WifiUi { state: None, auto_paused: false, busy: false },
+                ] {
+                    r.set_wifi_ui(wifi);
+                    for sel in 0..8 {
+                        r.render_controller_screen(&cfg, &demo_bt, sel, false, None, 0.5);
+                    }
+                    r.render_settings_menu(&cfg, SettingsTab::System, 8, false, RateAxisTab::All, None, false, None, 0.5);
+                    r.render_settings_menu(&cfg, SettingsTab::System, 9, false, RateAxisTab::All, None, false, None, 0.5);
+                }
                 r.render_bt_briefing(&cfg, &demo_bt, false, Some("720p"), 0.5);
                 r.render_bt_briefing(&cfg, &demo_bt, true, None, 0.5);
             }

@@ -18,6 +18,7 @@ mod png;
 mod renderer;
 mod tracks;
 mod wayland;
+mod wifi;
 
 use audio::AudioEngine;
 use config::{
@@ -34,6 +35,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracks::TRACKS;
+use wifi::{WifiManager, WifiUi};
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -243,6 +245,19 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.render_controller_screen(&cfg, &demo_radio, 4, true, None, 0.8);
     png::save_rgb565_png(&dir.join("monokai-controller-debug.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
+    // 10a. Controller Setup — BT radio with Wi-Fi toggle selected (Wi-Fi OFF = BT lag-free)
+    renderer.set_wifi_ui(WifiUi { state: Some(false), auto_paused: false, busy: false });
+    renderer.render_controller_screen(&cfg, &demo_radio, 4, false, Some("Wi-Fi OFF: BT lag-free"), 0.8);
+    png::save_rgb565_png(&dir.join("monokai-controller-wifi.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
+    // 10a2. Settings — System Tab scrolled to Wi-Fi + BT Auto-WiFi rows
+    renderer.set_wifi_ui(WifiUi { state: Some(true), auto_paused: false, busy: false });
+    renderer.render_settings_menu(&cfg, SettingsTab::System, 8, false, RateAxisTab::All, None, false, None, 0.8);
+    png::save_rgb565_png(&dir.join("monokai-settings-system-wifi.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    renderer.set_wifi_ui(WifiUi { state: Some(false), auto_paused: true, busy: false });
+    renderer.render_settings_menu(&cfg, SettingsTab::System, 9, false, RateAxisTab::All, None, false, None, 0.8);
+    png::save_rgb565_png(&dir.join("monokai-settings-system-autowifi.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
     // 10b. First-time ExpressLRS Bluetooth Setup Briefing modal (320x170 LCD & 640x360 HDMI)
     cfg.bt_briefing_seen = false;
     renderer.render_bt_briefing(&cfg, &demo_radio, true, None, 0.8);
@@ -433,6 +448,8 @@ fn main() {
 
     let audio = AudioEngine::start(cfg.sound_on, cfg.quad);
     let mut input = InputManager::new();
+    // Restores Wi-Fi left paused by a killed previous session; sysfs-only, never blocks.
+    let mut wifi = WifiManager::new();
     let (init_w, init_h) = display.desired_render_size(cfg.hdmi_resolution);
     let mut renderer = Renderer::with_size(init_w, init_h);
     let mut notice_renderer: Option<Renderer> = None;
@@ -484,6 +501,16 @@ fn main() {
         audio.set_flying(motors_sounding, cfg.analog_filter);
         input.poll(dt, in_menu, &cfg);
         let act = input.take_menu_actions();
+
+        // BT Auto-WiFi: keep the shared 2.4 GHz radio quiet for the whole Bluetooth flight session
+        // (Flying + Pause menu + Drone/Settings opened from Pause) and restore it on Main Menu/exit.
+        let in_flight_session = matches!(screen, AppScreen::Flying | AppScreen::Paused)
+            || (matches!(screen, AppScreen::Settings | AppScreen::DroneTuning) && sub_return == AppScreen::Paused);
+        wifi.on_flight_state(in_flight_session, input.is_bluetooth_controller(), cfg.bt_wifi_autopause);
+        if in_menu {
+            wifi.refresh_cached();
+        }
+        renderer.set_wifi_ui(wifi.ui());
 
         if act.exit_app {
             break;
@@ -978,6 +1005,13 @@ fn main() {
                                 };
                                 display.sync_hotplug(cfg.display_output, cfg.hdmi_lcd_backlight, true);
                             }
+                            (SettingsTab::System, 8) => {
+                                // Live radio state (not persisted): applied on a background thread
+                                wifi.toggle_manual();
+                                renderer.set_wifi_ui(wifi.ui());
+                                changed = false;
+                            }
+                            (SettingsTab::System, 9) => cfg.bt_wifi_autopause = !cfg.bt_wifi_autopause,
                             _ => {
                                 changed = false;
                             }
@@ -1046,7 +1080,9 @@ fn main() {
                     let toggle_hit = (act.left || act.right)
                         && matches!(
                             chosen,
-                            ControllerAction::ToggleThrottleMode | ControllerAction::ToggleRawDebug
+                            ControllerAction::ToggleThrottleMode
+                                | ControllerAction::ToggleRawDebug
+                                | ControllerAction::ToggleWifi
                         );
                     if act.select || toggle_hit {
                         match chosen {
@@ -1067,6 +1103,17 @@ fn main() {
                             ControllerAction::BtBriefing => {
                                 bt_briefing_return = AppScreen::Controller;
                                 screen = AppScreen::BtBriefing;
+                            }
+                            ControllerAction::ToggleWifi => {
+                                ctrl_note = Some((
+                                    match wifi.toggle_manual() {
+                                        Some(false) => "Wi-Fi OFF: BT lag-free",
+                                        Some(true) => "Wi-Fi ON (may lag BT)",
+                                        None => "No Wi-Fi radio found",
+                                    },
+                                    Instant::now(),
+                                ));
+                                renderer.set_wifi_ui(wifi.ui());
                             }
                             ControllerAction::ToggleRawDebug => {
                                 ctrl_debug = !ctrl_debug;
@@ -1162,5 +1209,7 @@ fn main() {
         }
     }
 
+    // Hold-Esc exit, SIGINT and SIGTERM all land here: give Wi-Fi back if StickZero paused it.
+    wifi.restore_sync_on_exit();
     cfg.save();
 }

@@ -1253,10 +1253,8 @@ pub struct InputManager {
     esc_down_at: Option<Instant>,
     esc_long_fired: bool,
 
-    // Edge-triggered menu actions & stick nav latch
+    // Edge-triggered menu actions (keyboard only)
     pending: MenuActions,
-    stick_nav_latched_x: bool,
-    stick_nav_latched_y: bool,
 }
 
 impl InputManager {
@@ -1287,8 +1285,6 @@ impl InputManager {
             esc_down_at: None,
             esc_long_fired: false,
             pending: MenuActions::default(),
-            stick_nav_latched_x: false,
-            stick_nav_latched_y: false,
         };
         mgr.scan_devices();
         mgr.imu.set_active(mgr.gamepad.is_none());
@@ -2083,27 +2079,17 @@ impl InputManager {
             gp.frame_btns_pressed.clear();
             gp.frame_btn_pressed = None;
 
-            let (hat_up, hat_down, hat_left, hat_right) = if let Ok(mut st) = gp.shared.lock() {
+            if let Ok(mut st) = gp.shared.lock() {
                 gp.axes = st.axes;
                 gp.keys_down = st.keys_down;
                 gp.bt_stats = st.bt_stats;
                 gp.frame_btns_pressed.extend(st.pressed_buttons.drain(..));
                 disconnect = st.disconnected;
-                let hats = (st.hat_up, st.hat_down, st.hat_left, st.hat_right);
+                // Drain hat edges without driving menu navigation (menus are keyboard-only).
                 st.hat_up = false;
                 st.hat_down = false;
                 st.hat_left = false;
                 st.hat_right = false;
-                hats
-            } else {
-                (false, false, false, false)
-            };
-
-            if in_menu && !wizard_active {
-                if hat_up { self.pending.up = true; }
-                if hat_down { self.pending.down = true; }
-                if hat_left { self.pending.left = true; }
-                if hat_right { self.pending.right = true; }
             }
 
             if let Some(&last_btn) = gp.frame_btns_pressed.last() {
@@ -2111,27 +2097,15 @@ impl InputManager {
                 gp.last_btn_seen = Some(last_btn);
             }
 
-            for &code in &gp.frame_btns_pressed {
-                // Only map generic menu/respawn shortcuts if button isn't bound to an AUX flight switch
-                let skip_shortcut = wizard_active || (!in_menu && Self::is_bound_button(cfg, code));
-                if !skip_shortcut {
-                    match code {
-                        BTN_SOUTH | BTN_TRIGGER => if in_menu { self.pending.select = true; },
-                        BTN_EAST | BTN_THUMB | BTN_START | BTN_MODE => self.pending.back = true,
-                        BTN_SELECT | BTN_NORTH => self.pending.respawn = true,
-                        BTN_TL => {
-                            if in_menu {
-                                self.pending.tab_prev = true;
-                            } else {
-                                self.pending.respawn = true;
-                            }
+            // Radio controller never drives menu navigation; only apply unbound flight shortcuts.
+            if !in_menu && !wizard_active {
+                for &code in &gp.frame_btns_pressed {
+                    if !Self::is_bound_button(cfg, code) {
+                        match code {
+                            BTN_EAST | BTN_THUMB | BTN_START | BTN_MODE => self.pending.back = true,
+                            BTN_SELECT | BTN_NORTH | BTN_TL => self.pending.respawn = true,
+                            _ => {}
                         }
-                        BTN_TR => {
-                            if in_menu {
-                                self.pending.tab_next = true;
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -2189,33 +2163,6 @@ impl InputManager {
             self.kb_throttle = (self.kb_throttle + 1.1 * dt).min(1.0);
         } else if self.kb_l_down != 0 {
             self.kb_throttle = (self.kb_throttle - 1.3 * dt).max(0.0);
-        }
-
-        // Edge-triggered RIGHT-STICK ONLY menu navigation
-        if in_menu && !wizard_active && self.gamepad.is_some() {
-            let sticks = self.flight_sticks(cfg);
-            if sticks.pitch.abs() < 0.35 {
-                self.stick_nav_latched_y = false;
-            } else if !self.stick_nav_latched_y {
-                if sticks.pitch > 0.70 {
-                    self.pending.up = true;
-                    self.stick_nav_latched_y = true;
-                } else if sticks.pitch < -0.70 {
-                    self.pending.down = true;
-                    self.stick_nav_latched_y = true;
-                }
-            }
-            if sticks.roll.abs() < 0.35 {
-                self.stick_nav_latched_x = false;
-            } else if !self.stick_nav_latched_x {
-                if sticks.roll > 0.70 {
-                    self.pending.right = true;
-                    self.stick_nav_latched_x = true;
-                } else if sticks.roll < -0.70 {
-                    self.pending.left = true;
-                    self.stick_nav_latched_x = true;
-                }
-            }
         }
     }
 
@@ -2975,5 +2922,51 @@ mod tests {
             &mut hr,
         ));
         assert_eq!(pressed, vec![BTN_THUMB]);
+    }
+
+    #[test]
+    fn test_radio_controller_does_not_control_menus() {
+        let cfg = Config::default();
+        let mut mgr = InputManager::demo_radio_for_preview();
+        // Prevent poll() from rescanning real host devices
+        mgr.last_scan = Instant::now();
+
+        if let Some(ref gp) = mgr.gamepad {
+            let mut st = gp.shared.lock().unwrap();
+            // Push pitch/roll sticks to extremes
+            st.axes[0].value = 1000;
+            st.axes[1].value = 1000;
+            // Fire all hat edges and menu buttons
+            st.hat_up = true;
+            st.hat_down = true;
+            st.hat_left = true;
+            st.hat_right = true;
+            st.pressed_buttons.extend_from_slice(&[
+                BTN_SOUTH,
+                BTN_TRIGGER,
+                BTN_EAST,
+                BTN_THUMB,
+                BTN_START,
+                BTN_MODE,
+                BTN_TL,
+                BTN_TR,
+                BTN_SELECT,
+                BTN_NORTH,
+            ]);
+        }
+
+        mgr.poll(0.016, true, &cfg);
+        let act = mgr.take_menu_actions();
+        assert!(!act.up && !act.down && !act.left && !act.right, "radio must not navigate menus");
+        assert!(!act.select && !act.back && !act.respawn, "radio must not confirm/back/respawn in menus");
+        assert!(!act.tab_prev && !act.tab_next, "radio must not switch menu tabs");
+
+        // Live button press telemetry must still be captured for AUX binder / diagnostics
+        assert!(mgr.gamepad.as_ref().unwrap().frame_btn_pressed.is_some());
+
+        // Keyboard menu navigation must still work normally
+        mgr.process_key_event(KEY_ENTER, 1, true);
+        let kb_act = mgr.take_menu_actions();
+        assert!(kb_act.select);
     }
 }
