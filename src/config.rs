@@ -683,6 +683,114 @@ impl StickOverlay {
     }
 }
 
+/// Popular FPV camera & simulator Field-of-View presets.
+/// Values above 90 deg correspond to real-world wide-angle FPV camera lens specs
+/// (e.g. BetaFPV Air Cam 4:3 141°, DJI O3/O4 155°, BetaFPV C03 / Caddx Ant 160°,
+/// BetaFPV Air Cam 16:9 173°) and map smoothly to a playable rectilinear horizontal FOV.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FovPreset {
+    Classic90,
+    Sim110,
+    Freestyle120,
+    HdZero130,
+    Air4x3_141,
+    Dji155,
+    C03_160,
+    Air16x9_173,
+}
+
+impl FovPreset {
+    pub const ALL: [Self; 8] = [
+        Self::Classic90,
+        Self::Sim110,
+        Self::Freestyle120,
+        Self::HdZero130,
+        Self::Air4x3_141,
+        Self::Dji155,
+        Self::C03_160,
+        Self::Air16x9_173,
+    ];
+
+    #[inline]
+    pub const fn deg(self) -> u8 {
+        match self {
+            Self::Classic90 => 90,
+            Self::Sim110 => 110,
+            Self::Freestyle120 => 120,
+            Self::HdZero130 => 130,
+            Self::Air4x3_141 => 141,
+            Self::Dji155 => 155,
+            Self::C03_160 => 160,
+            Self::Air16x9_173 => 173,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Classic90 => "90d Classic",
+            Self::Sim110 => "110d Sim",
+            Self::Freestyle120 => "120d Freestyle",
+            Self::HdZero130 => "130d HDZero",
+            Self::Air4x3_141 => "141d Air 4:3",
+            Self::Dji155 => "155d DJI O3/O4",
+            Self::C03_160 => "160d C03/Ant",
+            Self::Air16x9_173 => "173d Air 16:9",
+        }
+    }
+
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Classic90 => "Classic",
+            Self::Sim110 => "Sim",
+            Self::Freestyle120 => "Free",
+            Self::HdZero130 => "HDZero",
+            Self::Air4x3_141 => "Air4:3",
+            Self::Dji155 => "O3/O4",
+            Self::C03_160 => "C03",
+            Self::Air16x9_173 => "Air16:9",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    /// Snap any saved FOV degree value (including legacy 75..=105 configs) to the nearest preset.
+    pub fn nearest(deg: u8) -> Self {
+        let mut best = Self::Classic90;
+        let mut best_diff = deg.abs_diff(best.deg());
+        for &p in &Self::ALL[1..] {
+            let d = deg.abs_diff(p.deg());
+            if d < best_diff {
+                best = p;
+                best_diff = d;
+            }
+        }
+        best
+    }
+
+    /// Convert rated FPV lens FOV (`70..=175`) into the rectilinear horizontal FOV
+    /// used by the pinhole 3D software renderer.
+    /// - `<= 90°` stays 1:1 rectilinear (exact compatibility with classic 90° view & legacy replays).
+    /// - `> 90°` models real wide-angle fisheye FPV camera specs (diagonal lens FOV) smoothly
+    ///   into a wide, distortion-free rectilinear H-FOV (`90°..131.5°`), keeping gates & gaps crisp.
+    #[inline]
+    pub fn effective_hfov_deg(fov_deg: u8) -> f32 {
+        let f = (fov_deg as f32).clamp(70.0, 175.0);
+        if f <= 90.0 {
+            f
+        } else {
+            90.0 + (f - 90.0) * 0.5
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GameMode {
     Race,
@@ -1354,7 +1462,7 @@ impl Config {
                 "analog_filter" => cfg.analog_filter = v != "0",
                 "sound_on" => cfg.sound_on = v != "0",
                 "debug_osd" => cfg.debug_osd = v == "1",
-                "fov_deg" => if let Ok(f) = v.parse::<u8>() { cfg.fov_deg = f.clamp(70, 115); },
+                "fov_deg" => if let Ok(f) = v.parse::<u8>() { cfg.fov_deg = FovPreset::nearest(f).deg(); },
                 "game_mode" => cfg.game_mode = if v == "race" { GameMode::Race } else { GameMode::Freestyle },
                 "track" => if let Ok(i) = v.parse::<usize>() { cfg.track_index = i.min(3); },
                 "stick_mode" => cfg.stick_mode = if v == "mode1" { StickMode::Mode1 } else { StickMode::Mode2 },
@@ -1717,5 +1825,41 @@ mod tests {
         assert_eq!(migrated.roll_rates, AxisRates::new(160, 640, 45));
         assert_eq!(migrated.pitch_rates, AxisRates::new(160, 640, 45));
         assert_eq!(migrated.yaw_rates.max, 520);
+    }
+
+    #[test]
+    fn test_fov_presets_cycle_nearest_and_roundtrip() {
+        let mut cur = FovPreset::Classic90;
+        let mut seen = Vec::new();
+        for _ in 0..FovPreset::ALL.len() {
+            seen.push(cur.deg());
+            cur = cur.next();
+        }
+        assert_eq!(seen, vec![90, 110, 120, 130, 141, 155, 160, 173]);
+        assert_eq!(cur, FovPreset::Classic90);
+        assert_eq!(cur.prev(), FovPreset::Air16x9_173);
+
+        // Legacy values snap cleanly to nearest preset
+        assert_eq!(FovPreset::nearest(75), FovPreset::Classic90);
+        assert_eq!(FovPreset::nearest(90), FovPreset::Classic90);
+        assert_eq!(FovPreset::nearest(105), FovPreset::Sim110);
+        assert_eq!(FovPreset::nearest(141), FovPreset::Air4x3_141);
+        assert_eq!(FovPreset::nearest(160), FovPreset::C03_160);
+        assert_eq!(FovPreset::nearest(173), FovPreset::Air16x9_173);
+
+        // Effective rectilinear H-FOV is strictly monotonic and keeps 90° exact
+        assert!((FovPreset::effective_hfov_deg(90) - 90.0).abs() < 1e-4);
+        let mut prev_eff = 0.0_f32;
+        for &p in &FovPreset::ALL {
+            let eff = FovPreset::effective_hfov_deg(p.deg());
+            assert!(eff > prev_eff, "effective H-FOV must increase with preset");
+            assert!(eff <= 135.0, "effective H-FOV must stay distortion-safe");
+            prev_eff = eff;
+
+            let mut cfg = Config::default();
+            cfg.fov_deg = p.deg();
+            let parsed = Config::parse_from_str(&cfg.serialize_to_string());
+            assert_eq!(parsed.fov_deg, p.deg());
+        }
     }
 }

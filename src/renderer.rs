@@ -3,8 +3,8 @@
 //! authentic Betaflight OSD + post-flight statistics, and CardputerZero 1.9" menus.
 
 use crate::config::{
-    AuxBinding, AxisRates, BatteryPack, Config, DisplayOutput, GameMode, HdmiLcdBacklight,
-    RateAxisTab, RateField, StickOverlay, UiTheme, VisualTheme,
+    AuxBinding, AxisRates, BatteryPack, Config, DisplayOutput, FovPreset, GameMode,
+    HdmiLcdBacklight, RateAxisTab, RateField, StickOverlay, UiTheme, VisualTheme,
 };
 use crate::display::{SCREEN_H, SCREEN_W};
 use crate::font::{glyph, GLYPH_H, GLYPH_W};
@@ -2250,7 +2250,8 @@ impl Renderer {
         let cel_hatch = cfg.render_style.has_hatching() && cel_on;
         let cp = cel_palette(cfg.theme);
 
-        let half_fov_rad = ((cfg.fov_deg as f32).clamp(70.0, 115.0) * 0.5).to_radians();
+        let eff_hfov = FovPreset::effective_hfov_deg(cfg.fov_deg);
+        let half_fov_rad = (eff_hfov * 0.5).to_radians();
         self.focal = self.half_w() / half_fov_rad.tan();
 
         // Clear 16-bit per-pixel Z-buffer (0 = farthest)
@@ -2815,6 +2816,19 @@ impl Renderer {
         self.fill_rect(ax - s, ay - s, 3 * s, 3 * s, color);
     }
 
+    #[inline]
+    fn osd_rec_y(h: i32, s: i32, stick_visible: bool, imu_mode: bool) -> i32 {
+        if stick_visible {
+            if imu_mode {
+                h - 50 * s
+            } else {
+                h - 41 * s
+            }
+        } else {
+            h - 11 * s
+        }
+    }
+
     fn draw_osd(
         &mut self,
         quad: &QuadState,
@@ -2918,12 +2932,14 @@ impl Renderer {
             self.draw_text(4 * s, batt_y, &v_str, v_col, s, true);
         }
 
-        // Bottom-right (mirroring cell voltage): subtle blinking red REC dot while Auto DVR records
+        // Bottom-right: subtle blinking red REC dot while Auto DVR records.
+        // Raised above the "IMU" tilt-pad label in IMU Easy mode so it is never covered.
         if self.dvr_rec_active {
+            let rec_y = Self::osd_rec_y(h, s, cfg.stick_overlay.is_visible(), imu_mode);
             let blink = ((quad.flight_time * 2.0) as u32) & 1 == 0;
             let dot_col = if blink { red } else { rgb565(135, 35, 35) };
-            self.fill_rect(w - 28 * s, batt_y + 2 * s, 4 * s, 4 * s, dot_col);
-            self.draw_text(w - 22 * s, batt_y, "REC", rgb565(255, 180, 180), s, true);
+            self.fill_rect(w - 28 * s, rec_y + 2 * s, 4 * s, 4 * s, dot_col);
+            self.draw_text(w - 22 * s, rec_y, "REC", rgb565(255, 180, 180), s, true);
         }
 
         // Bottom-center: Betaflight Craft Name + Speed / Altitude
@@ -3600,7 +3616,9 @@ impl Renderer {
         self.ui_draw_hline(qx + 4, qx + 12, qy - 3, ui.muted);
 
         let tilt_rad = (cfg.camera_tilt_deg as f32).to_radians();
-        let half_fov = (cfg.fov_deg as f32 * 0.32).to_radians();
+        let eff_hfov = FovPreset::effective_hfov_deg(cfg.fov_deg);
+        let focal_norm = 160.0 / (eff_hfov * 0.5).to_radians().tan();
+        let half_fov = (85.0_f32 / focal_norm).atan();
         let ray_len = (bw - 24) as f32;
         let end_pt = |ang: f32| -> (i32, i32) {
             let ex = qx + (ang.cos() * ray_len) as i32;
@@ -3615,10 +3633,11 @@ impl Renderer {
         self.ui_draw_line(qx + 2, qy - 1, cx, cy, ui.sel_border);
         self.ui_fill_rect(qx, qy - 3, 4, 4, ui.ok);
 
+        let preset = FovPreset::nearest(cfg.fov_deg);
         let l1 = format!("TILT: {} deg", cfg.camera_tilt_deg);
-        let l2 = format!("FOV : {} deg", cfg.fov_deg);
-        self.ui_draw_text(x + 6, y + h - 18, &l1, ui.sel_border, 1, false);
-        self.ui_draw_text(x + 6, y + h - 9, &l2, ui.title, 1, false);
+        let l2 = format!("FOV:{}d {}", cfg.fov_deg, preset.short_tag());
+        self.ui_draw_text(x + 5, y + h - 18, &l1, ui.sel_border, 1, false);
+        self.ui_draw_text(x + 5, y + h - 9, &l2, ui.title, 1, false);
     }
 
     pub fn render_main_menu(
@@ -4566,10 +4585,9 @@ impl Renderer {
                             self.ui_draw_text(lx + 150, y + 3, &v, vcol, 1, false);
                         }
                         1 => {
-                            let f = ((cfg.fov_deg as f32 - 75.0) / 30.0).clamp(0.0, 1.0);
-                            self.draw_slider_bar(lx + 72, y + 3, 72, 7, f, if is_sel { ui.ok } else { ui.tag }, ui, is_sel);
-                            let v = format!("{}d", cfg.fov_deg);
-                            self.ui_draw_text(lx + 150, y + 3, &v, vcol, 1, false);
+                            let s = FovPreset::nearest(cfg.fov_deg).name();
+                            let disp = if is_sel { format!("<{s}>") } else { s.to_string() };
+                            self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 8, y + 3, &disp, vcol, 1, false);
                         }
                         2 => {
                             self.draw_toggle_pill(lx + 146, y + 1, cfg.analog_filter, ui, is_sel);
@@ -5552,6 +5570,42 @@ mod tests {
                 r.render_bt_briefing(&cfg, &demo_bt, true, None, 0.5);
             }
             assert!(r.fb.iter().any(|&px| px != r.fb[0]));
+        }
+    }
+
+    #[test]
+    fn test_osd_rec_clears_imu_and_fov_presets_render() {
+        // Verify REC indicator + drop shadow (8*s tall) sits strictly above "IMU" label (h - 39*s)
+        for (h, s) in [(170, 1), (360, 2), (540, 3)] {
+            let imu_label_y = h - 39 * s;
+            let rec_imu_y = Renderer::osd_rec_y(h, s, true, true);
+            assert!(
+                rec_imu_y + 8 * s < imu_label_y,
+                "REC (y={rec_imu_y}, bottom={}) must clear IMU label (y={imu_label_y}) at scale {s}",
+                rec_imu_y + 8 * s
+            );
+            assert_eq!(Renderer::osd_rec_y(h, s, true, false), h - 41 * s);
+            assert_eq!(Renderer::osd_rec_y(h, s, false, true), h - 11 * s);
+        }
+
+        // Render flight & Camera Settings across every FOV preset and verify focal shrinks monotonically
+        let mut r = Renderer::with_size(320, 170);
+        let mut cfg = Config::default();
+        let track = &TRACKS[0];
+        let mut quad = QuadState::spawn(track, &cfg);
+        quad.control_source = FlightControlSource::ImuSimplified;
+        quad.on_ground = false;
+        quad.pos = Vec3::new(0.0, 2.5, 8.0);
+        r.set_dvr_status(true, 1);
+
+        let mut prev_focal = f32::MAX;
+        for &preset in &FovPreset::ALL {
+            cfg.fov_deg = preset.deg();
+            r.render_flight(&quad, &cfg, track, StickInput::default(), 60, 0.5);
+            assert!(r.focal < prev_focal, "wider FOV {}d should reduce focal length", preset.deg());
+            assert!(r.focal > 50.0, "focal length {} too extreme for {}d", r.focal, preset.deg());
+            prev_focal = r.focal;
+            r.render_settings_menu(&cfg, SettingsTab::Camera, 1, false, RateAxisTab::All, None, false, None, 0.5);
         }
     }
 }

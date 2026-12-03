@@ -24,7 +24,7 @@ mod wifi;
 
 use audio::AudioEngine;
 use config::{
-    AuxBinding, BatteryPack, Config, FlightMode, HdmiResolution, RateAxisTab, RateField,
+    AuxBinding, BatteryPack, Config, FlightMode, FovPreset, HdmiResolution, RateAxisTab, RateField,
     RenderStyle, StickOverlay, ThrottleMode, UiTheme, VisualTheme,
 };
 use display::{DisplayManager, SCREEN_H, SCREEN_W};
@@ -225,9 +225,12 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, RateAxisTab::Roll, Some("720"), false, None, 0.0);
     png::save_rgb565_png(&dir.join("monokai-settings-rates-typing.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
-    // 5. Monokai Settings — Camera Tab (Live Camera Tilt & FOV Cone)
-    renderer.render_settings_menu(&cfg, SettingsTab::Camera, 0, false, RateAxisTab::All, None, false, None, 0.8);
+    // 5. Monokai Settings — Camera Tab (Live Camera Tilt & FOV Preset Cone)
+    let saved_fov = cfg.fov_deg;
+    cfg.fov_deg = FovPreset::C03_160.deg();
+    renderer.render_settings_menu(&cfg, SettingsTab::Camera, 1, false, RateAxisTab::All, None, false, None, 0.8);
     png::save_rgb565_png(&dir.join("monokai-settings-camera.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    cfg.fov_deg = saved_fov;
 
     // 6. Monokai Settings — System Tab (Display, HDMI Res, LCD on HDMI)
     renderer.render_settings_menu(&cfg, SettingsTab::System, 5, false, RateAxisTab::All, None, false, Some("720p"), 0.8);
@@ -369,7 +372,9 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     qi.cell_voltage = 4.02;
     let sticks_i = StickInput { throttle: 0.50, yaw: 0.16, pitch: 0.30, roll: 0.26 };
     seed_demo_stick_trail(&mut renderer, sticks_i);
+    renderer.set_dvr_status(true, 1);
     renderer.render_flight(&qi, &cfg, meadow, sticks_i, 60, 0.9);
+    renderer.set_dvr_status(false, 1);
     png::save_rgb565_png(&dir.join("imu-simplified-osd.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
     // 7. Launch Controller Required Warning (No IMU / CardputerZero Lite)
@@ -1256,11 +1261,8 @@ fn main() {
                                 }
                             }
                             (SettingsTab::Camera, 1) => {
-                                cfg.fov_deg = if act.left {
-                                    cfg.fov_deg.saturating_sub(5).max(75)
-                                } else {
-                                    (cfg.fov_deg + 5).min(105)
-                                };
+                                let cur = FovPreset::nearest(cfg.fov_deg);
+                                cfg.fov_deg = if act.left { cur.prev() } else { cur.next() }.deg();
                             }
                             (SettingsTab::Camera, 2) => cfg.analog_filter = !cfg.analog_filter,
                             (SettingsTab::Camera, 3) => {

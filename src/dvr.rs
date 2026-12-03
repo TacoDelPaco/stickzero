@@ -311,7 +311,7 @@ impl ReplayHeader {
             theme: b[11],
             render_style: b[12],
             camera_tilt_deg: b[13],
-            fov_deg: b[14].clamp(75, 105),
+            fov_deg: b[14].clamp(70, 175),
             flags: b[15],
             timestamp_secs: ts,
             frame_count: fc,
@@ -885,6 +885,7 @@ mod tests {
         cfg.battery_pack = BatteryPack::LavaII680;
         cfg.theme = VisualTheme::Evening;
         cfg.render_style = RenderStyle::ComicInk;
+        cfg.fov_deg = 160;
         cfg.analog_filter = true;
 
         let mut quad = QuadState::spawn(&TRACKS[2], &cfg);
@@ -918,6 +919,7 @@ mod tests {
         assert_eq!(loaded.header.battery_pack(), BatteryPack::LavaII680);
         assert_eq!(loaded.header.theme(), VisualTheme::Evening);
         assert_eq!(loaded.header.render_style(), RenderStyle::ComicInk);
+        assert_eq!(loaded.header.fov_deg, 160);
         assert!(loaded.header.analog_filter());
 
         let mut restored = QuadState::spawn(&TRACKS[2], &cfg);
