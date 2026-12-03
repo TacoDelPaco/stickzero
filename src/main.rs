@@ -7,6 +7,8 @@ mod audio;
 mod config;
 mod display;
 mod drm;
+mod dvr;
+mod dvr_export;
 mod font;
 mod hidraw;
 mod imu;
@@ -26,6 +28,8 @@ use config::{
     RenderStyle, StickOverlay, ThrottleMode, UiTheme, VisualTheme,
 };
 use display::{DisplayManager, SCREEN_H, SCREEN_W};
+use dvr::{DvrRecorder, ReplayClip, ReplayEntry};
+use dvr_export::ExportJob;
 use input::{FlightControlSource, InputManager};
 use linux_sys::{signal, SIGINT, SIGTERM};
 use math::{Quat, Vec3};
@@ -49,6 +53,8 @@ enum AppScreen {
     BtBriefing,
     MainMenu,
     DroneTuning,
+    DvrBrowser,
+    DvrPlayer,
     Flying,
     Paused,
     Settings,
@@ -267,6 +273,39 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     png::save_rgb565_png(&dir.join("monokai-bt-briefing-640.png"), 640, 360, &*renderer.fb)?;
     renderer.set_size(SCREEN_W, SCREEN_H);
 
+    // 10c. Main Menu DVR card + DVR Library Browser + 60 FPS Replay Player & Export Modal
+    renderer.set_dvr_status(false, 4);
+    renderer.render_main_menu(&cfg, 3, &input, None, 0.8);
+    png::save_rgb565_png(&dir.join("monokai-main-dvr.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    let demo_track = &TRACKS[3];
+    let mut dq = QuadState::spawn(demo_track, &cfg);
+    dq.pos = Vec3::new(-1.5, 4.2, 8.5);
+    dq.vel = Vec3::new(0.0, 0.0, 14.0);
+    dq.max_speed_kmh = 54.0;
+    dq.score = 1250;
+    dq.armed = true;
+    dq.has_flown = true;
+    dq.on_ground = false;
+    let demo_hdr = dvr::ReplayHeader::from_flight(&cfg, &dq, 1440, 1_700_000_000);
+    let demo_entries = vec![
+        ReplayEntry { path: None, is_live_buffer: true, header: demo_hdr },
+        ReplayEntry { path: None, is_live_buffer: false, header: demo_hdr },
+    ];
+    renderer.render_dvr_browser(&cfg, &demo_entries, 0, None, None, 0.8);
+    png::save_rgb565_png(&dir.join("monokai-dvr-browser.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    let demo_clip = ReplayClip {
+        header: demo_hdr,
+        frames: vec![dvr::ReplayFrame::from_state(&dq, StickInput { throttle: 0.55, yaw: 0.0, pitch: 0.3, roll: -0.2 }); 1440],
+    };
+    renderer.render_flight(&dq, &cfg, demo_track, StickInput { throttle: 0.55, yaw: 0.0, pitch: 0.3, roll: -0.2 }, 60, 0.5);
+    let mut sample_jpg = Vec::new();
+    dvr_export::encode_rgb565_jpeg(&renderer.fb, SCREEN_W, SCREEN_H, &mut sample_jpg);
+    std::fs::write(dir.join("dvr-mjpeg-frame.jpg"), &sample_jpg).map_err(|e| e.to_string())?;
+    renderer.render_dvr_player_overlay(&cfg, &demo_clip, 540, false, "1.0x", true, None, None);
+    png::save_rgb565_png(&dir.join("monokai-dvr-player.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    renderer.render_dvr_player_overlay(&cfg, &demo_clip, 540, true, "1.0x", true, Some(("MP4", 420, 720)), None);
+    png::save_rgb565_png(&dir.join("monokai-dvr-export.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
     // 4. Clean zero-overlap Wireframe Bando + Trailing Sticks OSD
     cfg.theme = VisualTheme::Wireframe;
     cfg.track_index = 3;
@@ -450,6 +489,21 @@ fn main() {
     let mut input = InputManager::new();
     // Restores Wi-Fi left paused by a killed previous session; sysfs-only, never blocks.
     let mut wifi = WifiManager::new();
+    // Pre-allocates the 5-min Blackbox replay ring buffer once (~1.15 MB); zero allocs in flight.
+    let mut dvr = DvrRecorder::new();
+    let mut dvr_entries: Vec<ReplayEntry> = dvr.list_entries(false);
+    let mut dvr_idx: usize = 0;
+    let mut dvr_return = AppScreen::MainMenu;
+    let mut dvr_player_return = AppScreen::DvrBrowser;
+    let mut dvr_clip: Option<ReplayClip> = None;
+    let mut dvr_frame: usize = 0;
+    let mut dvr_accum: f32 = 0.0;
+    let mut dvr_paused = false;
+    let mut dvr_speed_idx: usize = 2; // 0.25x, 0.5x, 1.0x, 2.0x
+    let mut dvr_show_hud = true;
+    let mut dvr_export: Option<ExportJob> = None;
+    let mut dvr_note: Option<(String, Instant)> = None;
+    let mut dvr_quad = QuadState::spawn(&TRACKS[cfg.track_index], &cfg);
     let (init_w, init_h) = display.desired_render_size(cfg.hdmi_resolution);
     let mut renderer = Renderer::with_size(init_w, init_h);
     let mut notice_renderer: Option<Renderer> = None;
@@ -503,14 +557,31 @@ fn main() {
         let act = input.take_menu_actions();
 
         // BT Auto-WiFi: keep the shared 2.4 GHz radio quiet for the whole Bluetooth flight session
-        // (Flying + Pause menu + Drone/Settings opened from Pause) and restore it on Main Menu/exit.
+        // (Flying + Pause menu + Drone/Settings/DVR opened from Pause) and restore on Main Menu/exit.
         let in_flight_session = matches!(screen, AppScreen::Flying | AppScreen::Paused)
-            || (matches!(screen, AppScreen::Settings | AppScreen::DroneTuning) && sub_return == AppScreen::Paused);
+            || (matches!(screen, AppScreen::Settings | AppScreen::DroneTuning) && sub_return == AppScreen::Paused)
+            || (matches!(screen, AppScreen::DvrBrowser | AppScreen::DvrPlayer) && dvr_return == AppScreen::Paused);
         wifi.on_flight_state(in_flight_session, input.is_bluetooth_controller(), cfg.bt_wifi_autopause);
         if in_menu {
             wifi.refresh_cached();
         }
         renderer.set_wifi_ui(wifi.ui());
+        renderer.set_dvr_status(screen == AppScreen::Flying && dvr.is_recording(), dvr_entries.len());
+
+        // Poll background DVR video export job (if active)
+        if let Some(ref job) = dvr_export {
+            if let Some(res) = job.take_result() {
+                let msg = match res {
+                    Ok(ok) => {
+                        let fname = ok.path.file_name().and_then(|s| s.to_str()).unwrap_or("video");
+                        format!("Saved {} ({})", fname, ok.format_tag)
+                    }
+                    Err(e) => e,
+                };
+                dvr_note = Some((msg, Instant::now()));
+                dvr_export = None;
+            }
+        }
 
         if act.exit_app {
             break;
@@ -552,8 +623,9 @@ fn main() {
                 );
             }
             AppScreen::MainMenu => {
-                if act.up { menu_idx = (menu_idx + 5) % 6; }
-                if act.down { menu_idx = (menu_idx + 1) % 6; }
+                const NUM_MAIN: usize = 7;
+                if act.up { menu_idx = (menu_idx + NUM_MAIN - 1) % NUM_MAIN; }
+                if act.down { menu_idx = (menu_idx + 1) % NUM_MAIN; }
                 if act.left || act.right || act.select {
                     match menu_idx {
                         0 if act.select => {
@@ -563,6 +635,7 @@ fn main() {
                             if quad.control_source == FlightControlSource::ImuSimplified {
                                 input.recenter_imu();
                             }
+                            dvr.reset_flight();
                             renderer.reset_stick_trail();
                             phys_accum = 0.0;
                             if quad.armed {
@@ -590,18 +663,25 @@ fn main() {
                                 cfg.save();
                             }
                         }
-                        3 => {
+                        3 if act.select => {
+                            dvr_entries = dvr.list_entries(false);
+                            dvr_idx = 0;
+                            dvr_note = None;
+                            dvr_return = AppScreen::MainMenu;
+                            screen = AppScreen::DvrBrowser;
+                        }
+                        4 => {
                             cfg.theme = if act.left { cfg.theme.prev() } else { cfg.theme.next() };
                             cfg.save();
                         }
-                        4 if act.select => {
+                        5 if act.select => {
                             settings_row = 0;
                             settings_focus_tabs = false;
                             rate_edit = None;
                             sub_return = AppScreen::MainMenu;
                             screen = AppScreen::Settings;
                         }
-                        5 if act.select => {
+                        6 if act.select => {
                             input.scan_devices();
                             ctrl_idx = 0;
                             ctrl_note = None;
@@ -611,6 +691,170 @@ fn main() {
                     }
                 }
                 renderer.render_main_menu(&cfg, menu_idx, &input, hdmi_tag.as_deref(), menu_time);
+            }
+            AppScreen::DvrBrowser => {
+                if let Some(ref job) = dvr_export {
+                    if act.back {
+                        job.cancel();
+                    }
+                } else if act.back {
+                    screen = dvr_return;
+                } else if !dvr_entries.is_empty() {
+                    if dvr_idx >= dvr_entries.len() {
+                        dvr_idx = dvr_entries.len() - 1;
+                    }
+                    if act.up {
+                        dvr_idx = (dvr_idx + dvr_entries.len() - 1) % dvr_entries.len();
+                    }
+                    if act.down {
+                        dvr_idx = (dvr_idx + 1) % dvr_entries.len();
+                    }
+                    if act.select {
+                        match dvr.load_entry(&dvr_entries[dvr_idx]) {
+                            Ok(clip) => {
+                                dvr_clip = Some(clip);
+                                dvr_frame = 0;
+                                dvr_accum = 0.0;
+                                dvr_paused = false;
+                                dvr_speed_idx = 2;
+                                dvr_show_hud = true;
+                                dvr_note = None;
+                                dvr_player_return = AppScreen::DvrBrowser;
+                                renderer.reset_stick_trail();
+                                screen = AppScreen::DvrPlayer;
+                            }
+                            Err(e) => {
+                                dvr_note = Some((e, Instant::now()));
+                            }
+                        }
+                    } else if act.export {
+                        match dvr.load_entry(&dvr_entries[dvr_idx]) {
+                            Ok(clip) => {
+                                dvr_export = Some(ExportJob::start(clip, cfg.clone()));
+                                dvr_note = None;
+                            }
+                            Err(e) => {
+                                dvr_note = Some((e, Instant::now()));
+                            }
+                        }
+                    } else if act.delete {
+                        if dvr.delete_entry(&dvr_entries[dvr_idx]) {
+                            dvr_entries = dvr.list_entries(dvr_return == AppScreen::Paused);
+                            if dvr_idx >= dvr_entries.len() && !dvr_entries.is_empty() {
+                                dvr_idx = dvr_entries.len() - 1;
+                            }
+                            dvr_note = Some(("Replay deleted".to_string(), Instant::now()));
+                        }
+                    }
+                }
+                if dvr_note.as_ref().is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_secs(4)) {
+                    dvr_note = None;
+                }
+                let active_note = dvr_note.as_ref().map(|(m, _)| m.as_str());
+                let export_prog = dvr_export.as_ref().map(|j| {
+                    let (d, t) = j.progress();
+                    (j.format_tag, d, t)
+                });
+                renderer.render_dvr_browser(&cfg, &dvr_entries, dvr_idx, export_prog, active_note, menu_time);
+            }
+            AppScreen::DvrPlayer => {
+                const SPEEDS: [(&str, f32); 4] = [("0.25x", 0.25), ("0.5x", 0.5), ("1.0x", 1.0), ("2.0x", 2.0)];
+                if let Some(ref clip) = dvr_clip {
+                    let total = clip.frames.len().max(1);
+                    let fps = clip.header.fps.max(1) as f32;
+                    let seek_step = if dvr_paused { 1usize } else { (fps as usize) * 3 };
+
+                    if let Some(ref job) = dvr_export {
+                        if act.back {
+                            job.cancel();
+                        }
+                    } else if act.back {
+                        dvr_entries = dvr.list_entries(dvr_return == AppScreen::Paused);
+                        screen = dvr_player_return;
+                    } else {
+                        if act.select {
+                            if dvr_frame + 1 >= total && dvr_paused {
+                                dvr_frame = 0;
+                                dvr_accum = 0.0;
+                                renderer.reset_stick_trail();
+                                dvr_paused = false;
+                            } else {
+                                dvr_paused = !dvr_paused;
+                            }
+                        }
+                        if act.left {
+                            dvr_frame = dvr_frame.saturating_sub(seek_step);
+                            dvr_accum = 0.0;
+                            renderer.reset_stick_trail();
+                        }
+                        if act.right {
+                            dvr_frame = (dvr_frame + seek_step).min(total - 1);
+                            dvr_accum = 0.0;
+                            renderer.reset_stick_trail();
+                        }
+                        if act.up {
+                            dvr_speed_idx = (dvr_speed_idx + 1).min(SPEEDS.len() - 1);
+                        }
+                        if act.down {
+                            dvr_speed_idx = dvr_speed_idx.saturating_sub(1);
+                        }
+                        if act.tab_next {
+                            dvr_show_hud = !dvr_show_hud;
+                        }
+                        if act.respawn {
+                            dvr_frame = 0;
+                            dvr_accum = 0.0;
+                            dvr_paused = false;
+                            renderer.reset_stick_trail();
+                        }
+                        if act.export {
+                            dvr_paused = true;
+                            dvr_export = Some(ExportJob::start(clip.clone(), cfg.clone()));
+                            dvr_note = None;
+                        }
+
+                        if !dvr_paused && dvr_export.is_none() {
+                            dvr_accum += dt * fps * SPEEDS[dvr_speed_idx].1;
+                            let adv = dvr_accum as usize;
+                            if adv > 0 {
+                                dvr_accum -= adv as f32;
+                                if dvr_frame + adv >= total {
+                                    dvr_frame = total - 1;
+                                    dvr_paused = true;
+                                } else {
+                                    dvr_frame += adv;
+                                }
+                            }
+                        }
+                    }
+
+                    let play_cfg = clip.render_config(&cfg);
+                    let track = &TRACKS[play_cfg.track_index];
+                    let sticks = clip.apply_frame(dvr_frame, &mut dvr_quad);
+                    renderer.set_dvr_status(false, dvr_entries.len());
+                    renderer.render_flight(&dvr_quad, &play_cfg, track, sticks, fps_display, last_render_ms);
+
+                    if dvr_note.as_ref().is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_secs(4)) {
+                        dvr_note = None;
+                    }
+                    let active_note = dvr_note.as_ref().map(|(m, _)| m.as_str());
+                    let export_prog = dvr_export.as_ref().map(|j| {
+                        let (d, t) = j.progress();
+                        (j.format_tag, d, t)
+                    });
+                    renderer.render_dvr_player_overlay(
+                        &cfg,
+                        clip,
+                        dvr_frame,
+                        dvr_paused,
+                        SPEEDS[dvr_speed_idx].0,
+                        dvr_show_hud,
+                        export_prog,
+                        active_note,
+                    );
+                } else {
+                    screen = dvr_player_return;
+                }
             }
             AppScreen::DroneTuning => {
                 const NUM_DRONE: usize = 11;
@@ -718,6 +962,8 @@ fn main() {
                         }
                     }
                     if act.respawn {
+                        dvr.autosave_async();
+                        dvr.reset_flight();
                         quad.respawn_at_start(track, &cfg);
                         input.reset_kb_throttle();
                         if quad.control_source == FlightControlSource::ImuSimplified {
@@ -747,6 +993,10 @@ fn main() {
                         quad.step(sticks, &mut cfg, track);
                         phys_accum -= PHYSICS_DT;
                     }
+                    // Zero-allocation 60 Hz Blackbox DVR snapshot (auto-saves asynchronously on disarm)
+                    dvr.record_frame(&quad, &cfg, sticks);
+                    renderer.set_dvr_status(dvr.is_recording(), dvr_entries.len());
+
                     if quad.score > prev_score {
                         audio.trigger_gate();
                     }
@@ -768,7 +1018,7 @@ fn main() {
                 }
             }
             AppScreen::Paused => {
-                const NUM_PAUSE: usize = 5;
+                const NUM_PAUSE: usize = 6;
                 let track = &TRACKS[cfg.track_index];
                 let sticks = input.flight_sticks(&cfg);
                 if act.back {
@@ -780,6 +1030,8 @@ fn main() {
                         match pause_idx {
                             0 => screen = AppScreen::Flying,
                             1 => {
+                                dvr.autosave_async();
+                                dvr.reset_flight();
                                 quad.respawn_at_start(track, &cfg);
                                 quad.control_source = input.control_source();
                                 input.reset_kb_throttle();
@@ -793,18 +1045,41 @@ fn main() {
                                 screen = AppScreen::Flying;
                             }
                             2 => {
+                                // Instant Replay: jump straight into watching the current flight if recorded,
+                                // or open the DVR library if no frames were captured yet.
+                                dvr_return = AppScreen::Paused;
+                                dvr_entries = dvr.list_entries(true);
+                                dvr_idx = 0;
+                                dvr_note = None;
+                                if let Some(clip) = dvr.snapshot_live_clip() {
+                                    dvr_clip = Some(clip);
+                                    dvr_frame = 0;
+                                    dvr_accum = 0.0;
+                                    dvr_paused = false;
+                                    dvr_speed_idx = 2;
+                                    dvr_show_hud = true;
+                                    dvr_player_return = AppScreen::Paused;
+                                    renderer.reset_stick_trail();
+                                    screen = AppScreen::DvrPlayer;
+                                } else {
+                                    screen = AppScreen::DvrBrowser;
+                                }
+                            }
+                            3 => {
                                 drone_idx = 0;
                                 sub_return = AppScreen::Paused;
                                 screen = AppScreen::DroneTuning;
                             }
-                            3 => {
+                            4 => {
                                 settings_row = 0;
                                 settings_focus_tabs = false;
                                 rate_edit = None;
                                 sub_return = AppScreen::Paused;
                                 screen = AppScreen::Settings;
                             }
-                            4 => {
+                            5 => {
+                                dvr.flush_if_needed();
+                                dvr_entries = dvr.list_entries(false);
                                 screen = AppScreen::MainMenu;
                             }
                             _ => {}
@@ -1012,6 +1287,7 @@ fn main() {
                                 changed = false;
                             }
                             (SettingsTab::System, 9) => cfg.bt_wifi_autopause = !cfg.bt_wifi_autopause,
+                            (SettingsTab::System, 10) => cfg.auto_dvr = !cfg.auto_dvr,
                             _ => {
                                 changed = false;
                             }
@@ -1209,7 +1485,8 @@ fn main() {
         }
     }
 
-    // Hold-Esc exit, SIGINT and SIGTERM all land here: give Wi-Fi back if StickZero paused it.
+    // Hold-Esc exit, SIGINT and SIGTERM all land here: save any unsaved DVR run & restore Wi-Fi.
+    dvr.flush_if_needed();
     wifi.restore_sync_on_exit();
     cfg.save();
 }

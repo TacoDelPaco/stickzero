@@ -11,6 +11,8 @@ use crate::font::{glyph, GLYPH_H, GLYPH_W};
 use crate::input::{FlightControlSource, InputManager};
 use crate::math::{clampf, Quat, Vec3};
 use crate::physics::{QuadState, StickInput};
+use crate::dvr::{ReplayClip, ReplayEntry};
+use crate::dvr_export::{export_button_label, export_format_badge};
 use crate::tracks::{GateKind, StructureColor, Track, TRACKS};
 use crate::wifi::WifiUi;
 
@@ -104,7 +106,7 @@ impl SettingsTab {
             Self::Flight => 4,
             Self::Rates => 5,
             Self::Camera => 5,
-            Self::System => 10,
+            Self::System => 11,
         }
     }
 }
@@ -611,6 +613,10 @@ pub struct Renderer {
     trail_len: usize,
     /// Latest Wi-Fi radio snapshot for Controller / Settings -> System menus.
     wifi_ui: WifiUi,
+    /// True while background Blackbox DVR is recording the active flight (for OSD REC dot).
+    dvr_rec_active: bool,
+    /// Number of saved `.szr` replay clips shown on the Main Menu DVR briefing card.
+    dvr_clip_count: usize,
 }
 
 impl Renderer {
@@ -632,12 +638,20 @@ impl Renderer {
             trail_head: 0,
             trail_len: 0,
             wifi_ui: WifiUi::default(),
+            dvr_rec_active: false,
+            dvr_clip_count: 0,
         }
     }
 
     /// Updates the Wi-Fi radio snapshot shown in menus (cheap copy, no allocation).
     pub fn set_wifi_ui(&mut self, wifi: WifiUi) {
         self.wifi_ui = wifi;
+    }
+
+    /// Updates background DVR indicator & saved clip count (zero allocation).
+    pub fn set_dvr_status(&mut self, rec_active: bool, clip_count: usize) {
+        self.dvr_rec_active = rec_active;
+        self.dvr_clip_count = clip_count;
     }
 
     /// Dynamically switch internal render resolution (e.g. 320x170 <-> 640x360 <-> 960x540).
@@ -2904,6 +2918,14 @@ impl Renderer {
             self.draw_text(4 * s, batt_y, &v_str, v_col, s, true);
         }
 
+        // Bottom-right (mirroring cell voltage): subtle blinking red REC dot while Auto DVR records
+        if self.dvr_rec_active {
+            let blink = ((quad.flight_time * 2.0) as u32) & 1 == 0;
+            let dot_col = if blink { red } else { rgb565(135, 35, 35) };
+            self.fill_rect(w - 28 * s, batt_y + 2 * s, 4 * s, 4 * s, dot_col);
+            self.draw_text(w - 22 * s, batt_y, "REC", rgb565(255, 180, 180), s, true);
+        }
+
         // Bottom-center: Betaflight Craft Name + Speed / Altitude
         let craft = cfg.quad.craft_name();
         self.draw_text(cx - (craft.len() as i32) * 3 * s, h - 20 * s, craft, rgb565(215, 225, 235), s, true);
@@ -3608,7 +3630,7 @@ impl Renderer {
         menu_time: f32,
     ) {
         let ui = ui_colors(cfg.ui_theme);
-        let dim = if selected == 3 { 2 } else { 4 };
+        let dim = if selected == 4 { 2 } else { 4 };
         self.render_menu_backdrop(cfg, menu_time, dim);
 
         let (ctrl_dot, ctrl_short) = match input.control_source() {
@@ -3630,8 +3652,8 @@ impl Renderer {
 
         // Primary CTA: FLY NOW
         {
-            let y = 25;
-            let h = 22;
+            let y = 24;
+            let h = 20;
             let is_sel = selected == 0;
             let bg = if is_sel {
                 blend_rgb565(ui.sel_bg, ui.ok, 2)
@@ -3644,16 +3666,16 @@ impl Renderer {
                 self.ui_fill_rect(nav_x + 1, y + 1, 3, h - 2, ui.ok);
             }
             let lbl = if is_sel { "> FLY NOW" } else { "  FLY NOW" };
-            self.ui_draw_text(nav_x + 7, y + 7, lbl, if is_sel { ui.title } else { ui.ok }, 1, false);
+            self.ui_draw_text(nav_x + 7, y + 6, lbl, if is_sel { ui.title } else { ui.ok }, 1, false);
             let mode_tag = if cfg.game_mode == GameMode::Race { "RACE" } else { "FREE" };
-            self.ui_draw_text(nav_x + nav_w - 28, y + 7, mode_tag, ui.sel_border, 1, false);
+            self.ui_draw_text(nav_x + nav_w - 28, y + 6, mode_tag, ui.sel_border, 1, false);
         }
 
-        let nav_items: [&str; 5] = ["TRACK", "WORKBENCH", "THEME", "SETTINGS", "CONTROLLER"];
+        let nav_items: [&str; 6] = ["TRACK", "WORKBENCH", "DVR REPLAY", "THEME", "SETTINGS", "CONTROLLER"];
         for (idx, label) in nav_items.iter().enumerate() {
             let item_i = idx + 1;
-            let y = 51 + (idx as i32) * 20;
-            let h = 17;
+            let y = 47 + (idx as i32) * 17;
+            let h = 15;
             let is_sel = selected == item_i;
             let bg = if is_sel { ui.sel_bg } else { ui.header_bg };
             let border = if is_sel { ui.sel_border } else { blend_rgb565(ui.bg, ui.muted, 4) };
@@ -3663,16 +3685,16 @@ impl Renderer {
             }
             let col = if is_sel { ui.sel_label } else { ui.label };
             let prefix = if is_sel { "> " } else { "  " };
-            self.ui_draw_text(nav_x + 6, y + 5, prefix, ui.header_line, 1, false);
-            self.ui_draw_text(nav_x + 18, y + 5, label, col, 1, false);
+            self.ui_draw_text(nav_x + 6, y + 4, prefix, ui.header_line, 1, false);
+            self.ui_draw_text(nav_x + 18, y + 4, label, col, 1, false);
         }
 
         // --- Right Context Preview Card ---
         let cx = 120;
-        let cy = 25;
+        let cy = 24;
         let cw = 194;
-        let ch = 124;
-        let card_alpha = if selected == 3 { 5 } else { 7 };
+        let ch = 125;
+        let card_alpha = if selected == 4 { 5 } else { 7 };
         self.ui_draw_panel(cx, cy, cw, ch, ui.bg, ui.muted, card_alpha);
         self.ui_fill_rect_alpha(cx + 1, cy + 1, cw - 2, 15, ui.header_bg, 7);
         self.ui_draw_hline(cx + 1, cx + cw - 2, cy + 16, ui.muted);
@@ -3742,6 +3764,27 @@ impl Renderer {
                 self.ui_draw_text(cx + 6, cy + 111, "[Z/C] Quad | [Ent] Tune", ui.sel_label, 1, false);
             }
             3 => {
+                self.ui_draw_text(cx + 6, cy + 5, "BLACKBOX DVR", ui.tag, 1, false);
+                let clip_tag = format!("{} CLIPS", self.dvr_clip_count);
+                self.ui_draw_text(cx + cw - (clip_tag.len() as i32) * 6 - 5, cy + 5, &clip_tag, ui.sel_border, 1, false);
+
+                let rec_s = if cfg.auto_dvr { "ON (0% FPS hit)" } else { "OFF (System)" };
+                let rec_col = if cfg.auto_dvr { ui.ok } else { ui.muted };
+                let rows: [(&str, &str, u16); 4] = [
+                    ("AUTO REC", rec_s, rec_col),
+                    ("PLAYBACK", "60 FPS + Scrub", ui.title),
+                    ("EXPORT", export_format_badge(), ui.tag),
+                    ("FOLDER", "~/StickZero-DVR/", ui.val),
+                ];
+                for (i, &(k, v, vc)) in rows.iter().enumerate() {
+                    let ry = cy + 25 + (i as i32) * 19;
+                    self.ui_fill_rect(cx + 6, ry - 2, cw - 12, 15, ui.header_bg);
+                    self.ui_draw_text(cx + 10, ry + 2, k, ui.sel_border, 1, false);
+                    self.ui_draw_text(cx + 64, ry + 2, v, vc, 1, false);
+                }
+                self.ui_draw_text(cx + 6, cy + 111, "[Enter] Watch / Export DVR", ui.sel_label, 1, false);
+            }
+            4 => {
                 self.ui_draw_text(cx + 6, cy + 5, "ENVIRONMENT", ui.tag, 1, false);
                 self.ui_draw_text(cx + cw - 48, cy + 5, "LIVE 3D", ui.ok, 1, false);
 
@@ -3774,7 +3817,7 @@ impl Renderer {
                 self.ui_draw_text(cx + 6, cy + 98, &fx, ui.muted, 1, false);
                 self.ui_draw_text(cx + 6, cy + 111, "[Z/C] Env | Settings: Style", ui.sel_label, 1, false);
             }
-            4 => {
+            5 => {
                 self.ui_draw_text(cx + 6, cy + 5, "SIM SETTINGS", ui.tag, 1, false);
                 self.ui_draw_text(cx + cw - 42, cy + 5, "4 TABS", ui.sel_border, 1, false);
 
@@ -4119,9 +4162,9 @@ impl Renderer {
         self.fill_rect_alpha(0, 0, self.w(), self.h(), ui.header_bg, 4);
 
         let mx = 52;
-        let my = 18;
+        let my = 15;
         let mw = 216;
-        let mh = 134;
+        let mh = 140;
         self.ui_draw_panel(mx, my, mw, mh, ui.bg, ui.sel_border, 7);
         self.ui_fill_rect(mx + 1, my + 1, mw - 2, 20, ui.header_bg);
         self.ui_fill_rect(mx + 1, my + 1, 3, 20, ui.header_line);
@@ -4136,25 +4179,26 @@ impl Renderer {
         let items = [
             "RESUME FLIGHT",
             "RESTART RUN",
+            "WATCH REPLAY",
             "DRONE WORKBENCH",
             "SETTINGS",
             "MAIN MENU",
         ];
         for (i, label) in items.iter().enumerate() {
-            let y = my + 28 + (i as i32) * 18;
+            let y = my + 26 + (i as i32) * 17;
             let is_sel = i == selected;
             if is_sel {
-                self.ui_fill_rect(mx + 10, y - 2, mw - 20, 15, ui.sel_bg);
-                self.ui_draw_rect(mx + 10, y - 2, mw - 20, 15, ui.sel_border);
-                self.ui_fill_rect(mx + 10, y - 2, 3, 15, ui.ok);
+                self.ui_fill_rect(mx + 10, y - 1, mw - 20, 14, ui.sel_bg);
+                self.ui_draw_rect(mx + 10, y - 1, mw - 20, 14, ui.sel_border);
+                self.ui_fill_rect(mx + 10, y - 1, 3, 14, ui.ok);
             } else {
-                self.ui_fill_rect(mx + 10, y - 2, mw - 20, 15, ui.header_bg);
+                self.ui_fill_rect(mx + 10, y - 1, mw - 20, 14, ui.header_bg);
             }
             let col = if is_sel { ui.sel_label } else { ui.label };
             self.ui_draw_text(mx + 20, y + 2, label, col, 1, false);
         }
 
-        self.ui_draw_text(mx + 27, my + mh - 11, "[Esc] Resume | [Ent] Select", ui.muted, 1, false);
+        self.ui_draw_text(mx + 27, my + mh - 10, "[Esc] Resume | [Ent] Select", ui.muted, 1, false);
     }
 
     pub fn render_settings_menu(
@@ -4474,6 +4518,7 @@ impl Renderer {
                     "LCD on HDMI",
                     "Wi-Fi",
                     "BT Auto-WiFi",
+                    "Auto DVR",
                 ];
                 const VISIBLE: usize = 7;
                 let total = labels.len();
@@ -4549,9 +4594,13 @@ impl Renderer {
                             };
                             self.ui_draw_text(162, y + 2, hint, hcol, 1, false);
                         }
-                        _ => {
+                        9 => {
                             self.draw_toggle_pill(120, y, cfg.bt_wifi_autopause, ui, is_sel);
                             self.ui_draw_text(162, y + 2, "Off in BT flight", ui.muted, 1, false);
+                        }
+                        _ => {
+                            self.draw_toggle_pill(120, y, cfg.auto_dvr, ui, is_sel);
+                            self.ui_draw_text(162, y + 2, "Bg Replay Rec", ui.muted, 1, false);
                         }
                     }
                 }
@@ -5019,6 +5068,242 @@ impl Renderer {
         };
         self.draw_footer(footer, Some(dot_col), ui);
     }
+
+    /// DVR Library screen: browse auto-recorded Blackbox flights, launch 60 FPS replay,
+    /// export to `.mp4` (via `ffmpeg`) / `.avi` (built-in MJPEG), or delete old clips.
+    pub fn render_dvr_browser(
+        &mut self,
+        cfg: &Config,
+        entries: &[ReplayEntry],
+        selected: usize,
+        export_prog: Option<(&str, u32, u32)>,
+        status_note: Option<&str>,
+        menu_time: f32,
+    ) {
+        let ui = ui_colors(cfg.ui_theme);
+        self.render_menu_backdrop(cfg, menu_time, 5);
+        self.draw_topbar("BLACKBOX DVR", export_format_badge(), Some(ui.ok), ui);
+
+        let nav_x = 6;
+        let nav_y = 24;
+        let nav_w = 132;
+        let nav_h = 128;
+        self.ui_draw_panel(nav_x, nav_y, nav_w, nav_h, ui.bg, ui.muted, 7);
+
+        let cx = 144;
+        let cy = 24;
+        let cw = 170;
+        let ch = 128;
+        self.ui_draw_panel(cx, cy, cw, ch, ui.bg, ui.muted, 7);
+        self.ui_fill_rect_alpha(cx + 1, cy + 1, cw - 2, 15, ui.header_bg, 7);
+        self.ui_draw_hline(cx + 1, cx + cw - 2, cy + 16, ui.muted);
+
+        if entries.is_empty() {
+            self.ui_draw_text(nav_x + 12, nav_y + 52, "NO REPLAYS YET", ui.muted, 1, false);
+            self.ui_draw_text(cx + 6, cy + 5, "AUTO RECORDER", ui.tag, 1, false);
+            let rec_s = if cfg.auto_dvr { "Auto DVR: ON" } else { "Auto DVR: OFF" };
+            self.ui_draw_text(cx + 6, cy + 25, rec_s, if cfg.auto_dvr { ui.ok } else { ui.warn }, 1, false);
+            self.ui_draw_text(cx + 6, cy + 40, "Fly >= 2s and disarm or", ui.title, 1, false);
+            self.ui_draw_text(cx + 6, cy + 52, "exit to auto-save clips.", ui.title, 1, false);
+            self.ui_draw_text(cx + 6, cy + 72, "Zero FPS impact in flight", ui.muted, 1, false);
+            self.ui_draw_text(cx + 6, cy + 84, "(RAM blackbox ring buf).", ui.muted, 1, false);
+            self.ui_draw_text(cx + 6, cy + 104, "Export: ~/StickZero-DVR/", ui.val, 1, false);
+            if let Some(note) = status_note {
+                self.ui_draw_text(cx + 6, cy + 116, note, ui.ok, 1, false);
+            }
+            self.draw_footer("[Esc] Back | Fly a run to record", None, ui);
+            return;
+        }
+
+        let sel = selected.min(entries.len() - 1);
+        const VISIBLE: usize = 6;
+        let total = entries.len();
+        let scrolls = total > VISIBLE;
+        let start = if scrolls && sel >= VISIBLE {
+            (sel + 1 - VISIBLE).min(total - VISIBLE)
+        } else {
+            0
+        };
+        let row_w = if scrolls { nav_w - 12 } else { nav_w - 8 };
+        for (slot, i) in (start..(start + VISIBLE).min(total)).enumerate() {
+            let e = &entries[i];
+            let y = nav_y + 4 + (slot as i32) * 20;
+            let is_sel = i == sel;
+            let bg = if is_sel { ui.sel_bg } else { ui.header_bg };
+            let border = if is_sel { ui.sel_border } else { blend_rgb565(ui.bg, ui.muted, 4) };
+            self.ui_fill_rect(nav_x + 4, y, row_w, 18, bg);
+            self.ui_draw_rect(nav_x + 4, y, row_w, 18, border);
+            if is_sel {
+                self.ui_fill_rect(nav_x + 4, y, 3, 18, if e.is_live_buffer { ui.ok } else { ui.header_line });
+            }
+            let lbl = e.list_label();
+            let short: String = lbl.chars().take(18).collect();
+            let col = if is_sel {
+                ui.sel_label
+            } else if e.is_live_buffer {
+                ui.ok
+            } else {
+                ui.label
+            };
+            self.ui_draw_text(nav_x + 10, y + 5, &short, col, 1, false);
+        }
+        if scrolls {
+            let sb_x = nav_x + nav_w - 6;
+            let sb_y = nav_y + 4;
+            let sb_h = 118;
+            self.ui_fill_rect(sb_x, sb_y, 2, sb_h, ui.header_bg);
+            let thumb_h = ((sb_h * VISIBLE as i32) / total as i32).max(14);
+            let thumb_y = sb_y + ((sb_h - thumb_h) * start as i32) / (total - VISIBLE).max(1) as i32;
+            self.ui_fill_rect(sb_x, thumb_y, 2, thumb_h, ui.tag);
+        }
+
+        // Right clip detail card
+        let cur = &entries[sel];
+        let hdr = cur.header;
+        let track = &TRACKS[hdr.track_idx()];
+        let title_tag = if cur.is_live_buffer { "LIVE BUFFER" } else { "SAVED CLIP" };
+        self.ui_draw_text(cx + 6, cy + 5, title_tag, ui.tag, 1, false);
+        let dur_s = hdr.duration_label();
+        self.ui_draw_text(cx + cw - (dur_s.len() as i32) * 6 - 6, cy + 5, &dur_s, ui.sel_border, 1, false);
+
+        self.ui_draw_text(cx + 6, cy + 21, track.name, ui.title, 1, false);
+        self.draw_track_minimap(cx + 6, cy + 32, 74, 56, track, ui);
+
+        let sx = cx + 85;
+        let craft: String = hdr.quad_class().craft_name().chars().take(13).collect();
+        self.ui_draw_text(sx, cy + 33, &craft, ui.sel_label, 1, false);
+        let mode_s = hdr.flight_mode().name();
+        self.ui_draw_text(sx, cy + 45, mode_s, ui.tag, 1, false);
+        let pts_s = format!("{} PTS", hdr.final_score);
+        self.ui_draw_text(sx, cy + 57, &pts_s, ui.ok, 1, false);
+        let spd_s = format!("{} KPH", hdr.max_speed_kph);
+        self.ui_draw_text(sx, cy + 69, &spd_s, ui.val, 1, false);
+        let st_s = hdr.render_style().short_name();
+        self.ui_draw_text(sx, cy + 81, st_s, ui.muted, 1, false);
+
+        if let Some(note) = status_note {
+            let clipped: String = note.chars().take(26).collect();
+            self.ui_draw_text(cx + 6, cy + 96, &clipped, ui.ok, 1, false);
+        } else {
+            let exp_hint = format!("[E] Export {}", export_button_label());
+            self.ui_draw_text(cx + 6, cy + 96, &exp_hint, ui.tag, 1, false);
+        }
+
+        // Primary watch pill
+        self.ui_fill_rect(cx + 6, cy + 109, cw - 12, 14, blend_rgb565(ui.header_bg, ui.ok, 2));
+        self.ui_draw_rect(cx + 6, cy + 109, cw - 12, 14, ui.ok);
+        self.ui_draw_text(cx + 22, cy + 112, "[ENT] WATCH 60FPS", ui.title, 1, false);
+
+        let footer = format!("[Ent] Watch | [E] {} | [D] Del | [Esc] Back", export_button_label());
+        self.draw_footer(&footer, None, ui);
+
+        if let Some((fmt, done, tot)) = export_prog {
+            self.draw_export_modal(cfg, fmt, done, tot);
+        }
+    }
+
+    /// Overlay drawn on top of `render_flight` during 60 FPS Blackbox DVR playback.
+    pub fn render_dvr_player_overlay(
+        &mut self,
+        cfg: &Config,
+        clip: &ReplayClip,
+        frame_idx: usize,
+        paused: bool,
+        speed_label: &str,
+        show_hud: bool,
+        export_prog: Option<(&str, u32, u32)>,
+        status_note: Option<&str>,
+    ) {
+        let ui = ui_colors(cfg.ui_theme);
+
+        // Compact top-left DVR pill (always shown when HUD is on or paused)
+        if show_hud || paused {
+            let pill_txt = if paused {
+                "DVR PAUSE".to_string()
+            } else {
+                format!("DVR {speed_label}")
+            };
+            let pw = (pill_txt.len() as i32) * 6 + 10;
+            self.ui_draw_panel(4, 34, pw, 12, ui.header_bg, if paused { ui.warn } else { ui.tag }, 6);
+            self.ui_draw_text(9, 36, &pill_txt, if paused { ui.warn } else { ui.title }, 1, false);
+        }
+
+        if let Some(note) = status_note {
+            let clipped: String = note.chars().take(44).collect();
+            let nw = (clipped.len() as i32) * 6 + 12;
+            let nx = (UI_W - nw) / 2;
+            self.ui_draw_panel(nx, 24, nw, 14, ui.header_bg, ui.ok, 7);
+            self.ui_draw_text(nx + 6, 27, &clipped, ui.ok, 1, false);
+        }
+
+        // Bottom playback scrubber bar
+        if show_hud || paused {
+            let bx = 4;
+            let by = UI_H - 28;
+            let bw = UI_W - 8;
+            let bh = 25;
+            self.ui_draw_panel(bx, by, bw, bh, ui.header_bg, ui.muted, 6);
+
+            let fps = clip.header.fps.max(1) as usize;
+            let total = clip.frames.len().max(1);
+            let cur_s = frame_idx / fps;
+            let tot_s = total / fps;
+            let time_s = format!("{:02}:{:02}/{:02}:{:02}", cur_s / 60, cur_s % 60, tot_s / 60, tot_s % 60);
+            self.ui_draw_text(bx + 5, by + 4, &time_s, ui.title, 1, false);
+
+            // Progress bar
+            let px = bx + 76;
+            let pw = bw - 82;
+            let frac = (frame_idx as f32 / (total.saturating_sub(1).max(1)) as f32).clamp(0.0, 1.0);
+            self.ui_fill_rect(px, by + 5, pw, 5, ui.bg);
+            let fill = ((pw as f32) * frac).round() as i32;
+            self.ui_fill_rect(px, by + 5, fill.max(2).min(pw), 5, ui.ok);
+            self.ui_draw_rect(px, by + 5, pw, 5, ui.muted);
+
+            let ctrl = format!(
+                "[Spc] {} [Z/C] Seek [F/X] Spd [E] {} [Tab] HUD",
+                if paused { "Play" } else { "Stop" },
+                export_button_label()
+            );
+            self.ui_draw_text(bx + 5, by + 14, &ctrl, ui.sel_label, 1, false);
+        }
+
+        if let Some((fmt, done, tot)) = export_prog {
+            self.draw_export_modal(cfg, fmt, done, tot);
+        }
+    }
+
+    fn draw_export_modal(&mut self, cfg: &Config, fmt: &str, done: u32, total: u32) {
+        let ui = ui_colors(cfg.ui_theme);
+        self.fill_rect_alpha(0, 0, self.w(), self.h(), ui.header_bg, 5);
+        let mx = 46;
+        let my = 48;
+        let mw = 228;
+        let mh = 72;
+        self.ui_draw_panel(mx, my, mw, mh, ui.bg, ui.sel_border, 7);
+        self.ui_fill_rect(mx + 1, my + 1, mw - 2, 16, ui.header_bg);
+        self.ui_fill_rect(mx + 1, my + 1, 3, 16, ui.ok);
+        self.ui_draw_hline(mx + 1, mx + mw - 2, my + 17, ui.sel_border);
+
+        let title = format!("EXPORTING {fmt} VIDEO");
+        self.ui_draw_text(mx + 9, my + 5, &title, ui.title, 1, false);
+
+        let pct = ((done as u64 * 100) / (total.max(1) as u64)).min(100) as u32;
+        let pct_s = format!("{pct}%");
+        self.ui_draw_text(mx + mw - (pct_s.len() as i32) * 6 - 7, my + 5, &pct_s, ui.ok, 1, false);
+
+        let bx = mx + 12;
+        let by = my + 27;
+        let bw = mw - 24;
+        self.ui_fill_rect(bx, by, bw, 11, ui.header_bg);
+        let fill = ((bw as u64 * done as u64) / (total.max(1) as u64)).min(bw as u64) as i32;
+        self.ui_fill_rect(bx, by, fill, 11, ui.ok);
+        self.ui_draw_rect(bx, by, bw, 11, ui.muted);
+
+        let info = format!("Frame {done}/{total} -> ~/StickZero-DVR/");
+        self.ui_draw_text(mx + 12, my + 44, &info, ui.val, 1, false);
+        self.ui_draw_text(mx + 68, my + 58, "[Esc] Cancel Export", ui.muted, 1, false);
+    }
 }
 
 #[cfg(test)]
@@ -5043,7 +5328,7 @@ mod tests {
         assert_eq!(SettingsTab::Flight.row_count(), 4);
         assert_eq!(SettingsTab::Rates.row_count(), 5);
         assert_eq!(SettingsTab::Camera.row_count(), 5);
-        assert_eq!(SettingsTab::System.row_count(), 10);
+        assert_eq!(SettingsTab::System.row_count(), 11);
     }
 
     #[test]

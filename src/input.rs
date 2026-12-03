@@ -1042,6 +1042,8 @@ pub struct MenuActions {
     pub recenter_imu: bool,
     pub bind_aux: bool,
     pub next_device: bool,
+    pub export: bool,
+    pub delete: bool,
     pub exit_app: bool,
 }
 
@@ -2286,7 +2288,18 @@ impl InputManager {
                 }
             }
             KEY_E => {
-                if pressed && !in_menu { self.kb_mode_toggle = true; }
+                if pressed {
+                    if in_menu {
+                        self.pending.export = true;
+                    } else {
+                        self.kb_mode_toggle = true;
+                    }
+                }
+            }
+            KEY_D => {
+                if pressed && in_menu {
+                    self.pending.delete = true;
+                }
             }
             KEY_T => {
                 if pressed && !in_menu { self.kb_turtle_toggle = true; }

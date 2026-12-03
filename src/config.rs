@@ -1015,6 +1015,8 @@ pub struct Config {
     pub bt_briefing_seen: bool,
     /// BT Auto-WiFi: pause the shared 2.4 GHz Wi-Fi radio while flying on a Bluetooth controller.
     pub bt_wifi_autopause: bool,
+    /// Auto DVR: record lightweight blackbox flight replays in the background during flight.
+    pub auto_dvr: bool,
     pub best_laps_ms: [u32; 4],
 }
 
@@ -1068,6 +1070,7 @@ impl Default for Config {
             hdmi_lcd_backlight: HdmiLcdBacklight::Dim,
             bt_briefing_seen: false,
             bt_wifi_autopause: true,
+            auto_dvr: true,
             best_laps_ms: [0; 4],
         }
     }
@@ -1376,6 +1379,7 @@ impl Config {
                 "hdmi_lcd_backlight" => cfg.hdmi_lcd_backlight = HdmiLcdBacklight::parse(v),
                 "bt_briefing_seen" => cfg.bt_briefing_seen = v == "1",
                 "bt_wifi_autopause" => cfg.bt_wifi_autopause = v == "1",
+                "auto_dvr" => cfg.auto_dvr = v == "1",
                 "best0" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[0] = ms; },
                 "best1" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[1] = ms; },
                 "best2" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[2] = ms; },
@@ -1518,7 +1522,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nbt_wifi_autopause={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1559,6 +1563,7 @@ impl Config {
             self.aux_turtle.serialize(),
             self.bt_briefing_seen as u8,
             self.bt_wifi_autopause as u8,
+            self.auto_dvr as u8,
             self.best_laps_ms[0],
             self.best_laps_ms[1],
             self.best_laps_ms[2],
@@ -1620,13 +1625,22 @@ mod tests {
     fn test_bt_wifi_autopause_default_and_roundtrip() {
         let mut cfg = Config::default();
         assert!(cfg.bt_wifi_autopause, "BT Auto-WiFi should default ON");
-        assert!(Config::parse_from_str(&cfg.serialize_to_string()).bt_wifi_autopause);
+        assert!(cfg.auto_dvr, "Auto DVR should default ON");
+        let parsed_default = Config::parse_from_str(&cfg.serialize_to_string());
+        assert!(parsed_default.bt_wifi_autopause);
+        assert!(parsed_default.auto_dvr);
         cfg.bt_wifi_autopause = false;
+        cfg.auto_dvr = false;
         let text = cfg.serialize_to_string();
         assert!(text.contains("bt_wifi_autopause=0"));
-        assert!(!Config::parse_from_str(&text).bt_wifi_autopause);
-        // Older config files without the key keep the default (ON)
-        assert!(Config::parse_from_str("quad=air75ii\n").bt_wifi_autopause);
+        assert!(text.contains("auto_dvr=0"));
+        let parsed = Config::parse_from_str(&text);
+        assert!(!parsed.bt_wifi_autopause);
+        assert!(!parsed.auto_dvr);
+        // Older config files without the keys keep the defaults (ON)
+        let legacy = Config::parse_from_str("quad=air75ii\n");
+        assert!(legacy.bt_wifi_autopause);
+        assert!(legacy.auto_dvr);
     }
 
     #[test]
