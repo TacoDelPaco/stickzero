@@ -856,6 +856,85 @@ impl GameMode {
     }
 }
 
+/// Competition AI bot difficulty (2 bots cloned from the player's selected drone in distinct colors).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BotDifficulty {
+    Off,
+    Easy,
+    Hard,
+}
+
+impl BotDifficulty {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Easy => "Easy (2)",
+            Self::Hard => "Hard (2)",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Easy,
+            Self::Easy => Self::Hard,
+            Self::Hard => Self::Off,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Off => Self::Hard,
+            Self::Easy => Self::Off,
+            Self::Hard => Self::Easy,
+        }
+    }
+
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Easy => "easy",
+            Self::Hard => "hard",
+        }
+    }
+
+    pub fn parse(v: &str) -> Self {
+        match v {
+            "easy" => Self::Easy,
+            "hard" => Self::Hard,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Default number of timed laps in Time Trial / Race mode (adjusted from 6 to 3).
+pub const DEFAULT_RACE_LAPS: u8 = 3;
+/// Selectable timed lap counts (0 = Endless).
+pub const RACE_LAP_OPTIONS: [u8; 7] = [1, 2, 3, 5, 6, 10, 0];
+
+pub fn next_race_laps(cur: u8) -> u8 {
+    let idx = RACE_LAP_OPTIONS.iter().position(|&v| v == cur).unwrap_or(2);
+    RACE_LAP_OPTIONS[(idx + 1) % RACE_LAP_OPTIONS.len()]
+}
+
+pub fn prev_race_laps(cur: u8) -> u8 {
+    let idx = RACE_LAP_OPTIONS.iter().position(|&v| v == cur).unwrap_or(2);
+    RACE_LAP_OPTIONS[(idx + RACE_LAP_OPTIONS.len() - 1) % RACE_LAP_OPTIONS.len()]
+}
+
+pub fn race_laps_label(laps: u8) -> String {
+    if laps == 0 {
+        "Endless".to_string()
+    } else if laps == 1 {
+        "1 Lap".to_string()
+    } else {
+        format!("{laps} Laps")
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StickMode {
     Mode2,
@@ -1153,6 +1232,10 @@ pub struct Config {
     pub debug_osd: bool,
     pub fov_deg: u8,
     pub game_mode: GameMode,
+    /// Timed race lap count (default 3; 0 = Endless).
+    pub race_laps: u8,
+    /// Competition AI bots toggle & difficulty (Off / Easy / Hard).
+    pub bot_difficulty: BotDifficulty,
     pub track_index: usize,
     pub stick_mode: StickMode,
     pub throttle_mode: ThrottleMode,
@@ -1218,6 +1301,8 @@ impl Default for Config {
             debug_osd: false,
             fov_deg: 90,
             game_mode: GameMode::Freestyle,
+            race_laps: DEFAULT_RACE_LAPS,
+            bot_difficulty: BotDifficulty::Off,
             track_index: 0,
             stick_mode: StickMode::Mode2,
             throttle_mode: ThrottleMode::RcFull,
@@ -1531,6 +1616,8 @@ impl Config {
                 "debug_osd" => cfg.debug_osd = v == "1",
                 "fov_deg" => if let Ok(f) = v.parse::<u8>() { cfg.fov_deg = FovPreset::nearest(f).deg(); },
                 "game_mode" => cfg.game_mode = if v == "race" { GameMode::Race } else { GameMode::Freestyle },
+                "race_laps" => if let Ok(n) = v.parse::<u8>() { cfg.race_laps = n.min(20); },
+                "bots" => cfg.bot_difficulty = BotDifficulty::parse(v),
                 "track" => if let Ok(i) = v.parse::<usize>() { cfg.track_index = i.min(3); },
                 "stick_mode" => cfg.stick_mode = if v == "mode1" { StickMode::Mode1 } else { StickMode::Mode2 },
                 "throttle_mode" => cfg.throttle_mode = if v == "pad" { ThrottleMode::GamepadCenter } else { ThrottleMode::RcFull },
@@ -1690,6 +1777,7 @@ impl Config {
             GameMode::Race => "race",
             GameMode::Freestyle => "freestyle",
         };
+        let bots = self.bot_difficulty.serialize();
         let sm = match self.stick_mode {
             StickMode::Mode2 => "mode2",
             StickMode::Mode1 => "mode1",
@@ -1700,7 +1788,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_craft_speed={}\nosd_warnings={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_craft_speed={}\nosd_warnings={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1735,6 +1823,7 @@ impl Config {
             self.osd_warnings as u8,
             self.debug_osd as u8,
             self.fov_deg,
+            self.race_laps,
             self.track_index,
             self.invert_pitch as u8,
             self.invert_throttle as u8,
@@ -1968,5 +2057,25 @@ mod tests {
         assert!(!parsed.osd_battery);
         assert!(!parsed.osd_craft_speed);
         assert!(!parsed.osd_warnings);
+    }
+
+    #[test]
+    fn test_race_laps_default_3_and_bot_difficulty_roundtrip() {
+        let def = Config::default();
+        assert_eq!(def.race_laps, 3, "Timed laps must default to 3");
+        assert_eq!(def.bot_difficulty, BotDifficulty::Off);
+        assert_eq!(next_race_laps(3), 5);
+        assert_eq!(prev_race_laps(3), 2);
+        assert_eq!(race_laps_label(3), "3 Laps");
+        assert_eq!(race_laps_label(0), "Endless");
+
+        for diff in [BotDifficulty::Off, BotDifficulty::Easy, BotDifficulty::Hard] {
+            let mut cfg = Config::default();
+            cfg.race_laps = 5;
+            cfg.bot_difficulty = diff;
+            let parsed = Config::parse_from_str(&cfg.serialize_to_string());
+            assert_eq!(parsed.race_laps, 5);
+            assert_eq!(parsed.bot_difficulty, diff);
+        }
     }
 }

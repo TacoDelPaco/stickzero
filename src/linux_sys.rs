@@ -149,6 +149,7 @@ pub const KEY_BACKSPACE: u16 = 14;
 pub const KEY_TAB: u16 = 15;
 pub const KEY_LEFTSHIFT: u16 = 42;
 pub const KEY_RIGHTSHIFT: u16 = 54;
+pub const KEY_FN: u16 = 0x1d0; // 464 — CardputerZero / laptop Fn modifier key
 
 // Gamepad / joystick buttons
 pub const BTN_SOUTH: u16 = 0x130; // A / Cross

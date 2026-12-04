@@ -1252,6 +1252,7 @@ pub struct InputManager {
     kb_mode_toggle: bool,
     kb_turtle_toggle: bool,
     kb_shift: bool,
+    kb_fn: bool,
     /// When true, disables onboard IMU flight so [I] toggles pure keyboard-only flight mode.
     imu_disabled: bool,
 
@@ -1289,6 +1290,7 @@ impl InputManager {
             kb_mode_toggle: false,
             kb_turtle_toggle: false,
             kb_shift: false,
+            kb_fn: false,
             imu_disabled: false,
             esc_down_at: None,
             esc_long_fired: false,
@@ -2209,6 +2211,9 @@ impl InputManager {
             KEY_LEFTSHIFT | KEY_RIGHTSHIFT => {
                 self.kb_shift = held;
             }
+            KEY_FN => {
+                self.kb_fn = held;
+            }
             KEY_ESC => {
                 if val == 1 {
                     self.esc_down_at = Some(Instant::now());
@@ -2322,16 +2327,16 @@ impl InputManager {
                 }
             }
             KEY_TAB => {
-                if pressed {
-                    if in_menu {
-                        if self.kb_shift {
+                if in_menu {
+                    if repeat {
+                        if self.kb_shift || self.kb_fn {
                             self.pending.tab_prev = true;
                         } else {
                             self.pending.tab_next = true;
                         }
-                    } else {
-                        self.kb_arm_toggle = true;
                     }
+                } else if pressed {
+                    self.kb_arm_toggle = true;
                 }
             }
             KEY_E => {
@@ -3066,7 +3071,7 @@ mod tests {
         assert!(!mgr.is_imu_disabled());
         assert_eq!(mgr.control_source(), FlightControlSource::ImuSimplified);
 
-        // Tab and Shift+Tab emit tab_next and tab_prev in menus
+        // Tab, Shift+Tab, and Fn+Tab emit tab_next and tab_prev in menus
         mgr.process_key_event(KEY_TAB, 1, true);
         let a1 = mgr.take_menu_actions();
         assert!(a1.tab_next && !a1.tab_prev);
@@ -3075,6 +3080,11 @@ mod tests {
         mgr.process_key_event(KEY_LEFTSHIFT, 0, true);
         let a2 = mgr.take_menu_actions();
         assert!(a2.tab_prev && !a2.tab_next);
+        mgr.process_key_event(KEY_FN, 1, true);
+        mgr.process_key_event(KEY_TAB, 1, true);
+        mgr.process_key_event(KEY_FN, 0, true);
+        let a3 = mgr.take_menu_actions();
+        assert!(a3.tab_prev && !a3.tab_next);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2,9 +2,11 @@
 //! per-pixel 16-bit perspective-correct Z-buffer, solid 3D racing gates,
 //! authentic Betaflight OSD + post-flight statistics, and CardputerZero 1.9" menus.
 
+use crate::bots::{BotDrone, BotSwarm};
 use crate::config::{
-    AuxBinding, AxisRates, BatteryPack, Config, DisplayOutput, FovPreset, GameMode,
-    HdmiLcdBacklight, RateAxisTab, RateField, StickOverlay, UiTheme, VisualTheme,
+    race_laps_label, AuxBinding, AxisRates, BatteryPack, Config, DisplayOutput, FovPreset,
+    GameMode, HdmiLcdBacklight, QuadClass, RateAxisTab, RateField, StickOverlay, UiTheme,
+    VisualTheme,
 };
 use crate::display::{SCREEN_H, SCREEN_W};
 use crate::font::{glyph, GLYPH_H, GLYPH_W};
@@ -110,7 +112,7 @@ impl SettingsTab {
 
     pub fn row_count(self) -> usize {
         match self {
-            Self::Flight => 4,
+            Self::Flight => 6,
             Self::Rates => 5,
             Self::Camera => 3,
             Self::Osd => 10,
@@ -2967,6 +2969,259 @@ impl Renderer {
         }
     }
 
+    /// Draw a solid 6-DOF oriented 3D box into the Z-buffer (used for AI bot drones).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_oriented_box(
+        &mut self,
+        center: Vec3,
+        ax_x: Vec3,
+        ax_y: Vec3,
+        ax_z: Vec3,
+        hx: f32,
+        hy: f32,
+        hz: f32,
+        cam_pos: Vec3,
+        cam_inv: Quat,
+        col_top: u16,
+        col_side: u16,
+        col_front: u16,
+        edge: u16,
+    ) {
+        let rel = cam_pos.sub(center);
+        let dx = rel.dot(ax_x);
+        let dy = rel.dot(ax_y);
+        let dz = rel.dot(ax_z);
+        let ux = ax_x.scale(hx);
+        let uy = ax_y.scale(hy);
+        let uz = ax_z.scale(hz);
+
+        if dz > hz {
+            let fc = center.add(uz);
+            self.draw_3d_quad_z(
+                [fc.sub(ux).sub(uy), fc.add(ux).sub(uy), fc.add(ux).add(uy), fc.sub(ux).add(uy)],
+                cam_pos, cam_inv, col_front, edge, false,
+            );
+        } else if dz < -hz {
+            let fc = center.sub(uz);
+            self.draw_3d_quad_z(
+                [fc.sub(ux).sub(uy), fc.add(ux).sub(uy), fc.add(ux).add(uy), fc.sub(ux).add(uy)],
+                cam_pos, cam_inv, col_front, edge, false,
+            );
+        }
+        if dy > hy {
+            let fc = center.add(uy);
+            self.draw_3d_quad_z(
+                [fc.sub(ux).sub(uz), fc.add(ux).sub(uz), fc.add(ux).add(uz), fc.sub(ux).add(uz)],
+                cam_pos, cam_inv, col_top, edge, false,
+            );
+        } else if dy < -hy {
+            let fc = center.sub(uy);
+            self.draw_3d_quad_z(
+                [fc.sub(ux).sub(uz), fc.add(ux).sub(uz), fc.add(ux).add(uz), fc.sub(ux).add(uz)],
+                cam_pos, cam_inv, col_side, edge, false,
+            );
+        }
+        if dx > hx {
+            let fc = center.add(ux);
+            self.draw_3d_quad_z(
+                [fc.sub(uz).sub(uy), fc.add(uz).sub(uy), fc.add(uz).add(uy), fc.sub(uz).add(uy)],
+                cam_pos, cam_inv, col_side, edge, false,
+            );
+        } else if dx < -hx {
+            let fc = center.sub(ux);
+            self.draw_3d_quad_z(
+                [fc.sub(uz).sub(uy), fc.add(uz).sub(uy), fc.add(uz).add(uy), fc.sub(uz).add(uy)],
+                cam_pos, cam_inv, col_side, edge, false,
+            );
+        }
+    }
+
+    /// Render a single AI bot drone cloned from the player's selected `QuadClass` in its distinct color.
+    fn draw_bot_drone(&mut self, bot: &BotDrone, quad_class: QuadClass, cam_pos: Vec3, cam_inv: Quat) {
+        if !bot.active {
+            return;
+        }
+        let tc = Self::world_to_cam(bot.pos, cam_pos, cam_inv);
+        if tc.z < 0.25 || tc.z > 135.0 {
+            return;
+        }
+
+        // Distinct high-contrast color palettes for Bot 1 (Cyan/Blue) vs Bot 2 (Orange/Gold)
+        let (col_body, col_arm, col_canopy, col_prop, col_led, col_edge) = if bot.color_idx == 0 {
+            (
+                rgb565(30, 225, 255),  // Cyan primary
+                rgb565(25, 115, 215),  // Electric blue arms/underside
+                rgb565(200, 248, 255), // Bright cyan canopy
+                rgb565(255, 85, 225),  // Magenta spinning props
+                rgb565(255, 60, 210),  // Rear LED
+                rgb565(12, 36, 56),    // Crisp outline
+            )
+        } else {
+            (
+                rgb565(255, 145, 25),  // Hot orange primary
+                rgb565(205, 70, 20),   // Deep amber arms/underside
+                rgb565(255, 232, 130), // Gold canopy
+                rgb565(120, 255, 70),  // Lime spinning props
+                rgb565(140, 255, 60),  // Rear LED
+                rgb565(56, 24, 10),    // Crisp outline
+            )
+        };
+
+        // Visual scale: slightly boosted for crisp visibility at 320x170 while preserving QuadClass proportions
+        let (arm_r, body_w, body_h, body_l, prop_r, ducted, tall_pack) = match quad_class {
+            QuadClass::Whoop65 => (0.20, 0.08, 0.055, 0.09, 0.10, true, false),
+            QuadClass::Air75II => (0.24, 0.09, 0.06, 0.10, 0.12, true, false),
+            QuadClass::Meteor75ProII => (0.26, 0.10, 0.065, 0.11, 0.13, true, false),
+            QuadClass::Toothpick3 => (0.31, 0.08, 0.055, 0.11, 0.14, false, false),
+            QuadClass::Freestyle5 => (0.42, 0.13, 0.075, 0.21, 0.19, false, true),
+            QuadClass::Racer5 => (0.40, 0.11, 0.06, 0.18, 0.18, false, false),
+        };
+
+        let (ax_x, ax_y, ax_z) = bot.rot.basis();
+
+        // 1. Center chassis + canopy (matches selected QuadClass silhouette)
+        self.draw_oriented_box(
+            bot.pos,
+            ax_x,
+            ax_y,
+            ax_z,
+            body_w,
+            body_h,
+            body_l,
+            cam_pos,
+            cam_inv,
+            col_canopy,
+            col_body,
+            col_arm,
+            col_edge,
+        );
+        if tall_pack {
+            // 5" Freestyle top-mounted LiPo pack & front action cam pod
+            let pack_c = bot.pos.add(ax_y.scale(body_h + 0.045));
+            self.draw_oriented_box(
+                pack_c,
+                ax_x,
+                ax_y,
+                ax_z,
+                body_w * 0.72,
+                0.045,
+                body_l * 0.72,
+                cam_pos,
+                cam_inv,
+                col_body,
+                col_arm,
+                col_canopy,
+                col_edge,
+            );
+        }
+
+        // 2. Bright rear LED beacon so bots pop cleanly when chasing them
+        let led_c = bot.pos.sub(ax_z.scale(body_l + 0.025));
+        self.draw_oriented_box(
+            led_c,
+            ax_x,
+            ax_y,
+            ax_z,
+            body_w * 0.65,
+            body_h * 0.45,
+            0.025,
+            cam_pos,
+            cam_inv,
+            col_led,
+            col_led,
+            col_led,
+            col_led,
+        );
+
+        // 3. Four X-frame motor arms + spinning prop blades (and colored ducts for tinywhoops!)
+        let corners: [(f32, f32); 4] = [(-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+        let (ps, pc) = bot.prop_phase.sin_cos();
+        let prop_ax1 = ax_x.scale(pc).add(ax_z.scale(ps));
+        let prop_ax2 = ax_x.scale(-ps).add(ax_z.scale(pc));
+
+        for &(sx, sz) in &corners {
+            let motor_off = ax_x.scale(sx * arm_r).add(ax_z.scale(sz * arm_r));
+            let motor_pos = bot.pos.add(motor_off);
+            let arm_mid = bot.pos.add(motor_off.scale(0.5));
+            let arm_dir = motor_off.normalized();
+            let arm_side = ax_y.cross(arm_dir).normalized();
+
+            // Thin carbon/colored X-arm strut
+            let arm_len = arm_r * 0.72;
+            let arm_w = if ducted { 0.025 } else { 0.032 };
+            let a0 = arm_mid.sub(arm_dir.scale(arm_len)).sub(arm_side.scale(arm_w));
+            let a1 = arm_mid.add(arm_dir.scale(arm_len)).sub(arm_side.scale(arm_w));
+            let a2 = arm_mid.add(arm_dir.scale(arm_len)).add(arm_side.scale(arm_w));
+            let a3 = arm_mid.sub(arm_dir.scale(arm_len)).add(arm_side.scale(arm_w));
+            self.draw_3d_quad_z([a0, a1, a2, a3], cam_pos, cam_inv, col_arm, col_edge, false);
+
+            // Ducted whoop prop guard ring
+            if ducted {
+                let dr = prop_r * 1.15;
+                let dh = 0.042;
+                let ring_top = motor_pos.add(ax_y.scale(dh));
+                let rx = ax_x.scale(dr);
+                let rz = ax_z.scale(dr);
+                self.draw_3d_quad_z(
+                    [
+                        ring_top.sub(rx).sub(rz),
+                        ring_top.add(rx).sub(rz),
+                        ring_top.add(rx).add(rz),
+                        ring_top.sub(rx).add(rz),
+                    ],
+                    cam_pos,
+                    cam_inv,
+                    col_body,
+                    col_edge,
+                    false,
+                );
+            }
+
+            // Spinning prop disc (rotating diamond quad)
+            let prop_c = motor_pos.add(ax_y.scale(if ducted { 0.048 } else { 0.038 }));
+            let p1 = prop_ax1.scale(prop_r);
+            let p2 = prop_ax2.scale(prop_r);
+            self.draw_3d_quad_z(
+                [prop_c.sub(p1), prop_c.add(p2), prop_c.add(p1), prop_c.sub(p2)],
+                cam_pos,
+                cam_inv,
+                col_prop,
+                col_canopy,
+                false,
+            );
+        }
+    }
+
+    /// Render all active AI bots in 3D + compact screen-space rival pips so they stay readable at distance.
+    fn render_bot_drones(&mut self, bots: &BotSwarm, cfg: &Config, cam_pos: Vec3, cam_inv: Quat) {
+        for b in &bots.bots {
+            self.draw_bot_drone(b, cfg.quad, cam_pos, cam_inv);
+        }
+        // Subtle screen-space rival tags (B1 / B2) so distant bots remain trackable on the 320x170 LCD
+        let s = self.ui_scale();
+        let w = self.w();
+        let h = self.h();
+        for b in &bots.bots {
+            if !b.active {
+                continue;
+            }
+            let tc = Self::world_to_cam(b.pos.add(Vec3::new(0.0, 0.55, 0.0)), cam_pos, cam_inv);
+            if tc.z > 0.6 && tc.z < 95.0 {
+                let p = self.project_sv(tc);
+                let sx = p.x as i32;
+                let sy = p.y as i32;
+                if sx >= 8 * s && sx < w - 16 * s && sy >= 12 * s && sy < h - 12 * s {
+                    let (tag, col) = if b.color_idx == 0 {
+                        ("B1", rgb565(60, 235, 255))
+                    } else {
+                        ("B2", rgb565(255, 165, 45))
+                    };
+                    self.draw_text(sx - 6 * s, sy - 9 * s, tag, col, s, true);
+                }
+            }
+        }
+    }
+
     /// Render the full 3D FPV scene with per-pixel Z-buffer + Betaflight OSD!
     pub fn render_flight(
         &mut self,
@@ -2976,6 +3231,21 @@ impl Renderer {
         sticks: StickInput,
         fps: u32,
         frame_ms: f32,
+    ) {
+        self.render_flight_with_bots(quad, cfg, track, sticks, fps, frame_ms, None);
+    }
+
+    /// Render the full 3D FPV scene + optional AI competition bots + Betaflight OSD!
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_flight_with_bots(
+        &mut self,
+        quad: &QuadState,
+        cfg: &Config,
+        track: &Track,
+        sticks: StickInput,
+        fps: u32,
+        frame_ms: f32,
+        bots: Option<&BotSwarm>,
     ) {
         let tilt = -(cfg.camera_tilt_deg as f32).to_radians();
         let cam_rot = quad.rot.mul(Quat::from_axis_angle(Vec3::RIGHT, tilt)).normalized();
@@ -2987,6 +3257,13 @@ impl Renderer {
             Some(quad.next_gate)
         };
         self.render_world_scene(cam_pos, cam_rot, cfg, track, active_gate);
+
+        // 4C. Render AI competition bots in 3D (Z-buffered against world structures & gates)
+        if let Some(swarm) = bots {
+            if swarm.is_active(cfg) {
+                self.render_bot_drones(swarm, cfg, cam_pos, cam_inv);
+            }
+        }
 
         // 5. Hit flash border
         if quad.hit_flash > 0.0 {
@@ -3056,7 +3333,7 @@ impl Renderer {
         }
 
         // 8. Authentic Betaflight OSD (drawn crisp over analog feed)
-        self.draw_osd(quad, cfg, track, sticks, fps, frame_ms);
+        self.draw_osd(quad, cfg, track, sticks, fps, frame_ms, bots);
     }
 
     /// Converts analog RF interference (`0.0..=1.0`) to a Betaflight-style VTX Link Quality
@@ -3622,6 +3899,7 @@ impl Renderer {
         self.draw_text(x + 15 * s, y, txt, tcol, s, true);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_osd(
         &mut self,
         quad: &QuadState,
@@ -3630,6 +3908,7 @@ impl Renderer {
         sticks: StickInput,
         fps: u32,
         frame_ms: f32,
+        bots: Option<&BotSwarm>,
     ) {
         let white = rgb565(255, 255, 255);
         let cyan = rgb565(120, 240, 255);
@@ -3674,9 +3953,19 @@ impl Renderer {
             };
             self.draw_text(4 * s, 3 * s, mode_str, mode_col, s, true);
             if cfg.game_mode == GameMode::Race {
-                let g_str = format!("G {}/{}", quad.next_gate + 1, track.gates.len());
+                let g_str = if cfg.race_laps > 0 {
+                    let cur_lap = quad.lap.min(cfg.race_laps as u32);
+                    format!("G {}/{} L{}/{}", quad.next_gate + 1, track.gates.len(), cur_lap, cfg.race_laps)
+                } else {
+                    format!("G {}/{} L{}", quad.next_gate + 1, track.gates.len(), quad.lap)
+                };
                 self.draw_text(4 * s, 13 * s, &g_str, yellow, s, true);
-                let s_str = format!("PTS {}", quad.score);
+                let s_str = if let Some(swarm) = bots.filter(|b| b.is_active(cfg)) {
+                    let rank = swarm.player_rank(quad, track);
+                    format!("PTS {} P{}/3", quad.score, rank)
+                } else {
+                    format!("PTS {}", quad.score)
+                };
                 self.draw_text(4 * s, 23 * s, &s_str, green, s, true);
             } else {
                 let s_str = format!("PTS {}", quad.score);
@@ -3697,7 +3986,7 @@ impl Renderer {
                     let bs = best as f32 / 1000.0;
                     let bm = (bs / 60.0) as u32;
                     let br = bs - (bm as f32) * 60.0;
-                    let b_str = format!("B {bm}:{br:05.2}");
+                    let b_str = format!("PB {bm}:{br:05.2}");
                     self.draw_text(cx - (b_str.len() as i32) * 3 * s, 13 * s, &b_str, green, s, true);
                 }
             } else {
@@ -4611,10 +4900,11 @@ impl Renderer {
 
                 let rec_s = if cfg.auto_dvr { "ON (0% FPS hit)" } else { "OFF (System)" };
                 let rec_col = if cfg.auto_dvr { ui.ok } else { ui.muted };
+                let exp_s = format!("{} (slow!)", export_format_badge());
                 let rows: [(&str, &str, u16); 4] = [
                     ("AUTO REC", rec_s, rec_col),
                     ("PLAYBACK", "60 FPS + Scrub", ui.title),
-                    ("EXPORT", export_format_badge(), ui.tag),
+                    ("EXPORT", &exp_s, ui.warn),
                     ("FOLDER", "~/StickZero-DVR/", ui.val),
                 ];
                 for (i, &(k, v, vc)) in rows.iter().enumerate() {
@@ -5197,29 +5487,48 @@ impl Renderer {
                 } else {
                     cfg.flight_mode.name().to_string()
                 };
-                let rows: [(&str, String, &str, bool); 4] = [
+                let rows: [(&str, String, &str, bool); 6] = [
                     ("Game Mode", cfg.game_mode.name().to_string(), "Race: timed gate laps | Freestyle: trick combos", false),
+                    ("Timed Laps", race_laps_label(cfg.race_laps), "Laps per Time Trial race (default 3)", false),
+                    ("AI Bots", cfg.bot_difficulty.name().to_string(), "2 drone clones: race track or random freestyle", false),
                     ("Flight Mode", flight_mode_val, if imu_mode { "Locked to IMU Mode ([I] in flight for KB)" } else { "ACRO: manual | HORIZ: level+flip | ANGLE: 45d cap" }, imu_mode),
                     ("Stick Mode", cfg.stick_mode.name().to_string(), "Mode 2: Thr left, Pit right | Mode 1: Thr right", false),
                     ("Throttle Mode", cfg.throttle_mode.name().to_string(), "RC Full: 0-100% stick | Gamepad: spring-centered", false),
                 ];
-                for (i, (k, v, _, locked)) in rows.iter().enumerate() {
-                    let y = 47 + (i as i32) * 18;
+                const VISIBLE: usize = 4;
+                let total = rows.len();
+                let start = if !focus_tabs && row >= VISIBLE {
+                    (row + 1 - VISIBLE).min(total - VISIBLE)
+                } else {
+                    0
+                };
+                for (slot, i) in (start..(start + VISIBLE).min(total)).enumerate() {
+                    let (k, ref v, _, locked) = rows[i];
+                    let y = 47 + (slot as i32) * 18;
                     let is_sel = !focus_tabs && i == row;
                     if is_sel {
-                        self.ui_fill_rect(10, y - 2, UI_W - 20, 15, ui.sel_bg);
-                        self.ui_draw_rect(10, y - 2, UI_W - 20, 15, ui.sel_border);
+                        self.ui_fill_rect(10, y - 2, UI_W - 24, 15, ui.sel_bg);
+                        self.ui_draw_rect(10, y - 2, UI_W - 24, 15, ui.sel_border);
                         self.ui_fill_rect(10, y - 2, 3, 15, ui.header_line);
                     }
-                    let kcol = if *locked { ui.muted } else if is_sel { ui.sel_label } else { ui.label };
-                    let vcol = if *locked { ui.muted } else if is_sel { ui.sel_val } else { ui.val };
+                    let kcol = if locked { ui.muted } else if is_sel { ui.sel_label } else { ui.label };
+                    let vcol = if locked { ui.muted } else if is_sel { ui.sel_val } else { ui.val };
                     self.ui_draw_text(18, y + 2, k, kcol, 1, false);
-                    let disp = if is_sel && !*locked { format!("< {v} >") } else { v.clone() };
+                    let disp = if is_sel && !locked { format!("< {v} >") } else { v.clone() };
                     self.ui_draw_text(132, y + 2, &disp, vcol, 1, false);
                 }
+                // Sleek 2px scrollbar thumb matching System & OSD tabs
+                let sb_x = UI_W - 11;
+                let sb_y = 46;
+                let sb_h = 74;
+                self.ui_fill_rect(sb_x, sb_y, 2, sb_h, ui.header_bg);
+                let thumb_h = ((sb_h * VISIBLE as i32) / total as i32).max(16);
+                let thumb_y = sb_y + ((sb_h - thumb_h) * start as i32) / (total - VISIBLE).max(1) as i32;
+                self.ui_fill_rect(sb_x, thumb_y, 2, thumb_h, ui.tag);
+
                 self.ui_draw_panel(6, 128, UI_W - 12, 24, ui.header_bg, ui.muted, 7);
                 let desc = if focus_tabs {
-                    "Flight modes, stick layout & throttle curve"
+                    "Game mode, timed laps, AI bots & stick layout"
                 } else {
                     rows[row.min(rows.len() - 1)].2
                 };
@@ -5608,13 +5917,13 @@ impl Renderer {
         let footer = if tab == SettingsTab::Rates && rate_edit.is_some() {
             "[0-9/Bksp] Edit | [Ent] Set | [Esc] Cancel"
         } else if focus_tabs {
-            "[Tab] Next Tab | [Ent] Edit | [Esc] Save"
+            "[Tab/Fn+Tab] Nav | [Ent] Edit | [Esc] Save"
         } else if tab == SettingsTab::Rates && row == 0 {
-            "[Tab] Axis | [Ent] Next | [Esc] Save"
+            "[Tab/Fn+Tab] Nav | [</> ] Axis | [Esc] Save"
         } else if tab == SettingsTab::Rates && row >= 2 {
-            "[Tab] Next Tab | [Ent/0-9] Type | [Esc] Save"
+            "[Tab/Fn+Tab] Nav | [0-9] Type | [Esc] Save"
         } else {
-            "[Tab] Next Tab | [Ent] Change | [Esc] Save"
+            "[Tab/Fn+Tab] Nav | [Ent] Edit | [Esc] Save"
         };
         self.draw_footer(footer, None, ui);
     }
@@ -6098,7 +6407,8 @@ impl Renderer {
             self.ui_draw_text(cx + 6, cy + 52, "exit to auto-save clips.", ui.title, 1, false);
             self.ui_draw_text(cx + 6, cy + 72, "Zero FPS impact in flight", ui.muted, 1, false);
             self.ui_draw_text(cx + 6, cy + 84, "(RAM blackbox ring buf).", ui.muted, 1, false);
-            self.ui_draw_text(cx + 6, cy + 104, "Export: ~/StickZero-DVR/", ui.val, 1, false);
+            self.ui_draw_text(cx + 6, cy + 93, "Export: ~/StickZero-DVR/", ui.val, 1, false);
+            self.ui_draw_text(cx + 6, cy + 104, "WARN: Exporting is slow!", ui.warn, 1, false);
             if let Some(note) = status_note {
                 self.ui_draw_text(cx + 6, cy + 116, note, ui.ok, 1, false);
             }
@@ -6174,16 +6484,17 @@ impl Renderer {
 
         if let Some(note) = status_note {
             let clipped: String = note.chars().take(26).collect();
-            self.ui_draw_text(cx + 6, cy + 96, &clipped, ui.ok, 1, false);
+            self.ui_draw_text(cx + 6, cy + 91, &clipped, ui.ok, 1, false);
         } else {
             let exp_hint = format!("[E] Export {}", export_button_label());
-            self.ui_draw_text(cx + 6, cy + 96, &exp_hint, ui.tag, 1, false);
+            self.ui_draw_text(cx + 6, cy + 91, &exp_hint, ui.tag, 1, false);
         }
+        self.ui_draw_text(cx + 6, cy + 100, "WARN: Exporting is slow!", ui.warn, 1, false);
 
         // Primary watch pill
-        self.ui_fill_rect(cx + 6, cy + 109, cw - 12, 14, blend_rgb565(ui.header_bg, ui.ok, 2));
-        self.ui_draw_rect(cx + 6, cy + 109, cw - 12, 14, ui.ok);
-        self.ui_draw_text(cx + 22, cy + 112, "[ENT] WATCH 60FPS", ui.title, 1, false);
+        self.ui_fill_rect(cx + 6, cy + 111, cw - 12, 13, blend_rgb565(ui.header_bg, ui.ok, 2));
+        self.ui_draw_rect(cx + 6, cy + 111, cw - 12, 13, ui.ok);
+        self.ui_draw_text(cx + 22, cy + 114, "[ENT] WATCH 60FPS", ui.title, 1, false);
 
         let footer = format!("[Ent] Watch | [E] {} | [D] Del | [Esc] Back", export_button_label());
         self.draw_footer(&footer, None, ui);
@@ -6292,15 +6603,16 @@ impl Renderer {
         self.ui_draw_rect(bx, by, bw, 11, ui.muted);
 
         let info = format!("Frame {done}/{total} -> ~/StickZero-DVR/");
-        self.ui_draw_text(mx + 12, my + 44, &info, ui.val, 1, false);
-        self.ui_draw_text(mx + 68, my + 58, "[Esc] Cancel Export", ui.muted, 1, false);
+        self.ui_draw_text(mx + 12, my + 42, &info, ui.val, 1, false);
+        self.ui_draw_text(mx + 22, my + 52, "Exporting is slow - please wait", ui.warn, 1, false);
+        self.ui_draw_text(mx + 56, my + 61, "[Esc] Cancel Export", ui.muted, 1, false);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, RenderStyle, UiTheme, VisualTheme};
+    use crate::config::{BotDifficulty, Config, RenderStyle, UiTheme, VisualTheme};
     use crate::input::InputManager;
     use crate::physics::QuadState;
     use crate::tracks::TRACKS;
@@ -6316,7 +6628,7 @@ mod tests {
             t = t.prev();
             assert_eq!(t, expected);
         }
-        assert_eq!(SettingsTab::Flight.row_count(), 4);
+        assert_eq!(SettingsTab::Flight.row_count(), 6);
         assert_eq!(SettingsTab::Rates.row_count(), 5);
         assert_eq!(SettingsTab::Camera.row_count(), 3);
         assert_eq!(SettingsTab::Osd.row_count(), 10);
@@ -6737,5 +7049,50 @@ mod tests {
             right_edge_z_hits > 100,
             "Wide-FOV object near right screen edge must remain rendered (not abruptly culled), z_hits={right_edge_z_hits}"
         );
+    }
+
+    #[test]
+    fn test_bot_drones_render_cloned_quad_classes_and_pb_osd() {
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.game_mode = GameMode::Race;
+        cfg.bot_difficulty = BotDifficulty::Hard;
+        cfg.analog_filter = false;
+        cfg.best_laps_ms[0] = 14_250;
+
+        let mut quad = QuadState::spawn(track, &cfg);
+        quad.armed = true;
+        quad.pos = Vec3::new(0.0, 2.0, 0.0);
+        quad.rot = Quat::IDENTITY;
+
+        let mut bots = BotSwarm::spawn(track, &cfg);
+        // Place both bots squarely in front of the camera
+        bots.bots[0].pos = Vec3::new(-1.0, 2.2, 5.0);
+        bots.bots[1].pos = Vec3::new(1.0, 2.2, 5.5);
+
+        for qc in [
+            QuadClass::Whoop65,
+            QuadClass::Air75II,
+            QuadClass::Meteor75ProII,
+            QuadClass::Toothpick3,
+            QuadClass::Freestyle5,
+            QuadClass::Racer5,
+        ] {
+            cfg.quad = qc;
+            let mut r_without = Renderer::with_size(320, 170);
+            let mut r_with = Renderer::with_size(320, 170);
+            r_without.render_flight_with_bots(&quad, &cfg, track, StickInput::default(), 60, 1.0, None);
+            r_with.render_flight_with_bots(&quad, &cfg, track, StickInput::default(), 60, 1.0, Some(&bots));
+            let diff_px = r_without
+                .fb
+                .iter()
+                .zip(r_with.fb.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(
+                diff_px > 40,
+                "Bot clones of {qc:?} should visibly render in 3D + OSD, diff_px={diff_px}"
+            );
+        }
     }
 }

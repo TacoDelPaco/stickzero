@@ -99,6 +99,8 @@ pub struct QuadState {
     pub lap_time: f32,
     pub last_lap_ms: u32,
     pub lap_started: bool,
+    pub race_finished: bool,
+    pub race_time: f32,
     pub gate_cooldowns: [f32; 16],
 
     // Freestyle trick state
@@ -161,6 +163,8 @@ impl QuadState {
             lap_time: 0.0,
             last_lap_ms: 0,
             lap_started: false,
+            race_finished: false,
+            race_time: 0.0,
             gate_cooldowns: [0.0; 16],
             score: 0,
             combo_text: "",
@@ -1657,6 +1661,9 @@ impl QuadState {
         }
         if self.lap_started && self.armed {
             self.lap_time += dt;
+            if !self.race_finished {
+                self.race_time += dt;
+            }
         }
         if !track.gates.is_empty() && self.armed {
             match cfg.game_mode {
@@ -1671,9 +1678,23 @@ impl QuadState {
                             let ms = (self.lap_time * 1000.0) as u32;
                             self.last_lap_ms = ms;
                             let ti = cfg.track_index.min(3);
-                            if ms > 1000 && (cfg.best_laps_ms[ti] == 0 || ms < cfg.best_laps_ms[ti]) {
+                            let is_pb = ms > 1000 && (cfg.best_laps_ms[ti] == 0 || ms < cfg.best_laps_ms[ti]);
+                            if is_pb {
                                 cfg.best_laps_ms[ti] = ms;
                                 cfg.save();
+                            }
+                            let finished_now = cfg.race_laps > 0
+                                && self.lap >= cfg.race_laps as u32
+                                && !self.race_finished;
+                            if finished_now {
+                                self.race_finished = true;
+                                self.combo_text = if is_pb {
+                                    "RACE FINISH! NEW PB!"
+                                } else {
+                                    "RACE FINISH! +500"
+                                };
+                                self.combo_timer = 2.6;
+                            } else if is_pb {
                                 self.combo_text = "NEW BEST LAP! +500";
                                 self.combo_timer = 2.0;
                             } else {

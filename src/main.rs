@@ -4,6 +4,7 @@
 //! and 320x170 ST7789v3 LCD over Linux fbdev, with USB-C & Bluetooth controller support.
 
 mod audio;
+mod bots;
 mod config;
 mod display;
 mod drm;
@@ -23,9 +24,11 @@ mod wayland;
 mod wifi;
 
 use audio::AudioEngine;
+use bots::BotSwarm;
 use config::{
-    AuxBinding, BatteryPack, Config, FlightMode, FovPreset, HdmiResolution, RateAxisTab, RateField,
-    RenderStyle, StickOverlay, ThrottleMode, UiTheme, VisualTheme,
+    next_race_laps, prev_race_laps, AuxBinding, BatteryPack, Config, FlightMode, FovPreset,
+    HdmiResolution, RateAxisTab, RateField, RenderStyle, StickOverlay, ThrottleMode, UiTheme,
+    VisualTheme,
 };
 use display::{DisplayManager, SCREEN_H, SCREEN_W};
 use dvr::{DvrRecorder, ReplayClip, ReplayEntry};
@@ -534,6 +537,7 @@ fn main() {
     let mut menu_time: f32 = 0.0;
     let mut quad = QuadState::spawn(&TRACKS[cfg.track_index], &cfg);
     quad.control_source = input.control_source();
+    let mut bots = BotSwarm::spawn(&TRACKS[cfg.track_index], &cfg);
 
     let target_frame = Duration::from_micros(16_667); // 60 Hz target
     let mut last_frame = Instant::now();
@@ -667,6 +671,7 @@ fn main() {
                         0 if act.select => {
                             quad = QuadState::spawn(&TRACKS[cfg.track_index], &cfg);
                             quad.control_source = input.control_source();
+                            bots.reset(&TRACKS[cfg.track_index], &cfg);
                             input.reset_kb_throttle();
                             if quad.control_source == FlightControlSource::ImuSimplified {
                                 input.recenter_imu();
@@ -1015,6 +1020,7 @@ fn main() {
                         dvr.autosave_async();
                         dvr.reset_flight();
                         quad.respawn_at_start(track, &cfg);
+                        bots.reset(track, &cfg);
                         input.reset_kb_throttle();
                         if quad.control_source == FlightControlSource::ImuSimplified {
                             input.recenter_imu();
@@ -1043,6 +1049,7 @@ fn main() {
                         quad.step(sticks, &mut cfg, track);
                         phys_accum -= PHYSICS_DT;
                     }
+                    bots.step(dt, track, &cfg, &quad);
                     // Zero-allocation 60 Hz Blackbox DVR snapshot (auto-saves asynchronously on disarm)
                     dvr.record_frame(&quad, &cfg, sticks);
                     renderer.set_dvr_status(dvr.is_recording(), dvr_entries.len());
@@ -1063,7 +1070,7 @@ fn main() {
                         low_batt,
                     );
                     let r0 = Instant::now();
-                    renderer.render_flight(&quad, &cfg, track, sticks, fps_display, last_render_ms);
+                    renderer.render_flight_with_bots(&quad, &cfg, track, sticks, fps_display, last_render_ms, Some(&bots));
                     last_render_ms = r0.elapsed().as_secs_f32() * 1000.0;
                 }
             }
@@ -1084,6 +1091,7 @@ fn main() {
                                 dvr.reset_flight();
                                 quad.respawn_at_start(track, &cfg);
                                 quad.control_source = input.control_source();
+                                bots.reset(track, &cfg);
                                 input.reset_kb_throttle();
                                 if quad.control_source == FlightControlSource::ImuSimplified {
                                     input.recenter_imu();
@@ -1136,7 +1144,7 @@ fn main() {
                         }
                     }
                 }
-                renderer.render_flight(&quad, &cfg, track, sticks, fps_display, last_render_ms);
+                renderer.render_flight_with_bots(&quad, &cfg, track, sticks, fps_display, last_render_ms, Some(&bots));
                 renderer.render_pause_menu(&cfg, &quad, pause_idx);
             }
             AppScreen::Settings => {
@@ -1172,19 +1180,15 @@ fn main() {
                     cfg.save();
                     screen = sub_return;
                 } else if act.tab_prev {
-                    if settings_tab == SettingsTab::Rates && !settings_focus_tabs && settings_row == 0 {
-                        rate_axis = rate_axis.prev();
-                    } else {
-                        settings_tab = settings_tab.prev();
-                        settings_row = 0;
-                    }
+                    let (nt, nr, nf) = step_settings_tab(settings_tab, settings_row, settings_focus_tabs, false);
+                    settings_tab = nt;
+                    settings_row = nr;
+                    settings_focus_tabs = nf;
                 } else if act.tab_next {
-                    if settings_tab == SettingsTab::Rates && !settings_focus_tabs && settings_row == 0 {
-                        rate_axis = rate_axis.next();
-                    } else {
-                        settings_tab = settings_tab.next();
-                        settings_row = 0;
-                    }
+                    let (nt, nr, nf) = step_settings_tab(settings_tab, settings_row, settings_focus_tabs, true);
+                    settings_tab = nt;
+                    settings_row = nr;
+                    settings_focus_tabs = nf;
                 } else if settings_focus_tabs {
                     if act.left {
                         settings_tab = settings_tab.prev();
@@ -1226,8 +1230,26 @@ fn main() {
                         let mut changed = true;
                         match (settings_tab, settings_row) {
                             // FLIGHT tab
-                            (SettingsTab::Flight, 0) => cfg.game_mode = cfg.game_mode.toggle(),
+                            (SettingsTab::Flight, 0) => {
+                                cfg.game_mode = cfg.game_mode.toggle();
+                                bots.reset(&TRACKS[cfg.track_index], &cfg);
+                            }
                             (SettingsTab::Flight, 1) => {
+                                cfg.race_laps = if act.left {
+                                    prev_race_laps(cfg.race_laps)
+                                } else {
+                                    next_race_laps(cfg.race_laps)
+                                };
+                            }
+                            (SettingsTab::Flight, 2) => {
+                                cfg.bot_difficulty = if act.left {
+                                    cfg.bot_difficulty.prev()
+                                } else {
+                                    cfg.bot_difficulty.next()
+                                };
+                                bots.reset(&TRACKS[cfg.track_index], &cfg);
+                            }
+                            (SettingsTab::Flight, 3) => {
                                 if !imu_mode {
                                     cfg.flight_mode = if act.left {
                                         cfg.flight_mode.prev()
@@ -1236,8 +1258,8 @@ fn main() {
                                     };
                                 }
                             }
-                            (SettingsTab::Flight, 2) => cfg.stick_mode = cfg.stick_mode.toggle(),
-                            (SettingsTab::Flight, 3) => cfg.throttle_mode = cfg.throttle_mode.toggle(),
+                            (SettingsTab::Flight, 4) => cfg.stick_mode = cfg.stick_mode.toggle(),
+                            (SettingsTab::Flight, 5) => cfg.throttle_mode = cfg.throttle_mode.toggle(),
 
                             // RATES tab (Row 0 = Axis Sub-Tabs, Row 1 = Preset, Rows 2..=4 = +-10 or Manual Type)
                             (SettingsTab::Rates, 0) => {
@@ -1557,4 +1579,61 @@ fn main() {
     dvr.flush_if_needed();
     wifi.restore_sync_on_exit();
     cfg.save();
+}
+
+/// Step through every Settings tab header and every menu item in sequence, looping around.
+/// `forward = true` (`Tab`) advances tab header -> row 0 -> ... -> last row -> next tab header;
+/// `forward = false` (`Fn+Tab` / `Shift+Tab`) traverses the exact reverse order.
+fn step_settings_tab(
+    tab: SettingsTab,
+    row: usize,
+    focus_tabs: bool,
+    forward: bool,
+) -> (SettingsTab, usize, bool) {
+    if forward {
+        if focus_tabs {
+            (tab, 0, false)
+        } else if row + 1 < tab.row_count() {
+            (tab, row + 1, false)
+        } else {
+            (tab.next(), 0, true)
+        }
+    } else if focus_tabs {
+        let prev = tab.prev();
+        (prev, prev.row_count().saturating_sub(1), false)
+    } else if row > 0 {
+        (tab, row - 1, false)
+    } else {
+        (tab, 0, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_tab_walks_all_tabs_and_items_and_loops() {
+        let total_stops: usize = SettingsTab::ALL.iter().map(|t| 1 + t.row_count()).sum();
+        let mut cur = (SettingsTab::Flight, 0usize, true);
+        let mut forward_path = Vec::with_capacity(total_stops);
+        for _ in 0..total_stops {
+            forward_path.push(cur);
+            cur = step_settings_tab(cur.0, cur.1, cur.2, true);
+        }
+        assert_eq!(cur, (SettingsTab::Flight, 0, true), "Tab must loop back to start");
+        // Verify every tab header and every row was visited exactly once
+        for t in SettingsTab::ALL {
+            assert!(forward_path.contains(&(t, 0, true)), "Missing header for {t:?}");
+            for r in 0..t.row_count() {
+                assert!(forward_path.contains(&(t, r, false)), "Missing row {r} for {t:?}");
+            }
+        }
+        // Reverse (Fn+Tab / Shift+Tab) must walk the exact mirror path back to start
+        let mut rev = (SettingsTab::Flight, 0usize, true);
+        for expected in forward_path.iter().rev() {
+            rev = step_settings_tab(rev.0, rev.1, rev.2, false);
+            assert_eq!(rev, *expected);
+        }
+    }
 }
