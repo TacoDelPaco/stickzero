@@ -18,7 +18,6 @@ mkdir -p \
     "$STAGE/DEBIAN" \
     "$STAGE/usr/lib/tmpfiles.d" \
     "$STAGE/usr/lib/udev/rules.d" \
-    "$STAGE/usr/share/polkit-1/rules.d" \
     "$STAGE/usr/share/APPLaunch/applications" \
     "$STAGE/usr/share/APPLaunch/bin" \
     "$STAGE/usr/share/APPLaunch/share/images" \
@@ -64,18 +63,6 @@ z /dev/rfkill 0664 root netdev -
 z /sys/class/rfkill/*/soft 0664 root netdev -
 EOF
 chmod 644 "$STAGE/usr/lib/tmpfiles.d/stickzero.conf"
-
-cat > "$STAGE/usr/share/polkit-1/rules.d/70-stickzero.rules" <<'EOF'
-// Allow StickZero (launched via APPLaunch user service) to toggle Wi-Fi in NetworkManager without interactive polkit prompts.
-polkit.addRule(function(action, subject) {
-    if ((action.id == "org.freedesktop.NetworkManager.enable-disable-wifi" ||
-         action.id == "org.freedesktop.NetworkManager.network-control") &&
-        (subject.isInGroup("netdev") || subject.isInGroup("sudo") || subject.isInGroup("input"))) {
-        return polkit.Result.YES;
-    }
-});
-EOF
-chmod 644 "$STAGE/usr/share/polkit-1/rules.d/70-stickzero.rules"
 
 cat > "$STAGE/usr/share/APPLaunch/applications/stickzero.desktop" <<'EOF'
 [Desktop Entry]
