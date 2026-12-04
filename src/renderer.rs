@@ -622,6 +622,16 @@ pub struct Renderer {
     dvr_clip_count: usize,
     /// Smoothed 5.8 GHz analog RF interference level (0.0 = crystal clear, 1.0 = total snow).
     analog_noise: f32,
+    /// Accumulated dwell factor (0.0..=1.0) while airborne inside a bad-signal area.
+    analog_bad_dwell: f32,
+    /// Slowly drifting random RF shimmer level used when resting on the ground.
+    analog_ground_jitter: f32,
+    /// Frames remaining before refreshing the on-ground random shimmer target.
+    analog_ground_hold: u8,
+    /// Last observed `quad.flight_time` for pause-safe, frame-rate-independent dwell updates.
+    analog_last_flight_time: Option<f32>,
+    /// Last observed quad position (prevents dwell advancement while paused).
+    analog_last_pos: Option<Vec3>,
     /// Monotonic frame counter driving rolling analog hum bars & H-sync jitter.
     analog_frame: u32,
     /// Reusable 1-row scratch buffer for zero-allocation analog H-sync tearing.
@@ -650,6 +660,11 @@ impl Renderer {
             dvr_rec_active: false,
             dvr_clip_count: 0,
             analog_noise: 0.0,
+            analog_bad_dwell: 0.0,
+            analog_ground_jitter: 0.0,
+            analog_ground_hold: 0,
+            analog_last_flight_time: None,
+            analog_last_pos: None,
             analog_frame: 0,
             row_scratch: vec![0u16; w],
         }
@@ -802,6 +817,11 @@ impl Renderer {
         self.trail_head = 0;
         self.trail_len = 0;
         self.analog_noise = 0.0;
+        self.analog_bad_dwell = 0.0;
+        self.analog_ground_jitter = 0.0;
+        self.analog_ground_hold = 0;
+        self.analog_last_flight_time = None;
+        self.analog_last_pos = None;
     }
 
     pub fn push_stick_trail(&mut self, lx: f32, ly: f32, rx: f32, ry: f32) {
@@ -2996,30 +3016,60 @@ impl Renderer {
         }
 
         // 7. Realistic 5.8GHz Analog FPV video feed (NTSC scanlines, vignette, multipath snow,
-        //    object occlusion breakup, low-altitude Fresnel fade, out-of-bounds rolling bars & tearing)
+        //    gentler flyable object occlusion, time-in-bad-signal dwell escalation, and slight
+        //    random interference when resting on the ground)
         if cfg.analog_filter {
-            let target_noise = Self::compute_analog_interference(quad, track);
-            let alpha = if target_noise > self.analog_noise { 0.38 } else { 0.16 };
-            self.analog_noise += (target_noise - self.analog_noise) * alpha;
-            if self.analog_noise < 0.004 && target_noise == 0.0 {
-                self.analog_noise = 0.0;
-            }
-            self.apply_analog_filter(self.analog_noise);
+            let sim_dt = match self.analog_last_flight_time {
+                Some(prev) => {
+                    let d = quad.flight_time - prev;
+                    if d < -0.01 {
+                        self.analog_bad_dwell = 0.0;
+                        0.0
+                    } else if d > 0.0001 {
+                        d.min(0.25)
+                    } else if let Some(prev_pos) = self.analog_last_pos {
+                        if !quad.on_ground && quad.pos.sub(prev_pos).len_sq() > 1e-6 {
+                            (1.0 / fps.max(15) as f32).min(0.1)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,
+            };
+            self.analog_last_flight_time = Some(quad.flight_time);
+            self.analog_last_pos = Some(quad.pos);
+            let noise = self.step_analog_interference(quad, track, sim_dt);
+            self.apply_analog_filter(noise);
         } else {
             self.analog_noise = 0.0;
+            self.analog_bad_dwell = 0.0;
+            self.analog_last_flight_time = None;
+            self.analog_last_pos = None;
         }
 
         // 8. Authentic Betaflight OSD (drawn crisp over analog feed)
         self.draw_osd(quad, cfg, track, sticks, fps, frame_ms);
     }
 
-    /// Computes realistic 5.8 GHz analog FPV RF interference in `0.0..=1.0` (zero allocations)
-    /// from the pilot ground station at the launch pad to the drone:
-    /// - Out-of-bounds / long-range distance attenuation
-    /// - Ray-AABB object occlusion weighted by material RF absorption (concrete/steel > wood > foliage/hay)
-    /// - Low-to-ground grazing Fresnel / multipath fade when far from the map center
-    /// - Instantaneous impact glitch spike
-    pub fn compute_analog_interference(quad: &QuadState, track: &Track) -> f32 {
+    /// Converts analog RF interference (`0.0..=1.0`) to a Betaflight-style VTX Link Quality
+    /// percentage (`0..=100`, where `100` is crystal-clear LOS and `0` is total signal loss).
+    #[inline]
+    pub fn vtx_link_quality(interference: f32) -> u8 {
+        ((1.0 - interference.clamp(0.0, 1.0)) * 100.0).round() as u8
+    }
+
+    /// Current smoothed VTX Link Quality percentage (`0..=100`) linked directly to analog interference.
+    #[inline]
+    pub fn current_vtx_lq(&self) -> u8 {
+        Self::vtx_link_quality(self.analog_noise)
+    }
+
+    /// Raw instantaneous 5.8 GHz RF attenuation components `(rf_loss, hit_loss, horiz_dist)`.
+    /// Object occlusion is tuned to stay noticeably snowy yet flyable on an initial pass.
+    fn compute_raw_rf_loss(quad: &QuadState, track: &Track) -> (f32, f32, f32) {
         let rx = Vec3::new(track.start_pos.x, 1.65, track.start_pos.z);
         let to_q = quad.pos.sub(rx);
         let horiz_dist = (to_q.x * to_q.x + to_q.z * to_q.z).sqrt();
@@ -3027,20 +3077,22 @@ impl Renderer {
 
         // 1. Out-of-bounds / range attenuation (playable track sits within ~78m of start pad)
         let oob_h = ((horiz_dist - 76.0) / 76.0).clamp(0.0, 1.0);
-        let oob_loss = 0.16 * oob_h + 0.78 * oob_h * oob_h;
-        let oob_alt = ((quad.pos.y - 50.0) / 48.0).clamp(0.0, 1.0) * 0.65;
+        let oob_loss = 0.16 * oob_h + 0.72 * oob_h * oob_h;
+        let oob_alt = ((quad.pos.y - 50.0) / 48.0).clamp(0.0, 1.0) * 0.58;
         let range_loss = oob_loss.max(oob_alt);
 
         // 2. Low-to-ground Fresnel zone & ground-bounce multipath when further from center
         let fresnel_loss = if horiz_dist > 26.0 && quad.pos.y < 3.6 {
             let far_f = ((horiz_dist - 26.0) / 60.0).clamp(0.0, 1.0);
             let low_f = ((3.6 - quad.pos.y) / 3.6).clamp(0.0, 1.0);
-            far_f * low_f * low_f * 0.56
+            far_f * low_f * low_f * 0.44
         } else {
             0.0
         };
 
-        // 3. Non-line-of-sight (NLOS) ray-AABB occlusion through solid structures
+        // 3. Non-line-of-sight (NLOS) ray-AABB occlusion through solid structures.
+        //    Tuned less intense initially so quick passes behind walls/towers remain flyable;
+        //    lingering in a bad-signal area progressively worsens interference via dwell.
         let mut occ_loss = 0.0_f32;
         if dist > 1.5 {
             let inv_x = if to_q.x.abs() > 1e-6 { 1.0 / to_q.x } else { f32::INFINITY };
@@ -3085,17 +3137,17 @@ impl Renderer {
                     let thick_m = seg_t * dist;
                     let add = match s.color {
                         StructureColor::Concrete | StructureColor::Steel => {
-                            0.28 + (thick_m * 0.065).min(0.36)
+                            0.14 + (thick_m * 0.025).min(0.16)
                         }
                         StructureColor::RedWhite | StructureColor::Wood | StructureColor::DarkWood => {
-                            0.16 + (thick_m * 0.040).min(0.24)
+                            0.08 + (thick_m * 0.016).min(0.10)
                         }
                         StructureColor::Foliage | StructureColor::Hay => {
-                            0.09 + (thick_m * 0.025).min(0.16)
+                            0.05 + (thick_m * 0.010).min(0.07)
                         }
                     };
-                    occ_loss = (occ_loss + add).min(0.86);
-                    if occ_loss >= 0.86 {
+                    occ_loss = (occ_loss + add).min(0.46);
+                    if occ_loss >= 0.46 {
                         break;
                     }
                 }
@@ -3104,12 +3156,121 @@ impl Renderer {
 
         // 4. Instantaneous VTX impact glitch burst
         let hit_loss = if quad.hit_flash > 0.0 {
-            0.42 * (quad.hit_flash / 0.25).min(1.0)
+            0.32 * (quad.hit_flash / 0.25).min(1.0)
         } else {
             0.0
         };
 
-        (range_loss + fresnel_loss + occ_loss + hit_loss).clamp(0.0, 1.0)
+        let rf_loss = (range_loss + fresnel_loss + occ_loss).clamp(0.0, 1.0);
+        (rf_loss, hit_loss, horiz_dist)
+    }
+
+    /// Computes instantaneous 5.8 GHz analog FPV RF interference baseline in `0.0..=1.0`
+    /// (zero allocations) from the pilot ground station at the launch pad to the drone:
+    /// - Out-of-bounds / long-range distance attenuation
+    /// - Flyable ray-AABB object occlusion weighted by material RF absorption
+    /// - Low-to-ground grazing Fresnel / multipath fade when airborne far from center
+    /// - Mild capped floor when resting on the ground (live random shimmer added per frame)
+    /// - Instantaneous impact glitch spike
+    #[allow(dead_code)]
+    pub fn compute_analog_interference(quad: &QuadState, track: &Track) -> f32 {
+        let (rf_loss, hit_loss, horiz_dist) = Self::compute_raw_rf_loss(quad, track);
+        if quad.on_ground {
+            let base = if rf_loss > 0.10 {
+                0.11
+            } else if horiz_dist > 10.0 || rf_loss > 0.03 {
+                0.06
+            } else {
+                0.02
+            };
+            (base + hit_loss * 0.45).clamp(0.0, 0.28)
+        } else {
+            (rf_loss + hit_loss).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Advances stateful 5.8 GHz analog RF interference (zero allocations):
+    /// - Airborne in a bad-signal area (`rf_loss > 0.10`): interference progressively worsens
+    ///   the longer the drone remains there, and recovers cleanly once back in clear LOS.
+    /// - On the ground (`quad.on_ground`): bad-signal dwell does not accumulate; instead the
+    ///   video shows realistic slight random analog shimmer so grounded recovery stays readable.
+    pub fn step_analog_interference(&mut self, quad: &QuadState, track: &Track, dt: f32) -> f32 {
+        const BAD_SIGNAL_THRESH: f32 = 0.10;
+        let (rf_loss, hit_loss, horiz_dist) = Self::compute_raw_rf_loss(quad, track);
+        let dt = dt.clamp(0.0, 0.25);
+
+        // Advance fast zero-alloc xorshift32 for organic RF shimmer
+        let mut s = self.rng_state;
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        self.rng_state = s;
+
+        let target_noise = if quad.on_ground {
+            // Never escalate interference while grounded; quickly bleed off any airborne dwell
+            let ground_dt = if dt > 0.0 { dt } else { 1.0 / 60.0 };
+            self.analog_bad_dwell = (self.analog_bad_dwell - ground_dt * 1.4).max(0.0);
+
+            if self.analog_ground_hold == 0 {
+                let u01 = ((s >> 8) & 0xFF) as f32 / 255.0;
+                let burst = if ((s >> 16) & 7) == 0 { 0.045 } else { 0.0 };
+                self.analog_ground_jitter = if rf_loss > BAD_SIGNAL_THRESH {
+                    // Grounded behind an object or far out: slight random analog shimmer (0.065..0.225)
+                    0.065 + u01 * 0.115 + burst
+                } else if horiz_dist > 10.0 || rf_loss > 0.03 {
+                    // Grounded out on the field: subtle ground-multipath shimmer (0.035..0.13)
+                    0.035 + u01 * 0.075 + burst * 0.5
+                } else {
+                    // On the launch pad near the pilot: faint realistic idle VTX grain (0.008..0.040)
+                    0.008 + u01 * 0.032
+                };
+                self.analog_ground_hold = 6 + (s & 7) as u8;
+            } else {
+                self.analog_ground_hold -= 1;
+            }
+
+            let micro = ((((s >> 20) & 0x1F) as f32 / 31.0) - 0.5) * 0.016;
+            (self.analog_ground_jitter + micro + hit_loss * 0.45).clamp(0.0, 0.28)
+        } else {
+            self.analog_ground_hold = 0;
+
+            if rf_loss > BAD_SIGNAL_THRESH {
+                let severity = ((rf_loss - BAD_SIGNAL_THRESH) / 0.28).clamp(0.30, 1.50);
+                self.analog_bad_dwell = (self.analog_bad_dwell + dt * 0.14 * severity).clamp(0.0, 1.0);
+            } else {
+                self.analog_bad_dwell = (self.analog_bad_dwell - dt * 0.80).max(0.0);
+            }
+
+            let dwell_scale = if rf_loss > BAD_SIGNAL_THRESH {
+                (0.22 + 0.65 * rf_loss).min(0.62)
+            } else {
+                // Brief subtle receiver re-lock shimmer as you pop back into clear LOS
+                0.12
+            };
+            let dwell_loss = self.analog_bad_dwell * dwell_scale;
+
+            // Subtle organic multipath flutter when airborne in degraded signal
+            let air_flutter = if rf_loss > 0.04 {
+                ((((s >> 12) & 0x3F) as f32 / 63.0) - 0.5) * 0.028 * (rf_loss + dwell_loss).min(1.0)
+            } else {
+                0.0
+            };
+
+            (rf_loss + dwell_loss + hit_loss + air_flutter).clamp(0.0, 1.0)
+        };
+
+        let alpha = if quad.on_ground {
+            0.20
+        } else if target_noise > self.analog_noise {
+            0.32
+        } else {
+            0.18
+        };
+        self.analog_noise += (target_noise - self.analog_noise) * alpha;
+        if self.analog_noise < 0.004 && target_noise == 0.0 {
+            self.analog_noise = 0.0;
+        }
+        self.analog_noise
     }
 
     #[inline(always)]
@@ -3178,13 +3339,14 @@ impl Renderer {
             }
         }
 
-        let desat_alpha: u16 = if noise_lvl > 64 {
-            (((noise_lvl - 64) * 8) / 191).min(8) as u16
+        // Progressive color bleed -> B&W as interference climbs above initial flyable occlusion
+        let desat_alpha: u16 = if noise_lvl > 82 {
+            (((noise_lvl - 82) * 8) / 173).min(8) as u16
         } else {
             0
         };
-        let max_tear = if noise_lvl > 44 {
-            (((noise_lvl - 44) as usize * scale) / 24).clamp(1, 14 * scale)
+        let max_tear = if noise_lvl > 66 {
+            (((noise_lvl - 66) as usize * scale) / 22).clamp(1, 12 * scale)
         } else {
             0
         };
@@ -3200,8 +3362,8 @@ impl Renderer {
             let yi = y as i32;
             let d1 = (yi - bar1_y).abs().min(sh as i32 - (yi - bar1_y).abs());
             let d2 = (yi - bar2_y).abs().min(sh as i32 - (yi - bar2_y).abs());
-            let in_bar = (noise_lvl > 34 && d1 < bar_h as i32)
-                || (noise_lvl > 105 && d2 < (bar_h as i32 / 2).max(4));
+            let in_bar = (noise_lvl > 52 && d1 < bar_h as i32)
+                || (noise_lvl > 125 && d2 < (bar_h as i32 / 2).max(4));
 
             // Sporadic horizontal H-sync tearing across thin scanline bands
             if max_tear > 0 {
@@ -3209,7 +3371,8 @@ impl Renderer {
                     s ^= s << 13;
                     s ^= s >> 17;
                     s ^= s << 5;
-                    let tear_thresh = if in_bar { noise_lvl * 2 } else { noise_lvl };
+                    let tear_base = if noise_lvl < 120 { (noise_lvl * 3) >> 2 } else { noise_lvl };
+                    let tear_thresh = if in_bar { tear_base * 2 } else { tear_base };
                     if (s & 0x3FF) < tear_thresh {
                         let mag = ((s >> 10) as usize % max_tear) + 1;
                         active_tear = if (s & 0x400) != 0 { mag as i32 } else { -(mag as i32) };
@@ -3231,7 +3394,7 @@ impl Renderer {
 
             // Per-scanline multipath streak trigger probability (out of 1024)
             let base_prob = (noise_lvl * noise_lvl) >> 7; // 0..508
-            let streak_prob = (base_prob + if in_bar { noise_lvl + 40 } else { 0 }).min(820);
+            let streak_prob = (base_prob + if in_bar { ((noise_lvl * 3) >> 2) + 18 } else { 0 }).min(820);
             let max_streak = (2 + (noise_lvl as usize >> 5)) * scale;
             let mut streak_rem: usize = 0;
             let mut streak_col: u16 = 0;
@@ -3278,7 +3441,7 @@ impl Renderer {
                         };
                         streak_col = rgb565(shade, shade, shade);
                         streak_rem = ((s >> 16) as usize % max_streak.max(1)) + 1;
-                        streak_solid = noise_lvl > 115 || in_bar || (s & 0x800) != 0;
+                        streak_solid = noise_lvl > 130 || (in_bar && noise_lvl > 100) || (s & 0x800) != 0;
                         c = if streak_solid {
                             streak_col
                         } else {
@@ -3328,6 +3491,74 @@ impl Renderer {
         }
     }
 
+    #[inline]
+    fn osd_vtx_y(h: i32, s: i32, stick_visible: bool, batt_on: bool) -> i32 {
+        let batt_y = if stick_visible { h - 41 * s } else { h - 11 * s };
+        if batt_on {
+            batt_y - 10 * s
+        } else {
+            batt_y
+        }
+    }
+
+    /// Draws Betaflight-style VTX Link Quality signal bars + percentage (`VTX 100%`)
+    /// directly linked to the live 5.8 GHz analog interference level (zero heap allocations).
+    fn draw_vtx_signal_osd(&mut self, x: i32, y: i32, vtx_lq: u8, s: i32) {
+        let green = rgb565(85, 255, 120);
+        let yellow = rgb565(255, 225, 65);
+        let orange = rgb565(255, 150, 45);
+        let red = rgb565(255, 70, 70);
+        let dim = rgb565(62, 72, 86);
+        let black = rgb565(0, 0, 0);
+
+        let lit_bars: usize = if vtx_lq >= 75 {
+            4
+        } else if vtx_lq >= 50 {
+            3
+        } else if vtx_lq >= 28 {
+            2
+        } else if vtx_lq >= 10 {
+            1
+        } else {
+            0
+        };
+        let col = if vtx_lq >= 75 {
+            green
+        } else if vtx_lq >= 50 {
+            yellow
+        } else if vtx_lq >= 28 {
+            orange
+        } else {
+            red
+        };
+        let critical_blink_off = vtx_lq < 20 && ((self.analog_frame / 10) & 1) == 1;
+
+        // 4 ascending signal-strength bars (11*s wide, 7*s tall) with crisp 1*s outline
+        const BAR_H: [i32; 4] = [2, 4, 5, 7];
+        for (i, &bh) in BAR_H.iter().enumerate() {
+            let bx = x + (i as i32) * 3 * s;
+            let by = y + (7 - bh) * s;
+            self.fill_rect(bx - s, by - s, 4 * s, (bh + 2) * s, black);
+        }
+        for (i, &bh) in BAR_H.iter().enumerate() {
+            let bx = x + (i as i32) * 3 * s;
+            let by = y + (7 - bh) * s;
+            let bcol = if i < lit_bars && !critical_blink_off { col } else { dim };
+            self.fill_rect(bx, by, 2 * s, bh * s, bcol);
+        }
+
+        // Stack-formatted "VTX 100%" / "VTX  84%" readout (zero heap allocation per frame)
+        let mut buf = *b"VTX 100%";
+        if vtx_lq < 100 {
+            buf[4] = b' ';
+            buf[5] = if vtx_lq >= 10 { b'0' + (vtx_lq / 10) } else { b' ' };
+            buf[6] = b'0' + (vtx_lq % 10);
+        }
+        let txt = std::str::from_utf8(&buf).unwrap_or("VTX ---%");
+        let tcol = if critical_blink_off { rgb565(175, 45, 45) } else { col };
+        self.draw_text(x + 15 * s, y, txt, tcol, s, true);
+    }
+
     fn draw_osd(
         &mut self,
         quad: &QuadState,
@@ -3343,6 +3574,7 @@ impl Renderer {
         let green = rgb565(85, 255, 120);
         let red = rgb565(255, 70, 70);
         let batt_on = cfg.battery_pack != BatteryPack::Off;
+        let vtx_lq = self.current_vtx_lq();
 
         let w = self.w();
         let h = self.h();
@@ -3417,8 +3649,12 @@ impl Renderer {
             self.draw_text(w - pw - 4 * s, 23 * s, &perf_str, rgb565(180, 195, 210), s, true);
         }
 
-        // Bottom-left: Betaflight Cell Voltage
+        // Bottom-left: VTX Link Quality signal (linked to analog interference) + Betaflight Cell Voltage
         let batt_y = if cfg.stick_overlay.is_visible() { h - 41 * s } else { h - 11 * s };
+        if cfg.analog_filter {
+            let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_on);
+            self.draw_vtx_signal_osd(4 * s, vtx_y, vtx_lq, s);
+        }
         if batt_on {
             let v_col = if quad.cell_voltage < 3.38 {
                 red
@@ -3499,9 +3735,9 @@ impl Renderer {
                 "TURTLE: ROLL TO FLIP"
             };
             self.draw_text(cx - (prompt.len() as i32) * 3 * s, 32 * s, prompt, red, s, true);
-        } else if cfg.analog_filter && self.analog_noise > 0.62 {
-            let warn = if self.analog_noise > 0.82 { "SIGNAL LOSS" } else { "VTX LOW" };
-            let wcol = if self.analog_noise > 0.82 { red } else { yellow };
+        } else if cfg.analog_filter && vtx_lq <= 40 {
+            let warn = if vtx_lq <= 18 { "SIGNAL LOSS" } else { "VTX LOW" };
+            let wcol = if vtx_lq <= 18 { red } else { yellow };
             if (self.analog_frame / 12) & 1 == 0 {
                 self.draw_text(cx - (warn.len() as i32) * 3 * s, 32 * s, warn, wcol, s, true);
             }
@@ -6129,17 +6365,105 @@ mod tests {
         let mut q = QuadState::spawn(dive, &cfg);
         q.on_ground = false;
 
-        // 1. Clear line-of-sight near center: near-zero interference
+        // 1. Clear line-of-sight near center: near-zero interference & ~100% VTX LQ
         q.pos = Vec3::new(0.0, 5.0, 12.0);
         let clear = Renderer::compute_analog_interference(&q, dive);
         assert!(clear < 0.02, "clear LOS near start pad should have minimal static, got {clear:.3}");
+        assert!(Renderer::vtx_link_quality(clear) >= 98);
 
-        // 2. Behind 26m concrete Dive Tower (x=-3..3, z=44..50): strong NLOS attenuation
+        // 2. Initial pass behind 26m concrete Dive Tower (x=-3..3, z=44..50):
+        //    noticeable NLOS attenuation yet less intense & still flyable (< 0.42)
         q.pos = Vec3::new(0.0, 5.0, 56.0);
         let occluded = Renderer::compute_analog_interference(&q, dive);
-        assert!(occluded > 0.45, "behind concrete tower should cause strong analog static, got {occluded:.3}");
+        assert!(
+            occluded > 0.22 && occluded < 0.42,
+            "initial pass behind concrete tower should be moderate & flyable, got {occluded:.3}"
+        );
 
-        // 3. Low to the ground far from center (Fresnel multipath fade) vs high at same distance
+        // 3. Lingering airborne behind the tower makes interference progressively worse & lowers VTX LQ
+        let mut r = Renderer::with_size(320, 170);
+        let mut early = 0.0_f32;
+        for i in 0..18 {
+            early = r.step_analog_interference(&q, dive, 1.0 / 60.0);
+            if i == 17 {
+                assert!(early < 0.40, "brief 0.3s pass behind tower should stay flyable, got {early:.3}");
+            }
+        }
+        let early_lq = r.current_vtx_lq();
+        let mut mid = 0.0_f32;
+        for _ in 0..240 {
+            mid = r.step_analog_interference(&q, dive, 1.0 / 60.0);
+        }
+        let mut late = 0.0_f32;
+        for _ in 0..360 {
+            late = r.step_analog_interference(&q, dive, 1.0 / 60.0);
+        }
+        let late_lq = r.current_vtx_lq();
+        assert!(
+            mid > early + 0.08 && late > mid + 0.08 && late > 0.58,
+            "staying behind tower must worsen interference over time: early={early:.3}, mid={mid:.3}, late={late:.3}"
+        );
+        assert!(
+            late_lq + 20 < early_lq,
+            "VTX LQ must drop as interference worsens: early={early_lq}%, late={late_lq}%"
+        );
+
+        // 4. Returning to clear LOS recovers dwell & restores crisp VTX LQ
+        q.pos = Vec3::new(0.0, 5.0, 12.0);
+        for _ in 0..120 {
+            r.step_analog_interference(&q, dive, 1.0 / 60.0);
+        }
+        assert!(
+            r.current_vtx_lq() >= 98,
+            "returning to clear LOS must restore VTX LQ, got {}%",
+            r.current_vtx_lq()
+        );
+
+        // 5. On the ground behind the concrete tower: NEVER worsens over time;
+        //    stays slight, realistic, randomly fluctuating interference
+        q.pos = Vec3::new(0.0, 0.05, 56.0);
+        q.on_ground = true;
+        r.reset_stick_trail();
+        let mut min_g = 1.0_f32;
+        let mut max_g = 0.0_f32;
+        let mut last_g = 0.0_f32;
+        for _ in 0..600 {
+            let g = r.step_analog_interference(&q, dive, 1.0 / 60.0);
+            min_g = min_g.min(g);
+            max_g = max_g.max(g);
+            last_g = g;
+        }
+        assert!(
+            max_g < 0.28 && last_g < 0.28,
+            "on-ground behind tower must stay slight interference (never escalate), max={max_g:.3}, last={last_g:.3}"
+        );
+        assert!(
+            max_g - min_g > 0.015,
+            "on-ground interference should vary slightly at random, range={min_g:.3}..{max_g:.3}"
+        );
+        assert!(
+            r.current_vtx_lq() >= 72,
+            "on-ground VTX LQ should stay readable, got {}%",
+            r.current_vtx_lq()
+        );
+
+        // 6. Pause-safety: calling render_flight repeatedly with unchanged flight_time & pos
+        //    must NOT advance bad-signal dwell
+        q.pos = Vec3::new(0.0, 5.0, 56.0);
+        q.on_ground = false;
+        q.flight_time = 10.0;
+        r.reset_stick_trail();
+        r.render_flight(&q, &cfg, dive, StickInput::default(), 60, 0.5);
+        let dwell_before = r.analog_bad_dwell;
+        for _ in 0..120 {
+            r.render_flight(&q, &cfg, dive, StickInput::default(), 60, 0.5);
+        }
+        assert_eq!(
+            r.analog_bad_dwell, dwell_before,
+            "bad-signal dwell must not advance while paused"
+        );
+
+        // 7. Low to the ground far from center (Fresnel multipath fade) vs high at same distance
         q.pos = Vec3::new(62.0, 0.45, 0.0);
         let low_far = Renderer::compute_analog_interference(&q, dive);
         q.pos = Vec3::new(62.0, 8.0, 0.0);
@@ -6149,20 +6473,33 @@ mod tests {
             "low-to-ground far from center ({low_far:.3}) must add Fresnel multipath over high ({high_far:.3})"
         );
 
-        // 4. Out-of-bounds far past level edge: heavy RF breakup
+        // 8. Out-of-bounds far past level edge: heavy RF breakup
         q.pos = Vec3::new(145.0, 12.0, 0.0);
         let oob = Renderer::compute_analog_interference(&q, dive);
         assert!(oob > 0.70, "out-of-bounds should cause heavy analog breakup, got {oob:.3}");
 
-        // 5. Render across interference levels (verifies zero panics at 320x170 and 640x360)
-        let mut r = Renderer::with_size(320, 170);
-        for level in [0.0_f32, 0.25, 0.55, 0.90] {
-            r.apply_analog_filter(level);
+        // 9. VTX OSD placement strictly clears battery voltage & stick overlay across all scales
+        for (h, s) in [(170, 1), (360, 2), (540, 3)] {
+            for stick_vis in [true, false] {
+                let batt_y = if stick_vis { h - 41 * s } else { h - 11 * s };
+                let vtx_y = Renderer::osd_vtx_y(h, s, stick_vis, true);
+                assert!(
+                    vtx_y + 8 * s < batt_y,
+                    "VTX OSD (y={vtx_y}) must sit strictly above battery voltage (y={batt_y}) at scale {s}"
+                );
+                assert_eq!(Renderer::osd_vtx_y(h, s, stick_vis, false), batt_y);
+            }
         }
 
-        // 6. Wide-FOV (173d) frustum culling must NOT drop a structure visible near the right edge
-        //    Dive Tower core sits at x=-3..3, y=0..26, z=44..50. Place camera at x=-20, y=5, z=36
-        //    so rel.x = +20, rel.z = +11 -> |x|/z = 1.82 > old hardcoded 1.55, yet squarely in 173d FOV!
+        // 10. Render across interference levels & VTX OSD bar states (zero panics)
+        for level in [0.0_f32, 0.15, 0.30, 0.55, 0.90] {
+            r.apply_analog_filter(level);
+            r.draw_vtx_signal_osd(4, Renderer::osd_vtx_y(170, 1, true, true), Renderer::vtx_link_quality(level), 1);
+        }
+
+        // 11. Wide-FOV (173d) frustum culling must NOT drop a structure visible near the right edge
+        //     Dive Tower core sits at x=-3..3, y=0..26, z=44..50. Place camera at x=-20, y=5, z=36
+        //     so rel.x = +20, rel.z = +11 -> |x|/z = 1.82 > old hardcoded 1.55, yet squarely in 173d FOV!
         cfg.analog_filter = false;
         cfg.fov_deg = FovPreset::Air16x9_173.deg();
         cfg.render_style = RenderStyle::CelShaded;
