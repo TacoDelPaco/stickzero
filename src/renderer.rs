@@ -67,14 +67,16 @@ pub enum SettingsTab {
     Flight,
     Rates,
     Camera,
+    Osd,
     System,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 4] = [
+    pub const ALL: [SettingsTab; 5] = [
         SettingsTab::Flight,
         SettingsTab::Rates,
         SettingsTab::Camera,
+        SettingsTab::Osd,
         SettingsTab::System,
     ];
 
@@ -83,7 +85,8 @@ impl SettingsTab {
             Self::Flight => 0,
             Self::Rates => 1,
             Self::Camera => 2,
-            Self::System => 3,
+            Self::Osd => 3,
+            Self::System => 4,
         }
     }
 
@@ -92,6 +95,7 @@ impl SettingsTab {
             Self::Flight => "FLIGHT",
             Self::Rates => "RATES",
             Self::Camera => "CAMERA",
+            Self::Osd => "OSD",
             Self::System => "SYSTEM",
         }
     }
@@ -108,7 +112,8 @@ impl SettingsTab {
         match self {
             Self::Flight => 4,
             Self::Rates => 5,
-            Self::Camera => 5,
+            Self::Camera => 3,
+            Self::Osd => 10,
             Self::System => 11,
         }
     }
@@ -3646,58 +3651,71 @@ impl Renderer {
             return;
         }
 
+        if !cfg.osd_enabled {
+            return;
+        }
+
         // Betaflight crosshair
-        self.fill_rect(cx - 5 * s, cy, 4 * s, s, white);
-        self.fill_rect(cx + 2 * s, cy, 4 * s, s, white);
-        self.fill_rect(cx, cy - 3 * s, s, 2 * s, white);
+        if cfg.osd_crosshair {
+            self.fill_rect(cx - 5 * s, cy, 4 * s, s, white);
+            self.fill_rect(cx + 2 * s, cy, 4 * s, s, white);
+            self.fill_rect(cx, cy - 3 * s, s, 2 * s, white);
+        }
 
         // Top-left: Mode (IMU MODE / ACRO / HORIZON / ANGLE / TURTLE) + Gate / Points
         let imu_mode = quad.control_source == FlightControlSource::ImuSimplified;
-        let (mode_str, mode_col) = if quad.turtle_mode {
-            ("TURTLE", yellow)
-        } else if imu_mode {
-            ("IMU MODE", cyan)
-        } else {
-            (cfg.flight_mode.name(), white)
-        };
-        self.draw_text(4 * s, 3 * s, mode_str, mode_col, s, true);
-        if cfg.game_mode == GameMode::Race {
-            let g_str = format!("G {}/{}", quad.next_gate + 1, track.gates.len());
-            self.draw_text(4 * s, 13 * s, &g_str, yellow, s, true);
-            let s_str = format!("PTS {}", quad.score);
-            self.draw_text(4 * s, 23 * s, &s_str, green, s, true);
-        } else {
-            let s_str = format!("PTS {}", quad.score);
-            self.draw_text(4 * s, 13 * s, &s_str, yellow, s, true);
+        if cfg.osd_mode_score {
+            let (mode_str, mode_col) = if quad.turtle_mode {
+                ("TURTLE", yellow)
+            } else if imu_mode {
+                ("IMU MODE", cyan)
+            } else {
+                (cfg.flight_mode.name(), white)
+            };
+            self.draw_text(4 * s, 3 * s, mode_str, mode_col, s, true);
+            if cfg.game_mode == GameMode::Race {
+                let g_str = format!("G {}/{}", quad.next_gate + 1, track.gates.len());
+                self.draw_text(4 * s, 13 * s, &g_str, yellow, s, true);
+                let s_str = format!("PTS {}", quad.score);
+                self.draw_text(4 * s, 23 * s, &s_str, green, s, true);
+            } else {
+                let s_str = format!("PTS {}", quad.score);
+                self.draw_text(4 * s, 13 * s, &s_str, yellow, s, true);
+            }
         }
 
         // Top-center: Betaflight Flight Timer (Freestyle) or Lap Timer (Time Trial)
-        if cfg.game_mode == GameMode::Race {
-            let secs = quad.lap_time;
-            let mins = (secs / 60.0) as u32;
-            let rem = secs - (mins as f32) * 60.0;
-            let t_str = format!("{mins}:{rem:05.2}");
-            self.draw_text(cx - (t_str.len() as i32) * 3 * s, 3 * s, &t_str, white, s, true);
-            let best = cfg.best_laps_ms[cfg.track_index.min(3)];
-            if best > 0 {
-                let bs = best as f32 / 1000.0;
-                let bm = (bs / 60.0) as u32;
-                let br = bs - (bm as f32) * 60.0;
-                let b_str = format!("B {bm}:{br:05.2}");
-                self.draw_text(cx - (b_str.len() as i32) * 3 * s, 13 * s, &b_str, green, s, true);
+        if cfg.osd_timer {
+            if cfg.game_mode == GameMode::Race {
+                let secs = quad.lap_time;
+                let mins = (secs / 60.0) as u32;
+                let rem = secs - (mins as f32) * 60.0;
+                let t_str = format!("{mins}:{rem:05.2}");
+                self.draw_text(cx - (t_str.len() as i32) * 3 * s, 3 * s, &t_str, white, s, true);
+                let best = cfg.best_laps_ms[cfg.track_index.min(3)];
+                if best > 0 {
+                    let bs = best as f32 / 1000.0;
+                    let bm = (bs / 60.0) as u32;
+                    let br = bs - (bm as f32) * 60.0;
+                    let b_str = format!("B {bm}:{br:05.2}");
+                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, 13 * s, &b_str, green, s, true);
+                }
+            } else {
+                let ft = quad.flight_time as u32;
+                let mins = ft / 60;
+                let secs = ft % 60;
+                let t_str = format!("{mins:02}:{secs:02}");
+                self.draw_text(cx - 15 * s, 3 * s, &t_str, white, s, true);
             }
-        } else {
-            let ft = quad.flight_time as u32;
-            let mins = ft / 60;
-            let secs = ft % 60;
-            let t_str = format!("{mins:02}:{secs:02}");
-            self.draw_text(cx - 15 * s, 3 * s, &t_str, white, s, true);
         }
 
         // Top-right: Betaflight Throttle % + mAh used (+ optional Debug FPS/ms)
-        let thr_str = format!("THR {:3}%", quad.throttle_pct);
-        self.draw_text(w - 52 * s, 3 * s, &thr_str, white, s, true);
-        if batt_on {
+        let batt_osd = batt_on && cfg.osd_battery;
+        if cfg.osd_throttle {
+            let thr_str = format!("THR {:3}%", quad.throttle_pct);
+            self.draw_text(w - 52 * s, 3 * s, &thr_str, white, s, true);
+        }
+        if batt_osd {
             let mah_str = format!("{:3.0}mAh", quad.mah_used);
             self.draw_text(w - 40 * s, 13 * s, &mah_str, cyan, s, true);
         }
@@ -3710,10 +3728,10 @@ impl Renderer {
         // Bottom-left: VTX Link Quality signal (linked to analog interference) + Betaflight Cell Voltage
         let batt_y = if cfg.stick_overlay.is_visible() { h - 41 * s } else { h - 11 * s };
         if cfg.analog_filter {
-            let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_on);
+            let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_osd);
             self.draw_vtx_signal_osd(4 * s, vtx_y, vtx_lq, s);
         }
-        if batt_on {
+        if batt_osd {
             let v_col = if quad.cell_voltage < 3.38 {
                 red
             } else if quad.cell_voltage < 3.55 {
@@ -3736,73 +3754,77 @@ impl Renderer {
         }
 
         // Bottom-center: Betaflight Craft Name + Speed / Altitude
-        let craft = cfg.quad.craft_name();
-        self.draw_text(cx - (craft.len() as i32) * 3 * s, h - 20 * s, craft, rgb565(215, 225, 235), s, true);
-        let spd = format!("{:3.0}KPH {:2.0}M", quad.speed_kmh(), (quad.pos.y - cfg.quad.collision_half_height()).max(0.0));
-        self.draw_text(cx - (spd.len() as i32) * 3 * s, h - 10 * s, &spd, white, s, true);
+        if cfg.osd_craft_speed {
+            let craft = cfg.quad.craft_name();
+            self.draw_text(cx - (craft.len() as i32) * 3 * s, h - 20 * s, craft, rgb565(215, 225, 235), s, true);
+            let spd = format!("{:3.0}KPH {:2.0}M", quad.speed_kmh(), (quad.pos.y - cfg.quad.collision_half_height()).max(0.0));
+            self.draw_text(cx - (spd.len() as i32) * 3 * s, h - 10 * s, &spd, white, s, true);
+        }
 
         // Center Betaflight Warnings & Score Popups
-        if quad.arm_blocked_throttle {
-            self.draw_text(cx - 42 * s, cy - 22 * s, "THROTTLE HIGH", red, s, true);
-        } else if quad.arm_aux_connected && !quad.armed {
-            self.draw_text(cx - 24 * s, cy - 22 * s, "DISARMED", yellow, s, true);
-            let hint = match cfg.aux_arm {
-                AuxBinding::Button { .. } => "PRESS ARM BUTTON",
-                _ => "FLIP ARM SWITCH",
-            };
-            self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
-        } else if !quad.arm_aux_connected
-            && quad.on_ground
-            && !quad.has_flown
-            && !quad.inverted
-            && !quad.battery_empty
-        {
-            match quad.control_source {
-                FlightControlSource::ImuSimplified => {
-                    self.draw_text(cx - 15 * s, cy - 22 * s, "READY", green, s, true);
-                    let hint = "TILT STEER | [SPC] ZERO | [I] KB";
-                    self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+        if cfg.osd_warnings {
+            if quad.arm_blocked_throttle {
+                self.draw_text(cx - 42 * s, cy - 22 * s, "THROTTLE HIGH", red, s, true);
+            } else if quad.arm_aux_connected && !quad.armed {
+                self.draw_text(cx - 24 * s, cy - 22 * s, "DISARMED", yellow, s, true);
+                let hint = match cfg.aux_arm {
+                    AuxBinding::Button { .. } => "PRESS ARM BUTTON",
+                    _ => "FLIP ARM SWITCH",
+                };
+                self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+            } else if !quad.arm_aux_connected
+                && quad.on_ground
+                && !quad.has_flown
+                && !quad.inverted
+                && !quad.battery_empty
+            {
+                match quad.control_source {
+                    FlightControlSource::ImuSimplified => {
+                        self.draw_text(cx - 15 * s, cy - 22 * s, "READY", green, s, true);
+                        let hint = "TILT STEER | [SPC] ZERO | [I] KB";
+                        self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+                    }
+                    FlightControlSource::None => {
+                        let title = "CONTROLLER REQUIRED";
+                        self.draw_text(cx - (title.len() as i32) * 3 * s, cy - 22 * s, title, red, s, true);
+                        let hint = "CONNECT USB/BT CONTROLLER";
+                        self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+                    }
+                    FlightControlSource::Controller => {
+                        self.draw_text(cx - 15 * s, cy - 22 * s, "READY", green, s, true);
+                    }
                 }
-                FlightControlSource::None => {
-                    let title = "CONTROLLER REQUIRED";
-                    self.draw_text(cx - (title.len() as i32) * 3 * s, cy - 22 * s, title, red, s, true);
-                    let hint = "CONNECT USB/BT CONTROLLER";
-                    self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+            } else if quad.turtle_active && quad.turtle_mode {
+                self.draw_text(cx - 30 * s, cy - 22 * s, "CRASH FLIP", yellow, s, true);
+                let sub = if quad.inverted {
+                    "PUSH ROLL / PITCH"
+                } else if quad.turtle_aux_connected {
+                    "RELEASE CRASH FLIP"
+                } else {
+                    "PRESS [T] TO EXIT"
+                };
+                self.draw_text(cx - (sub.len() as i32) * 3 * s, cy - 11 * s, sub, if quad.inverted { white } else { green }, s, true);
+            } else if quad.combo_timer > 0.0 && !quad.combo_text.is_empty() {
+                let tw = (quad.combo_text.len() as i32) * 6 * s;
+                self.draw_text(cx - tw / 2, 32 * s, quad.combo_text, yellow, s, true);
+            } else if quad.on_ground && quad.inverted {
+                let prompt = if quad.turtle_aux_connected {
+                    "TURTLE: PRESS CRASH FLIP"
+                } else {
+                    "TURTLE: ROLL TO FLIP"
+                };
+                self.draw_text(cx - (prompt.len() as i32) * 3 * s, 32 * s, prompt, red, s, true);
+            } else if cfg.analog_filter && vtx_lq <= 40 {
+                let warn = if vtx_lq <= 18 { "SIGNAL LOSS" } else { "VTX LOW" };
+                let wcol = if vtx_lq <= 18 { red } else { yellow };
+                if (self.analog_frame / 12) & 1 == 0 {
+                    self.draw_text(cx - (warn.len() as i32) * 3 * s, 32 * s, warn, wcol, s, true);
                 }
-                FlightControlSource::Controller => {
-                    self.draw_text(cx - 15 * s, cy - 22 * s, "READY", green, s, true);
-                }
+            } else if batt_on && quad.cell_voltage < 3.35 {
+                self.draw_text(cx - 24 * s, 32 * s, "LAND NOW", red, s, true);
+            } else if batt_on && quad.cell_voltage < 3.48 {
+                self.draw_text(cx - 33 * s, 32 * s, "LOW BATTERY", yellow, s, true);
             }
-        } else if quad.turtle_active && quad.turtle_mode {
-            self.draw_text(cx - 30 * s, cy - 22 * s, "CRASH FLIP", yellow, s, true);
-            let sub = if quad.inverted {
-                "PUSH ROLL / PITCH"
-            } else if quad.turtle_aux_connected {
-                "RELEASE CRASH FLIP"
-            } else {
-                "PRESS [T] TO EXIT"
-            };
-            self.draw_text(cx - (sub.len() as i32) * 3 * s, cy - 11 * s, sub, if quad.inverted { white } else { green }, s, true);
-        } else if quad.combo_timer > 0.0 && !quad.combo_text.is_empty() {
-            let tw = (quad.combo_text.len() as i32) * 6 * s;
-            self.draw_text(cx - tw / 2, 32 * s, quad.combo_text, yellow, s, true);
-        } else if quad.on_ground && quad.inverted {
-            let prompt = if quad.turtle_aux_connected {
-                "TURTLE: PRESS CRASH FLIP"
-            } else {
-                "TURTLE: ROLL TO FLIP"
-            };
-            self.draw_text(cx - (prompt.len() as i32) * 3 * s, 32 * s, prompt, red, s, true);
-        } else if cfg.analog_filter && vtx_lq <= 40 {
-            let warn = if vtx_lq <= 18 { "SIGNAL LOSS" } else { "VTX LOW" };
-            let wcol = if vtx_lq <= 18 { red } else { yellow };
-            if (self.analog_frame / 12) & 1 == 0 {
-                self.draw_text(cx - (warn.len() as i32) * 3 * s, 32 * s, warn, wcol, s, true);
-            }
-        } else if batt_on && quad.cell_voltage < 3.35 {
-            self.draw_text(cx - 24 * s, 32 * s, "LAND NOW", red, s, true);
-        } else if batt_on && quad.cell_voltage < 3.48 {
-            self.draw_text(cx - 33 * s, 32 * s, "LOW BATTERY", yellow, s, true);
         }
 
         // Compact live stick / IMU control overlay in bottom corners (Off / Dot / Trails)
@@ -4638,7 +4660,7 @@ impl Renderer {
             }
             5 => {
                 self.ui_draw_text(cx + 6, cy + 5, "SIM SETTINGS", ui.tag, 1, false);
-                self.ui_draw_text(cx + cw - 42, cy + 5, "4 TABS", ui.sel_border, 1, false);
+                self.ui_draw_text(cx + cw - 42, cy + 5, "5 TABS", ui.sel_border, 1, false);
 
                 let fm = if input.control_source() == FlightControlSource::ImuSimplified {
                     "IMU MODE"
@@ -5140,7 +5162,7 @@ impl Renderer {
         // --- Horizontal Category Tab Strip ---
         let tab_y = 23;
         let tab_h = 15;
-        let tab_w = 75;
+        let tab_w = 60;
         for (i, t) in SettingsTab::ALL.iter().enumerate() {
             let tx = 6 + (i as i32) * (tab_w + 2);
             let active = *t == tab;
@@ -5197,7 +5219,7 @@ impl Renderer {
                 }
                 self.ui_draw_panel(6, 128, UI_W - 12, 24, ui.header_bg, ui.muted, 7);
                 let desc = if focus_tabs {
-                    "[Tab] Switch tab | [Ent] Edit items"
+                    "Flight modes, stick layout & throttle curve"
                 } else {
                     rows[row.min(rows.len() - 1)].2
                 };
@@ -5369,9 +5391,9 @@ impl Renderer {
                 let lw = 190;
                 self.ui_draw_panel(lx, 42, lw, 110, ui.bg, ui.muted, 7);
 
-                let labels = ["Cam Tilt", "FOV", "Analog FX", "Stick OSD", "Debug OSD"];
+                let labels = ["Cam Tilt", "FOV", "Analog FX"];
                 for (i, k) in labels.iter().enumerate() {
-                    let y = 48 + (i as i32) * 20;
+                    let y = 52 + (i as i32) * 26;
                     let is_sel = !focus_tabs && i == row;
                     if is_sel {
                         self.ui_fill_rect(lx + 4, y - 2, lw - 8, 17, ui.sel_bg);
@@ -5394,21 +5416,76 @@ impl Renderer {
                             let disp = if is_sel { format!("<{s}>") } else { s.to_string() };
                             self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 8, y + 3, &disp, vcol, 1, false);
                         }
-                        2 => {
-                            self.draw_toggle_pill(lx + 146, y + 1, cfg.analog_filter, ui, is_sel);
-                        }
-                        3 => {
-                            let s = cfg.stick_overlay.name();
-                            let disp = if is_sel { format!("<{s}>") } else { s.to_string() };
-                            self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 8, y + 3, &disp, vcol, 1, false);
-                        }
                         _ => {
-                            self.draw_toggle_pill(lx + 146, y + 1, cfg.debug_osd, ui, is_sel);
+                            self.draw_toggle_pill(lx + 146, y + 1, cfg.analog_filter, ui, is_sel);
                         }
                     }
                 }
 
                 self.draw_camera_preview(202, 42, 112, 110, cfg, ui);
+            }
+            SettingsTab::Osd => {
+                self.ui_draw_panel(6, 42, UI_W - 12, 110, ui.bg, ui.muted, 7);
+                let items: [(&str, &str); 10] = [
+                    ("OSD", "Master HUD"),
+                    ("Crosshair", "Center aim"),
+                    ("Flight Mode", "Mode & score"),
+                    ("Timer", "Flight / lap"),
+                    ("Throttle %", "Top-right %"),
+                    ("Battery", "Volts & mAh"),
+                    ("Craft/Speed", "Name, KPH, M"),
+                    ("Warnings", "Alerts/popups"),
+                    ("Stick OSD", "Bottom corners"),
+                    ("Debug OSD", "FPS & ms"),
+                ];
+                const VISIBLE: usize = 7;
+                let total = items.len();
+                let start = if !focus_tabs && row >= VISIBLE {
+                    (row + 1 - VISIBLE).min(total - VISIBLE)
+                } else {
+                    0
+                };
+                for (slot, i) in (start..(start + VISIBLE).min(total)).enumerate() {
+                    let (k, hint) = items[i];
+                    let y = 46 + (slot as i32) * 15;
+                    let is_sel = !focus_tabs && i == row;
+                    let dimmed = i > 0 && !cfg.osd_enabled;
+                    if is_sel {
+                        self.ui_fill_rect(10, y - 1, UI_W - 24, 13, ui.sel_bg);
+                        self.ui_draw_rect(10, y - 1, UI_W - 24, 13, ui.sel_border);
+                        self.ui_fill_rect(10, y - 1, 3, 13, ui.header_line);
+                    }
+                    let kcol = if dimmed && !is_sel { ui.muted } else if is_sel { ui.sel_label } else { ui.label };
+                    let vcol = if dimmed && !is_sel { ui.muted } else if is_sel { ui.sel_val } else { ui.val };
+                    self.ui_draw_text(18, y + 2, k, kcol, 1, false);
+
+                    match i {
+                        0 => self.draw_toggle_pill(116, y, cfg.osd_enabled, ui, is_sel),
+                        1 => self.draw_toggle_pill(116, y, cfg.osd_crosshair, ui, is_sel),
+                        2 => self.draw_toggle_pill(116, y, cfg.osd_mode_score, ui, is_sel),
+                        3 => self.draw_toggle_pill(116, y, cfg.osd_timer, ui, is_sel),
+                        4 => self.draw_toggle_pill(116, y, cfg.osd_throttle, ui, is_sel),
+                        5 => self.draw_toggle_pill(116, y, cfg.osd_battery, ui, is_sel),
+                        6 => self.draw_toggle_pill(116, y, cfg.osd_craft_speed, ui, is_sel),
+                        7 => self.draw_toggle_pill(116, y, cfg.osd_warnings, ui, is_sel),
+                        8 => {
+                            let s = cfg.stick_overlay.name();
+                            let d = if is_sel { format!("<{s}>") } else { s.to_string() };
+                            self.ui_draw_text(116, y + 2, &d, vcol, 1, false);
+                        }
+                        _ => self.draw_toggle_pill(116, y, cfg.debug_osd, ui, is_sel),
+                    }
+                    let hcol = if dimmed { ui.muted } else if i == 0 && !cfg.osd_enabled { ui.warn } else { ui.muted };
+                    let htext = if i == 0 && !cfg.osd_enabled { "All OSD hidden" } else { hint };
+                    self.ui_draw_text(168, y + 2, htext, hcol, 1, false);
+                }
+                let sb_x = UI_W - 11;
+                let sb_y = 46;
+                let sb_h = 102;
+                self.ui_fill_rect(sb_x, sb_y, 2, sb_h, ui.header_bg);
+                let thumb_h = ((sb_h * VISIBLE as i32) / total as i32).max(16);
+                let thumb_y = sb_y + ((sb_h - thumb_h) * start as i32) / (total - VISIBLE).max(1) as i32;
+                self.ui_fill_rect(sb_x, thumb_y, 2, thumb_h, ui.tag);
             }
             SettingsTab::System => {
                 let panel_alpha = if !focus_tabs && row == 1 { 5 } else { 7 };
@@ -5529,13 +5606,13 @@ impl Renderer {
         }
 
         let footer = if tab == SettingsTab::Rates && rate_edit.is_some() {
-            "[0-9] Type | [Bksp] Del | [Ent] Set | [Esc] Cancel"
+            "[0-9/Bksp] Edit | [Ent] Set | [Esc] Cancel"
         } else if focus_tabs {
             "[Tab] Next Tab | [Ent] Edit | [Esc] Save"
         } else if tab == SettingsTab::Rates && row == 0 {
             "[Tab] Axis | [Ent] Next | [Esc] Save"
         } else if tab == SettingsTab::Rates && row >= 2 {
-            "[0-9/Ent] Type | [Tab] Tab | [Esc] Save"
+            "[Tab] Next Tab | [Ent/0-9] Type | [Esc] Save"
         } else {
             "[Tab] Next Tab | [Ent] Change | [Esc] Save"
         };
@@ -6231,18 +6308,44 @@ mod tests {
     #[test]
     fn test_settings_tab_cycle_roundtrip() {
         let mut t = SettingsTab::Flight;
-        for expected in [SettingsTab::Rates, SettingsTab::Camera, SettingsTab::System, SettingsTab::Flight] {
+        for expected in [SettingsTab::Rates, SettingsTab::Camera, SettingsTab::Osd, SettingsTab::System, SettingsTab::Flight] {
             t = t.next();
             assert_eq!(t, expected);
         }
-        for expected in [SettingsTab::System, SettingsTab::Camera, SettingsTab::Rates, SettingsTab::Flight] {
+        for expected in [SettingsTab::System, SettingsTab::Osd, SettingsTab::Camera, SettingsTab::Rates, SettingsTab::Flight] {
             t = t.prev();
             assert_eq!(t, expected);
         }
         assert_eq!(SettingsTab::Flight.row_count(), 4);
         assert_eq!(SettingsTab::Rates.row_count(), 5);
-        assert_eq!(SettingsTab::Camera.row_count(), 5);
+        assert_eq!(SettingsTab::Camera.row_count(), 3);
+        assert_eq!(SettingsTab::Osd.row_count(), 10);
         assert_eq!(SettingsTab::System.row_count(), 11);
+    }
+
+    #[test]
+    fn test_osd_toggle_and_crosshair_render() {
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.analog_filter = false;
+        let mut quad = QuadState::spawn(track, &cfg);
+        quad.armed = true;
+        quad.on_ground = false;
+        quad.pos = Vec3::new(0.0, 3.0, 5.0);
+        let sticks = StickInput { throttle: 0.4, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+
+        let mut r_full = Renderer::new();
+        r_full.render_flight(&quad, &cfg, track, sticks, 60, 16.0);
+
+        cfg.osd_crosshair = false;
+        let mut r_no_xhair = Renderer::new();
+        r_no_xhair.render_flight(&quad, &cfg, track, sticks, 60, 16.0);
+        assert_ne!(r_full.fb, r_no_xhair.fb, "disabling crosshair should change center pixels");
+
+        cfg.osd_enabled = false;
+        let mut r_no_osd = Renderer::new();
+        r_no_osd.render_flight(&quad, &cfg, track, sticks, 60, 16.0);
+        assert_ne!(r_no_xhair.fb, r_no_osd.fb, "disabling master OSD should hide remaining HUD elements");
     }
 
     #[test]

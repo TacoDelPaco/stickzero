@@ -1285,7 +1285,17 @@ fn main() {
                                 cfg.fov_deg = if act.left { cur.prev() } else { cur.next() }.deg();
                             }
                             (SettingsTab::Camera, 2) => cfg.analog_filter = !cfg.analog_filter,
-                            (SettingsTab::Camera, 3) => {
+
+                            // OSD tab
+                            (SettingsTab::Osd, 0) => cfg.osd_enabled = !cfg.osd_enabled,
+                            (SettingsTab::Osd, 1) => cfg.osd_crosshair = !cfg.osd_crosshair,
+                            (SettingsTab::Osd, 2) => cfg.osd_mode_score = !cfg.osd_mode_score,
+                            (SettingsTab::Osd, 3) => cfg.osd_timer = !cfg.osd_timer,
+                            (SettingsTab::Osd, 4) => cfg.osd_throttle = !cfg.osd_throttle,
+                            (SettingsTab::Osd, 5) => cfg.osd_battery = !cfg.osd_battery,
+                            (SettingsTab::Osd, 6) => cfg.osd_craft_speed = !cfg.osd_craft_speed,
+                            (SettingsTab::Osd, 7) => cfg.osd_warnings = !cfg.osd_warnings,
+                            (SettingsTab::Osd, 8) => {
                                 cfg.stick_overlay = if act.left {
                                     cfg.stick_overlay.prev()
                                 } else {
@@ -1293,7 +1303,7 @@ fn main() {
                                 };
                                 renderer.reset_stick_trail();
                             }
-                            (SettingsTab::Camera, 4) => cfg.debug_osd = !cfg.debug_osd,
+                            (SettingsTab::Osd, 9) => cfg.debug_osd = !cfg.debug_osd,
 
                             // SYSTEM tab
                             (SettingsTab::System, 0) => cfg.ui_theme = cfg.ui_theme.toggle(),

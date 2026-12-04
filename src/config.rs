@@ -1142,6 +1142,14 @@ pub struct Config {
     pub sky_detail: bool,
     pub analog_filter: bool,
     pub sound_on: bool,
+    pub osd_enabled: bool,
+    pub osd_crosshair: bool,
+    pub osd_mode_score: bool,
+    pub osd_timer: bool,
+    pub osd_throttle: bool,
+    pub osd_battery: bool,
+    pub osd_craft_speed: bool,
+    pub osd_warnings: bool,
     pub debug_osd: bool,
     pub fov_deg: u8,
     pub game_mode: GameMode,
@@ -1199,6 +1207,14 @@ impl Default for Config {
             sky_detail: true,
             analog_filter: true,
             sound_on: true,
+            osd_enabled: true,
+            osd_crosshair: true,
+            osd_mode_score: true,
+            osd_timer: true,
+            osd_throttle: true,
+            osd_battery: true,
+            osd_craft_speed: true,
+            osd_warnings: true,
             debug_osd: false,
             fov_deg: 90,
             game_mode: GameMode::Freestyle,
@@ -1504,6 +1520,14 @@ impl Config {
                 "sky_detail" => cfg.sky_detail = v != "0",
                 "analog_filter" => cfg.analog_filter = v != "0",
                 "sound_on" => cfg.sound_on = v != "0",
+                "osd_enabled" => cfg.osd_enabled = v != "0",
+                "osd_crosshair" => cfg.osd_crosshair = v != "0",
+                "osd_mode_score" => cfg.osd_mode_score = v != "0",
+                "osd_timer" => cfg.osd_timer = v != "0",
+                "osd_throttle" => cfg.osd_throttle = v != "0",
+                "osd_battery" => cfg.osd_battery = v != "0",
+                "osd_craft_speed" => cfg.osd_craft_speed = v != "0",
+                "osd_warnings" => cfg.osd_warnings = v != "0",
                 "debug_osd" => cfg.debug_osd = v == "1",
                 "fov_deg" => if let Ok(f) = v.parse::<u8>() { cfg.fov_deg = FovPreset::nearest(f).deg(); },
                 "game_mode" => cfg.game_mode = if v == "race" { GameMode::Race } else { GameMode::Freestyle },
@@ -1676,7 +1700,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_craft_speed={}\nosd_warnings={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1701,6 +1725,14 @@ impl Config {
             self.sky_detail as u8,
             self.analog_filter as u8,
             self.sound_on as u8,
+            self.osd_enabled as u8,
+            self.osd_crosshair as u8,
+            self.osd_mode_score as u8,
+            self.osd_timer as u8,
+            self.osd_throttle as u8,
+            self.osd_battery as u8,
+            self.osd_craft_speed as u8,
+            self.osd_warnings as u8,
             self.debug_osd as u8,
             self.fov_deg,
             self.track_index,
@@ -1904,5 +1936,37 @@ mod tests {
             let parsed = Config::parse_from_str(&cfg.serialize_to_string());
             assert_eq!(parsed.fov_deg, p.deg());
         }
+    }
+
+    #[test]
+    fn test_osd_elements_default_and_roundtrip() {
+        let def = Config::default();
+        assert!(def.osd_enabled);
+        assert!(def.osd_crosshair);
+        assert!(def.osd_mode_score);
+        assert!(def.osd_timer);
+        assert!(def.osd_throttle);
+        assert!(def.osd_battery);
+        assert!(def.osd_craft_speed);
+        assert!(def.osd_warnings);
+
+        let mut cfg = Config::default();
+        cfg.osd_enabled = false;
+        cfg.osd_crosshair = false;
+        cfg.osd_mode_score = false;
+        cfg.osd_timer = false;
+        cfg.osd_throttle = false;
+        cfg.osd_battery = false;
+        cfg.osd_craft_speed = false;
+        cfg.osd_warnings = false;
+        let parsed = Config::parse_from_str(&cfg.serialize_to_string());
+        assert!(!parsed.osd_enabled);
+        assert!(!parsed.osd_crosshair);
+        assert!(!parsed.osd_mode_score);
+        assert!(!parsed.osd_timer);
+        assert!(!parsed.osd_throttle);
+        assert!(!parsed.osd_battery);
+        assert!(!parsed.osd_craft_speed);
+        assert!(!parsed.osd_warnings);
     }
 }
