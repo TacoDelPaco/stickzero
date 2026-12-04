@@ -5,8 +5,9 @@
   "description": "Minimal native Rust 3D FPV quadcopter simulator for CardputerZero",
 
   "store": {
+    "share_code": "STK0",
     "summary": "Minimal native Rust 3D FPV tinywhoop simulator with USB-C & BT controller support.",
-    "description": "StickZero is a lightweight, zero-dependency 3D FPV quadcopter simulator written in pure Rust for the M5Stack CardputerZero. Inspired by StickTime-Pi, it renders directly to the 320x170 ST7789v3 RGB565 display and Mini-HDMI external displays/FPV goggles (Wayland, DRM/KMS, or fbdev with live hotplug) at 60 FPS with a two-pass 16-bit Z-buffer and 240 Hz 6-DOF quaternion physics. Features BetaFPV Air75 II (75mm) and Meteor75 Pro II (1S 75mm) presets, a dedicated real-unit Drone Tuning menu (Weight (g), Thrust (g), Air Drag, Rotor Grip, Motor Lag (ms), Thr Mid/Expo, Lava II 580/680mAh packs, Prop Wash), ACRO/HORIZON/ANGLE flight modes, custom Betaflight Actual rates, Betaflight OSD with trailing stick overlay & post-flight stats, Monokai & StickTime UI themes, real-time tinywhoop audio, 4 tracks, and USB-C/Bluetooth Stick Calibration & AUX Switch Binding wizards.",
+    "description": "StickZero is a lightweight, zero-dependency 3D FPV quadcopter simulator written in pure Rust for the M5Stack CardputerZero. Inspired by StickTime-Pi, it renders at 60 FPS with a two-pass 16-bit Z-buffer and 240 Hz 6-DOF quaternion physics.\n\nMajor Features:\n- Dual Display Support: Renders natively to the 320x170 ST7789v3 SPI LCD and Mini-HDMI external displays or FPV goggles (Wayland, DRM/KMS, or fbdev with live hotplug).\n- Realistic Tinywhoop Physics: Includes BetaFPV Air75 II (75mm) and Meteor75 Pro II (1S 75mm) presets, plus a real-unit Drone Tuning menu (Weight, Thrust, Air Drag, Rotor Grip, Motor Lag, Thr Mid/Expo, Lava II 580/680mAh packs, and Prop Wash).\n- Flight Modes & Rates: Supports ACRO, HORIZON, and ANGLE flight modes with customizable Betaflight Actual rates.\n- Betaflight OSD & Themes: Features a full Betaflight-style OSD with trailing stick overlay, post-flight stats, and Monokai or StickTime UI themes.\n- Tracks & Audio: Includes 4 distinct tracks and real-time synthesized tinywhoop audio.\n- Flexible Controls: Full USB-C and Bluetooth/BLE controller support with Stick Calibration and AUX Switch Binding wizards, plus built-in IMU tilt fallback and CardputerZero keyboard controls.",
     "categories": ["Games"],
     "screenshots": [
       "screenshots/01-main-menu.png",
@@ -19,7 +20,7 @@
     "source_repo": "https://github.com/TacoDelPaco/stickzero",
     "author": {
       "github": "TacoDelPaco",
-      "display_name": "omghax.base.eth"
+      "display_name": "omghax"
     },
     "permissions": {
       "camera": false,
