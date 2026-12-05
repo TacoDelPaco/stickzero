@@ -4797,8 +4797,9 @@ impl Renderer {
             }
             let lbl = if is_sel { "> FLY NOW" } else { "  FLY NOW" };
             self.ui_draw_text(nav_x + 7, y + 6, lbl, if is_sel { ui.title } else { ui.ok }, 1, false);
-            let mode_tag = if cfg.game_mode == GameMode::Race { "RACE" } else { "FREE" };
-            self.ui_draw_text(nav_x + nav_w - 28, y + 6, mode_tag, ui.sel_border, 1, false);
+            if cfg.game_mode == GameMode::Race {
+                self.ui_draw_text(nav_x + nav_w - 28, y + 6, "RACE", ui.sel_border, 1, false);
+            }
         }
 
         let nav_items: [&str; 6] = ["TRACK", "WORKBENCH", "DVR REPLAY", "THEME", "SETTINGS", "CONTROLLER"];
