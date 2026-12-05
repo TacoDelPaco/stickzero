@@ -4200,6 +4200,8 @@ impl Renderer {
                 self.draw_text(cx - 30 * s, cy - 22 * s, "CRASH FLIP", yellow, s, true);
                 let sub = if quad.inverted {
                     "PUSH ROLL / PITCH"
+                } else if quad.arm_aux_connected {
+                    "DISARM + REARM TO FLY"
                 } else if quad.turtle_aux_connected {
                     "RELEASE CRASH FLIP"
                 } else {

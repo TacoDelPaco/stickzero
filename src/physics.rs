@@ -266,25 +266,29 @@ impl QuadState {
         }
 
         // 3. Turtle Mode / Crash Flip switch / toggle:
-        // Betaflight safety: when ARM AUX is connected, engaging Turtle Mode requires disarming first.
-        // Turning Turtle Mode OFF is always permitted.
+        // Betaflight safety: when ARM AUX is connected, both engaging AND exiting Crash Flip
+        // require disarming first (disabling the Crash Flip switch while armed does not switch
+        // back to normal flight until you disarm and re-arm).
         let was_aux_turtle = self.turtle_aux_connected;
         self.turtle_aux_connected = aux.turtle_switch.is_some();
         if let Some(on) = aux.turtle_switch {
-            if !on {
-                self.turtle_mode = false;
-            } else if !self.arm_aux_connected || !self.armed {
-                self.turtle_mode = true;
+            if !self.arm_aux_connected || !self.armed {
+                self.turtle_mode = on;
             }
         } else {
-            if was_aux_turtle {
+            if was_aux_turtle && (!self.arm_aux_connected || !self.armed) {
                 self.turtle_mode = false;
             }
             if aux.turtle_toggle {
                 if self.turtle_mode {
-                    self.turtle_mode = false;
-                    self.combo_text = "TURTLE OFF";
-                    self.combo_timer = 0.8;
+                    if !self.arm_aux_connected || !self.armed {
+                        self.turtle_mode = false;
+                        self.combo_text = "TURTLE OFF";
+                        self.combo_timer = 0.8;
+                    } else {
+                        self.combo_text = "DISARM TO EXIT TURTLE";
+                        self.combo_timer = 1.0;
+                    }
                 } else if !self.arm_aux_connected || !self.armed {
                     self.turtle_mode = true;
                     self.combo_text = "TURTLE ARMED";
@@ -3173,6 +3177,39 @@ mod tests {
         assert!(quad.turtle_mode);
         quad.step(idle, &mut cfg, track);
         assert!(quad.turtle_active, "Re-arming with turtle_mode enabled must activate Crash Flip");
+
+        // Flip upright while armed in Crash Flip, then turn Crash Flip switch OFF while STILL ARMED:
+        // Betaflight does NOT exit Crash Flip while armed — must require disarm + re-arm!
+        quad.rot = Quat::IDENTITY;
+        quad.on_ground = true;
+        quad.apply_aux(aux_armed, idle, &mut cfg);
+        assert!(quad.armed);
+        assert!(quad.turtle_mode, "Disabling Crash Flip switch while armed must NOT exit turtle_mode");
+        let throttle_up = StickInput { throttle: 0.6, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        quad.step(throttle_up, &mut cfg, track);
+        assert!(quad.turtle_active, "Quad must stay in Crash Flip until disarmed");
+        assert_eq!(quad.throttle_pct, 0, "Normal throttle must remain disabled until disarmed and re-armed");
+
+        // Disarm with Crash Flip switch OFF -> exits Crash Flip cleanly
+        let aux_disarm_off = AuxInputs {
+            arm_aux_connected: true,
+            arm_switch: Some(false),
+            turtle_switch: Some(false),
+            ..AuxInputs::default()
+        };
+        quad.apply_aux(aux_disarm_off, idle, &mut cfg);
+        assert!(!quad.armed);
+        assert!(!quad.turtle_mode, "Disarming with Crash Flip switch off should clear turtle_mode");
+        quad.step(idle, &mut cfg, track);
+        assert!(!quad.turtle_active);
+
+        // Re-arm normally -> back to normal flight
+        quad.apply_aux(aux_armed, idle, &mut cfg);
+        assert!(quad.armed);
+        assert!(!quad.turtle_mode);
+        quad.step(throttle_up, &mut cfg, track);
+        assert!(!quad.turtle_active);
+        assert!(quad.throttle_pct > 0, "Normal throttle should resume after disarm and re-arm");
     }
 
     #[test]
