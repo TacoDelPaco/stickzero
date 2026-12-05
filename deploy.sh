@@ -7,7 +7,8 @@ set -euo pipefail
 #   ./deploy.sh adb
 
 TARGET="${1:-}"
-DEB="dist/stickzero_0.1.15_arm64.deb"
+VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+DEB="dist/stickzero_${VERSION}_arm64.deb"
 
 if [ ! -f "$DEB" ]; then
     bash ./package.sh
