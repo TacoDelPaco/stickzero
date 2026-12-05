@@ -56,7 +56,9 @@ pub struct QuadState {
     pub motor_thr: f32,
     pub on_ground: bool,
     pub inverted: bool,
+    pub crashed: bool,
     pub hit_flash: f32,
+    pub crash_penalty_cooldown: f32,
     pub prop_wash_phase: f32,
     pub prop_wash_level: f32,
     pub hover_drift_phase: f32,
@@ -131,7 +133,9 @@ impl QuadState {
             motor_thr: 0.0,
             on_ground: true,
             inverted: false,
+            crashed: false,
             hit_flash: 0.0,
+            crash_penalty_cooldown: 0.0,
             prop_wash_phase: 0.0,
             prop_wash_level: 0.0,
             hover_drift_phase: seed_phase,
@@ -189,6 +193,17 @@ impl QuadState {
         self.vel.len() * 3.6
     }
 
+    /// Returns true if the quad is upside down, tilted over, crashed, or in turtle mode.
+    /// Used to suppress the post-flight / disarm stats card during crash recovery.
+    #[inline]
+    pub fn is_upside_down_or_crashed(&self) -> bool {
+        self.inverted
+            || self.crashed
+            || self.hit_flash > 0.0
+            || self.turtle_mode
+            || self.rot.basis().1.y < 0.35
+    }
+
     /// Apply radio AUX switches / buttons and keyboard flight toggles.
     /// Returns `true` if the quad just transitioned from disarmed to armed.
     pub fn apply_aux(&mut self, aux: AuxInputs, input: StickInput, cfg: &mut Config) -> bool {
@@ -209,23 +224,7 @@ impl QuadState {
             }
         }
 
-        // 2. Turtle Mode switch / toggle
-        let was_aux_turtle = self.turtle_aux_connected;
-        self.turtle_aux_connected = aux.turtle_switch.is_some();
-        if let Some(on) = aux.turtle_switch {
-            self.turtle_mode = on;
-        } else {
-            if was_aux_turtle {
-                self.turtle_mode = false;
-            }
-            if aux.turtle_toggle {
-                self.turtle_mode = !self.turtle_mode;
-                self.combo_text = if self.turtle_mode { "TURTLE ARMED" } else { "TURTLE OFF" };
-                self.combo_timer = 0.8;
-            }
-        }
-
-        // 3. Arm / Disarm switch / toggle with Betaflight throttle-low safety
+        // 2. Arm / Disarm switch / toggle with Betaflight throttle-low safety
         self.arm_aux_connected = aux.arm_aux_connected;
         if input.throttle <= 0.15 {
             self.arm_blocked_throttle = false;
@@ -239,31 +238,61 @@ impl QuadState {
                 self.arm_blocked_throttle = false;
                 just_armed = true;
             }
-            return just_armed;
+        } else {
+            let want_arm = if let Some(sw) = aux.arm_switch {
+                Some(sw)
+            } else if aux.arm_toggle {
+                Some(!self.armed)
+            } else {
+                None
+            };
+
+            if let Some(want) = want_arm {
+                if want && !self.armed {
+                    if self.battery_empty && cfg.battery_pack != BatteryPack::Off {
+                        // Wait for fresh pack
+                    } else if input.throttle > 0.15 && !self.turtle_mode {
+                        self.arm_blocked_throttle = true;
+                    } else {
+                        self.armed = true;
+                        self.arm_blocked_throttle = false;
+                        just_armed = true;
+                    }
+                } else if !want && self.armed {
+                    self.armed = false;
+                    self.arm_blocked_throttle = false;
+                }
+            }
         }
 
-        let want_arm = if let Some(sw) = aux.arm_switch {
-            Some(sw)
-        } else if aux.arm_toggle {
-            Some(!self.armed)
+        // 3. Turtle Mode / Crash Flip switch / toggle:
+        // Betaflight safety: when ARM AUX is connected, engaging Turtle Mode requires disarming first.
+        // Turning Turtle Mode OFF is always permitted.
+        let was_aux_turtle = self.turtle_aux_connected;
+        self.turtle_aux_connected = aux.turtle_switch.is_some();
+        if let Some(on) = aux.turtle_switch {
+            if !on {
+                self.turtle_mode = false;
+            } else if !self.arm_aux_connected || !self.armed {
+                self.turtle_mode = true;
+            }
         } else {
-            None
-        };
-
-        if let Some(want) = want_arm {
-            if want && !self.armed {
-                if self.battery_empty && cfg.battery_pack != BatteryPack::Off {
-                    // Wait for fresh pack
-                } else if input.throttle > 0.15 && !self.turtle_mode {
-                    self.arm_blocked_throttle = true;
+            if was_aux_turtle {
+                self.turtle_mode = false;
+            }
+            if aux.turtle_toggle {
+                if self.turtle_mode {
+                    self.turtle_mode = false;
+                    self.combo_text = "TURTLE OFF";
+                    self.combo_timer = 0.8;
+                } else if !self.arm_aux_connected || !self.armed {
+                    self.turtle_mode = true;
+                    self.combo_text = "TURTLE ARMED";
+                    self.combo_timer = 0.8;
                 } else {
-                    self.armed = true;
-                    self.arm_blocked_throttle = false;
-                    just_armed = true;
+                    self.combo_text = "DISARM FOR TURTLE";
+                    self.combo_timer = 1.0;
                 }
-            } else if !want && self.armed {
-                self.armed = false;
-                self.arm_blocked_throttle = false;
             }
         }
 
@@ -551,6 +580,9 @@ impl QuadState {
         if self.hit_flash > 0.0 {
             self.hit_flash = (self.hit_flash - dt).max(0.0);
         }
+        if self.crash_penalty_cooldown > 0.0 {
+            self.crash_penalty_cooldown = (self.crash_penalty_cooldown - dt).max(0.0);
+        }
         if self.combo_timer > 0.0 {
             self.combo_timer = (self.combo_timer - dt).max(0.0);
         }
@@ -589,6 +621,9 @@ impl QuadState {
         // Orientation & body-frame airflow decomposition (computed first so Crash Flip can silence throttle!)
         let (right, up, forward) = self.rot.basis();
         self.inverted = up.y < -0.35;
+        if self.crashed && self.armed && !self.on_ground && !self.wall_slide && !self.turtle_active && up.y > 0.6 {
+            self.crashed = false;
+        }
 
         // Track ongoing wall-slide contact and release immediately once separated from the object
         if self.wall_slide {
@@ -1319,13 +1354,20 @@ impl QuadState {
         }
 
         // 6. Ground collision (smooth zero-bounce touchdown + realistic skids drag)
+        let prev_hit_flash = self.hit_flash;
+        let was_on_ground = self.on_ground;
+        let mut hard_ground_crash = false;
         if self.pos.y <= r_y {
             self.pos.y = r_y;
             if self.vel.y < -5.5 {
                 self.hit_flash = 0.25;
                 self.vel.y = -self.vel.y * 0.08;
+                hard_ground_crash = true;
             } else if self.vel.y < 0.0 {
                 self.vel.y = 0.0;
+            }
+            if !was_on_ground && up.y < -0.35 {
+                hard_ground_crash = true;
             }
             let friction = (11.0 * dt).min(0.95);
             self.vel.x *= 1.0 - friction;
@@ -1650,6 +1692,26 @@ impl QuadState {
             self.vel.y = self.vel.y.min(0.0);
         }
 
+        let fresh_hit = self.hit_flash > prev_hit_flash + 0.05;
+        if hard_ground_crash || fresh_hit {
+            self.crashed = true;
+            if cfg.game_mode == GameMode::Freestyle
+                && self.has_flown
+                && !self.turtle_active
+                && self.crash_penalty_cooldown <= 0.0
+            {
+                let (penalty, label, timer) = if hard_ground_crash {
+                    (100u32, "CRASH -100", 1.2)
+                } else {
+                    (50u32, "HIT -50", 1.0)
+                };
+                self.score = self.score.saturating_sub(penalty);
+                self.combo_text = label;
+                self.combo_timer = timer;
+                self.crash_penalty_cooldown = 0.75;
+            }
+        }
+
         // 8. Gate / loop scoring & lap timing
         for cd in &mut self.gate_cooldowns {
             if *cd > 0.0 {
@@ -1811,6 +1873,8 @@ impl QuadState {
             self.roll_saw_inverted = false;
             self.inverted_time = 0.0;
         }
+
+        cfg.record_score(cfg.track_index, cfg.game_mode, self.score);
     }
 }
 
@@ -3057,5 +3121,96 @@ mod tests {
             qa.pos.z,
             qa.wall_slide
         );
+    }
+
+    #[test]
+    fn test_crash_flip_requires_disarming_first_when_arm_aux_connected() {
+        let mut cfg = Config::default();
+        cfg.aux_arm = AuxBinding::Axis { code: 2, invert: false };
+        cfg.aux_turtle = AuxBinding::Button { code: 304 };
+        let track = &TRACKS[0];
+        let mut quad = QuadState::spawn(track, &cfg);
+        let idle = StickInput::default();
+
+        // Arm the quad normally via ARM AUX
+        let aux_armed = AuxInputs {
+            arm_aux_connected: true,
+            arm_switch: Some(true),
+            turtle_switch: Some(false),
+            ..AuxInputs::default()
+        };
+        quad.apply_aux(aux_armed, idle, &mut cfg);
+        assert!(quad.armed);
+        assert!(!quad.turtle_mode);
+
+        // Flip quad upside down on ground, try to engage Crash Flip WHILE ARMED -> must be blocked!
+        quad.rot = Quat::from_axis_angle(Vec3::FORWARD, std::f32::consts::PI);
+        quad.on_ground = true;
+        let aux_turtle_while_armed = AuxInputs {
+            arm_aux_connected: true,
+            arm_switch: Some(true),
+            turtle_switch: Some(true),
+            ..AuxInputs::default()
+        };
+        quad.apply_aux(aux_turtle_while_armed, idle, &mut cfg);
+        assert!(!quad.turtle_mode, "Turtle mode must NOT engage while armed");
+
+        // Disarm first with Crash Flip switch engaged -> turtle_mode arms cleanly
+        let aux_disarm_turtle = AuxInputs {
+            arm_aux_connected: true,
+            arm_switch: Some(false),
+            turtle_switch: Some(true),
+            ..AuxInputs::default()
+        };
+        quad.apply_aux(aux_disarm_turtle, idle, &mut cfg);
+        assert!(!quad.armed);
+        assert!(quad.turtle_mode, "Turtle mode should engage once disarmed");
+        assert!(quad.is_upside_down_or_crashed(), "Disarmed upside-down/turtle quad must suppress disarm stats");
+
+        // Re-arm -> turtle_active engages and allows flipping upright
+        quad.apply_aux(aux_turtle_while_armed, idle, &mut cfg);
+        assert!(quad.armed);
+        assert!(quad.turtle_mode);
+        quad.step(idle, &mut cfg, track);
+        assert!(quad.turtle_active, "Re-arming with turtle_mode enabled must activate Crash Flip");
+    }
+
+    #[test]
+    fn test_freestyle_hit_and_crash_lose_points_and_track_top_score() {
+        let mut cfg = Config::default();
+        cfg.game_mode = GameMode::Freestyle;
+        cfg.track_index = 2; // Dive Tower
+        let dive = &TRACKS[2];
+        let mut quad = QuadState::spawn(dive, &cfg);
+        quad.has_flown = true;
+        quad.score = 500;
+
+        // First step records 500 as the map's Freestyle top score
+        let hover = StickInput { throttle: 0.35, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        quad.pos = Vec3::new(0.0, 6.0, 20.0);
+        quad.on_ground = false;
+        quad.step(hover, &mut cfg, dive);
+        assert_eq!(cfg.top_score(2, GameMode::Freestyle), 500);
+
+        // Slam into the Dive Tower front wall -> loses 50 pts and marks crashed
+        quad.pos = Vec3::new(0.0, 6.0, 43.2);
+        quad.vel = Vec3::new(0.0, 0.0, 10.0);
+        for _ in 0..30 {
+            quad.step(hover, &mut cfg, dive);
+        }
+        assert!(quad.crashed, "Wall hit should mark quad crashed");
+        assert!(quad.is_upside_down_or_crashed(), "Crashed quad must suppress disarm stats");
+        assert_eq!(quad.score, 450, "Obstacle hit in Freestyle should deduct 50 pts");
+        assert_eq!(cfg.top_score(2, GameMode::Freestyle), 500, "Top score must remain 500 after losing points");
+
+        // Hard ground crash after cooldown -> loses 100 pts
+        quad.crash_penalty_cooldown = 0.0;
+        quad.pos = Vec3::new(15.0, 0.08, 43.2);
+        quad.vel = Vec3::new(0.0, -8.0, 0.0);
+        quad.on_ground = false;
+        for _ in 0..5 {
+            quad.step(StickInput::default(), &mut cfg, dive);
+        }
+        assert_eq!(quad.score, 350, "Hard ground crash in Freestyle should deduct 100 pts");
     }
 }

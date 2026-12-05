@@ -1263,6 +1263,8 @@ pub struct Config {
     /// Auto DVR: record lightweight blackbox flight replays in the background during flight.
     pub auto_dvr: bool,
     pub best_laps_ms: [u32; NUM_TRACKS],
+    pub best_freestyle_scores: [u32; NUM_TRACKS],
+    pub best_race_scores: [u32; NUM_TRACKS],
 }
 
 impl Default for Config {
@@ -1328,11 +1330,38 @@ impl Default for Config {
             bt_wifi_autopause: true,
             auto_dvr: true,
             best_laps_ms: [0; NUM_TRACKS],
+            best_freestyle_scores: [0; NUM_TRACKS],
+            best_race_scores: [0; NUM_TRACKS],
         }
     }
 }
 
 impl Config {
+    /// Returns the stored top score for the given map index and game mode.
+    #[inline]
+    pub fn top_score(&self, track_index: usize, mode: GameMode) -> u32 {
+        let idx = track_index.min(NUM_TRACKS - 1);
+        match mode {
+            GameMode::Freestyle => self.best_freestyle_scores[idx],
+            GameMode::Race => self.best_race_scores[idx],
+        }
+    }
+
+    /// Records a score for the given map index and game mode. Returns `true` if a new top score was set.
+    #[inline]
+    pub fn record_score(&mut self, track_index: usize, mode: GameMode, score: u32) -> bool {
+        let idx = track_index.min(NUM_TRACKS - 1);
+        let slot = match mode {
+            GameMode::Freestyle => &mut self.best_freestyle_scores[idx],
+            GameMode::Race => &mut self.best_race_scores[idx],
+        };
+        if score > *slot {
+            *slot = score;
+            true
+        } else {
+            false
+        }
+    }
     /// Switch quad preset and load its real-world physical stock specs (grams, drag, grip, motor lag).
     pub fn set_quad(&mut self, new_quad: QuadClass) {
         self.quad = new_quad;
@@ -1653,6 +1682,18 @@ impl Config {
                 "best3" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[3] = ms; },
                 "best4" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[4] = ms; },
                 "best5" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[5] = ms; },
+                "best_fs0" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[0] = s; },
+                "best_fs1" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[1] = s; },
+                "best_fs2" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[2] = s; },
+                "best_fs3" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[3] = s; },
+                "best_fs4" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[4] = s; },
+                "best_fs5" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[5] = s; },
+                "best_race0" => if let Ok(s) = v.parse() { cfg.best_race_scores[0] = s; },
+                "best_race1" => if let Ok(s) = v.parse() { cfg.best_race_scores[1] = s; },
+                "best_race2" => if let Ok(s) = v.parse() { cfg.best_race_scores[2] = s; },
+                "best_race3" => if let Ok(s) = v.parse() { cfg.best_race_scores[3] = s; },
+                "best_race4" => if let Ok(s) = v.parse() { cfg.best_race_scores[4] = s; },
+                "best_race5" => if let Ok(s) = v.parse() { cfg.best_race_scores[5] = s; },
                 _ => {}
             }
         }
@@ -1792,7 +1833,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_craft_speed={}\nosd_warnings={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\n",
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_craft_speed={}\nosd_warnings={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\nbest_fs0={}\nbest_fs1={}\nbest_fs2={}\nbest_fs3={}\nbest_fs4={}\nbest_fs5={}\nbest_race0={}\nbest_race1={}\nbest_race2={}\nbest_race3={}\nbest_race4={}\nbest_race5={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1850,6 +1891,18 @@ impl Config {
             self.best_laps_ms[3],
             self.best_laps_ms[4],
             self.best_laps_ms[5],
+            self.best_freestyle_scores[0],
+            self.best_freestyle_scores[1],
+            self.best_freestyle_scores[2],
+            self.best_freestyle_scores[3],
+            self.best_freestyle_scores[4],
+            self.best_freestyle_scores[5],
+            self.best_race_scores[0],
+            self.best_race_scores[1],
+            self.best_race_scores[2],
+            self.best_race_scores[3],
+            self.best_race_scores[4],
+            self.best_race_scores[5],
         )
     }
 
@@ -2097,5 +2150,23 @@ mod tests {
             assert_eq!(parsed.best_laps_ms[4], 16_420);
             assert_eq!(parsed.best_laps_ms[5], 22_890);
         }
+    }
+
+    #[test]
+    fn test_top_scores_per_map_and_mode_roundtrip() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.top_score(0, GameMode::Freestyle), 0);
+        assert_eq!(cfg.top_score(2, GameMode::Race), 0);
+
+        assert!(cfg.record_score(0, GameMode::Freestyle, 650));
+        assert!(!cfg.record_score(0, GameMode::Freestyle, 400));
+        assert!(cfg.record_score(2, GameMode::Race, 1200));
+        assert!(cfg.record_score(5, GameMode::Freestyle, 950));
+
+        let parsed = Config::parse_from_str(&cfg.serialize_to_string());
+        assert_eq!(parsed.top_score(0, GameMode::Freestyle), 650);
+        assert_eq!(parsed.top_score(0, GameMode::Race), 0);
+        assert_eq!(parsed.top_score(2, GameMode::Race), 1200);
+        assert_eq!(parsed.top_score(5, GameMode::Freestyle), 950);
     }
 }

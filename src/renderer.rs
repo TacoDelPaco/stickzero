@@ -4020,7 +4020,10 @@ impl Renderer {
         let cy = h / 2;
 
         // Post-Flight Betaflight Stats Card when Disarmed after flying or when Battery is Empty!
-        if (!quad.armed && (quad.has_flown || quad.battery_empty)) || quad.battery_empty {
+        // Disabled while upside down or crashed so crash-flip / turtle recovery isn't obstructed.
+        let show_stats = quad.battery_empty
+            || (!quad.armed && quad.has_flown && !quad.is_upside_down_or_crashed());
+        if show_stats {
             self.draw_post_flight_stats(quad, cfg);
             return;
         }
@@ -4090,6 +4093,11 @@ impl Renderer {
                 let secs = ft % 60;
                 let t_str = format!("{mins:02}:{secs:02}");
                 self.draw_text(cx - 15 * s, 3 * s, &t_str, white, s, true);
+                let top = cfg.top_score(cfg.track_index, GameMode::Freestyle);
+                if top > 0 {
+                    let b_str = format!("TOP {top}");
+                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, 13 * s, &b_str, green, s, true);
+                }
             }
         }
 
@@ -4150,12 +4158,22 @@ impl Renderer {
             if quad.arm_blocked_throttle {
                 self.draw_text(cx - 42 * s, cy - 22 * s, "THROTTLE HIGH", red, s, true);
             } else if quad.arm_aux_connected && !quad.armed {
-                self.draw_text(cx - 24 * s, cy - 22 * s, "DISARMED", yellow, s, true);
-                let hint = match cfg.aux_arm {
-                    AuxBinding::Button { .. } => "PRESS ARM BUTTON",
-                    _ => "FLIP ARM SWITCH",
-                };
-                self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+                if quad.turtle_mode {
+                    self.draw_text(cx - 36 * s, cy - 22 * s, "TURTLE READY", yellow, s, true);
+                    let hint = "ARM TO CRASH FLIP";
+                    self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+                } else {
+                    self.draw_text(cx - 24 * s, cy - 22 * s, "DISARMED", yellow, s, true);
+                    let hint = if quad.on_ground && quad.inverted && quad.turtle_aux_connected {
+                        "ENGAGE CRASH FLIP + ARM"
+                    } else {
+                        match cfg.aux_arm {
+                            AuxBinding::Button { .. } => "PRESS ARM BUTTON",
+                            _ => "FLIP ARM SWITCH",
+                        }
+                    };
+                    self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+                }
             } else if !quad.arm_aux_connected
                 && quad.on_ground
                 && !quad.has_flown
@@ -4192,7 +4210,9 @@ impl Renderer {
                 let tw = (quad.combo_text.len() as i32) * 6 * s;
                 self.draw_text(cx - tw / 2, 32 * s, quad.combo_text, yellow, s, true);
             } else if quad.on_ground && quad.inverted {
-                let prompt = if quad.turtle_aux_connected {
+                let prompt = if quad.turtle_aux_connected && quad.arm_aux_connected {
+                    "DISARM FOR CRASH FLIP"
+                } else if quad.turtle_aux_connected {
                     "TURTLE: PRESS CRASH FLIP"
                 } else {
                     "TURTLE: ROLL TO FLIP"
@@ -4259,12 +4279,18 @@ impl Renderer {
         let ft = quad.flight_time as u32;
         let mins = ft / 60;
         let secs = ft % 60;
+        let top = cfg.top_score(cfg.track_index, cfg.game_mode).max(quad.score);
+        let score_str = if top > 0 {
+            format!("{} (TOP {})", quad.score, top)
+        } else {
+            format!("{} PTS", quad.score)
+        };
         let lines = [
             ("FLIGHT TIME", format!("{mins:02}:{secs:02}")),
             ("USED MAH", format!("{:.0} mAh", quad.mah_used)),
             ("MIN VOLTAGE", format!("{:.2} V", quad.min_cell_voltage)),
             ("MAX SPEED", format!("{:.0} KPH", quad.max_speed_kmh)),
-            ("SCORE", format!("{} PTS", quad.score)),
+            ("SCORE", score_str),
         ];
 
         for (i, (k, v)) in lines.iter().enumerate() {
@@ -4966,6 +4992,11 @@ impl Renderer {
                 self.ui_draw_text(cx + cw - (idx_tag.len() as i32) * 6 - 5, cy + 5, &idx_tag, ui.sel_border, 1, false);
 
                 self.ui_draw_text(cx + 6, cy + 21, track.name, ui.title, 1, false);
+                let top = cfg.top_score(cfg.track_index, cfg.game_mode);
+                if top > 0 {
+                    let top_s = format!("TOP {top}");
+                    self.ui_draw_text(cx + cw - (top_s.len() as i32) * 6 - 5, cy + 21, &top_s, ui.ok, 1, false);
+                }
                 let sub: String = track.subtitle.chars().take(30).collect();
                 self.ui_draw_text(cx + 6, cy + 31, &sub, ui.val, 1, false);
                 self.draw_track_minimap(cx + 6, cy + 42, cw - 12, 64, track, ui);
