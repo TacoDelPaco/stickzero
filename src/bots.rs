@@ -626,4 +626,31 @@ mod tests {
         assert_eq!(swarm.bots[0].pos.x, p0.x);
         assert_eq!(swarm.bots[0].pos.z, p0.z);
     }
+
+    #[test]
+    fn test_bots_race_on_whoop_pvc_and_playground() {
+        for ti in [4usize, 5usize] {
+            let track = &TRACKS[ti];
+            let mut cfg = Config::default();
+            cfg.track_index = ti;
+            cfg.game_mode = GameMode::Race;
+            cfg.bot_difficulty = BotDifficulty::Hard;
+            cfg.race_laps = 3;
+            let mut quad = QuadState::spawn(track, &cfg);
+            quad.armed = true;
+            quad.lap_started = true;
+
+            let mut swarm = BotSwarm::spawn(track, &cfg);
+            for _ in 0..(60 * 20) {
+                swarm.step(1.0 / 60.0, track, &cfg, &quad);
+            }
+            let b0_gates = (swarm.bots[0].lap - 1) as usize * track.gates.len() + swarm.bots[0].next_gate;
+            let b1_gates = (swarm.bots[1].lap - 1) as usize * track.gates.len() + swarm.bots[1].next_gate;
+            assert!(
+                b0_gates >= 6 && b1_gates >= 6,
+                "Bots should smoothly race track '{}', got b0={b0_gates} b1={b1_gates}",
+                track.name
+            );
+        }
+    }
 }

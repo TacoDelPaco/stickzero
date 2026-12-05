@@ -452,6 +452,58 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.render_flight(&qb, &cfg, bando, st_m, 60, 1.4);
     png::save_rgb565_png(&dir.join("bando-summer-comic-640.png"), 640, 360, &*renderer.fb)?;
 
+    // 11. Whoop PVC & Playground Summer Cel-Shaded previews at 640x360 + Track Selector minimaps
+    cfg.render_style = RenderStyle::CelShaded;
+    cfg.theme = VisualTheme::Summer;
+    cfg.analog_filter = false;
+    cfg.track_index = 4;
+    cfg.game_mode = config::GameMode::Race;
+    let whoop_pvc = &TRACKS[4];
+    let mut qpvc = QuadState::spawn(whoop_pvc, &cfg);
+    qpvc.pos = Vec3::new(-0.8, 2.2, 2.5);
+    qpvc.vel = Vec3::new(0.4, 0.1, 13.5);
+    qpvc.on_ground = false;
+    qpvc.rot = Quat::from_axis_angle(Vec3::UP, 0.04)
+        .mul(Quat::from_axis_angle(Vec3::FORWARD, -0.10))
+        .mul(Quat::from_axis_angle(Vec3::RIGHT, 0.14));
+    qpvc.lap_time = 8.42;
+    qpvc.flight_time = 26.0;
+    qpvc.mah_used = 92.0;
+    qpvc.throttle_pct = 58;
+    qpvc.cell_voltage = 3.96;
+    renderer.set_size(640, 360);
+    seed_demo_stick_trail(&mut renderer, st_m);
+    renderer.render_flight(&qpvc, &cfg, whoop_pvc, st_m, 60, 1.2);
+    png::save_rgb565_png(&dir.join("whoop-pvc-summer-640.png"), 640, 360, &*renderer.fb)?;
+
+    renderer.set_size(SCREEN_W, SCREEN_H);
+    renderer.render_main_menu(&cfg, 1, &input, None, 1.4);
+    png::save_rgb565_png(&dir.join("whoop-pvc-menu-320.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
+    cfg.track_index = 5;
+    cfg.game_mode = config::GameMode::Freestyle;
+    let playground = &TRACKS[5];
+    let mut qpg = QuadState::spawn(playground, &cfg);
+    qpg.pos = Vec3::new(-4.0, 4.4, 4.0);
+    qpg.vel = Vec3::new(0.6, 0.2, 12.0);
+    qpg.on_ground = false;
+    qpg.rot = Quat::from_axis_angle(Vec3::UP, 0.08)
+        .mul(Quat::from_axis_angle(Vec3::FORWARD, -0.12))
+        .mul(Quat::from_axis_angle(Vec3::RIGHT, 0.08));
+    qpg.score = 950;
+    qpg.flight_time = 38.0;
+    qpg.mah_used = 114.0;
+    qpg.throttle_pct = 52;
+    qpg.cell_voltage = 3.91;
+    renderer.set_size(640, 360);
+    seed_demo_stick_trail(&mut renderer, st_m);
+    renderer.render_flight(&qpg, &cfg, playground, st_m, 60, 1.2);
+    png::save_rgb565_png(&dir.join("playground-summer-640.png"), 640, 360, &*renderer.fb)?;
+
+    renderer.set_size(SCREEN_W, SCREEN_H);
+    renderer.render_main_menu(&cfg, 1, &input, None, 2.2);
+    png::save_rgb565_png(&dir.join("playground-menu-320.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+
     println!("Saved CardputerZero preview PNGs to {}", dir.display());
     Ok(())
 }

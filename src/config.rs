@@ -7,6 +7,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::tracks::NUM_TRACKS;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum QuadClass {
     Air75II,
@@ -1260,7 +1262,7 @@ pub struct Config {
     pub bt_wifi_autopause: bool,
     /// Auto DVR: record lightweight blackbox flight replays in the background during flight.
     pub auto_dvr: bool,
-    pub best_laps_ms: [u32; 4],
+    pub best_laps_ms: [u32; NUM_TRACKS],
 }
 
 impl Default for Config {
@@ -1325,7 +1327,7 @@ impl Default for Config {
             imu_briefing_seen: false,
             bt_wifi_autopause: true,
             auto_dvr: true,
-            best_laps_ms: [0; 4],
+            best_laps_ms: [0; NUM_TRACKS],
         }
     }
 }
@@ -1618,7 +1620,7 @@ impl Config {
                 "game_mode" => cfg.game_mode = if v == "race" { GameMode::Race } else { GameMode::Freestyle },
                 "race_laps" => if let Ok(n) = v.parse::<u8>() { cfg.race_laps = n.min(20); },
                 "bots" => cfg.bot_difficulty = BotDifficulty::parse(v),
-                "track" => if let Ok(i) = v.parse::<usize>() { cfg.track_index = i.min(3); },
+                "track" => if let Ok(i) = v.parse::<usize>() { cfg.track_index = i.min(NUM_TRACKS - 1); },
                 "stick_mode" => cfg.stick_mode = if v == "mode1" { StickMode::Mode1 } else { StickMode::Mode2 },
                 "throttle_mode" => cfg.throttle_mode = if v == "pad" { ThrottleMode::GamepadCenter } else { ThrottleMode::RcFull },
                 "invert_pitch" => cfg.invert_pitch = v == "1",
@@ -1649,6 +1651,8 @@ impl Config {
                 "best1" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[1] = ms; },
                 "best2" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[2] = ms; },
                 "best3" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[3] = ms; },
+                "best4" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[4] = ms; },
+                "best5" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[5] = ms; },
                 _ => {}
             }
         }
@@ -1788,7 +1792,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_craft_speed={}\nosd_warnings={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\n",
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_craft_speed={}\nosd_warnings={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1844,6 +1848,8 @@ impl Config {
             self.best_laps_ms[1],
             self.best_laps_ms[2],
             self.best_laps_ms[3],
+            self.best_laps_ms[4],
+            self.best_laps_ms[5],
         )
     }
 
@@ -2076,6 +2082,20 @@ mod tests {
             let parsed = Config::parse_from_str(&cfg.serialize_to_string());
             assert_eq!(parsed.race_laps, 5);
             assert_eq!(parsed.bot_difficulty, diff);
+        }
+    }
+
+    #[test]
+    fn test_new_tracks_and_best_laps_roundtrip() {
+        for ti in [4usize, 5usize] {
+            let mut cfg = Config::default();
+            cfg.track_index = ti;
+            cfg.best_laps_ms[4] = 16_420;
+            cfg.best_laps_ms[5] = 22_890;
+            let parsed = Config::parse_from_str(&cfg.serialize_to_string());
+            assert_eq!(parsed.track_index, ti);
+            assert_eq!(parsed.best_laps_ms[4], 16_420);
+            assert_eq!(parsed.best_laps_ms[5], 22_890);
         }
     }
 }

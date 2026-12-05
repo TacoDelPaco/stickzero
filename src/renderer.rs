@@ -511,6 +511,24 @@ fn cel_struct_ramp(color: StructureColor, theme: VisualTheme) -> (u16, u16, u16,
                 rgb565(196, 124, 42),
                 rgb565(120, 70, 36),
             ),
+            StructureColor::PvcWhite => (
+                rgb565(255, 248, 238),
+                rgb565(250, 236, 222),
+                rgb565(216, 202, 212),
+                rgb565(174, 160, 184),
+            ),
+            StructureColor::PlasticBlue => (
+                rgb565(106, 206, 255),
+                rgb565(68, 168, 240),
+                rgb565(46, 122, 198),
+                rgb565(32, 86, 156),
+            ),
+            StructureColor::PlasticYellow => (
+                rgb565(255, 236, 86),
+                rgb565(255, 214, 52),
+                rgb565(234, 174, 34),
+                rgb565(196, 132, 32),
+            ),
         },
         VisualTheme::Night => match color {
             StructureColor::Concrete => (
@@ -555,6 +573,24 @@ fn cel_struct_ramp(color: StructureColor, theme: VisualTheme) -> (u16, u16, u16,
                 rgb565(112, 98, 56),
                 rgb565(64, 54, 36),
             ),
+            StructureColor::PvcWhite => (
+                rgb565(228, 236, 248),
+                rgb565(204, 218, 236),
+                rgb565(158, 176, 204),
+                rgb565(118, 136, 168),
+            ),
+            StructureColor::PlasticBlue => (
+                rgb565(78, 182, 248),
+                rgb565(52, 148, 224),
+                rgb565(34, 104, 180),
+                rgb565(22, 72, 136),
+            ),
+            StructureColor::PlasticYellow => (
+                rgb565(244, 222, 82),
+                rgb565(224, 198, 58),
+                rgb565(184, 156, 40),
+                rgb565(142, 116, 30),
+            ),
         },
         _ => match color {
             StructureColor::Concrete => (
@@ -598,6 +634,24 @@ fn cel_struct_ramp(color: StructureColor, theme: VisualTheme) -> (u16, u16, u16,
                 rgb565(236, 194, 62),
                 rgb565(198, 148, 42),
                 rgb565(132, 90, 32),
+            ),
+            StructureColor::PvcWhite => (
+                rgb565(255, 255, 255),
+                rgb565(246, 248, 252),
+                rgb565(222, 228, 238),
+                rgb565(192, 202, 218),
+            ),
+            StructureColor::PlasticBlue => (
+                rgb565(86, 204, 255),
+                rgb565(52, 168, 252),
+                rgb565(34, 130, 224),
+                rgb565(24, 96, 184),
+            ),
+            StructureColor::PlasticYellow => (
+                rgb565(255, 246, 84),
+                rgb565(255, 230, 52),
+                rgb565(244, 204, 34),
+                rgb565(216, 168, 24),
             ),
         },
     }
@@ -2426,6 +2480,24 @@ impl Renderer {
                         rgb565(30, 22, 6),
                         rgb565(255, 228, 88), // Neon Gold hay bales
                     ),
+                    StructureColor::PvcWhite => (
+                        rgb565(24, 48, 62),
+                        rgb565(16, 36, 48),
+                        rgb565(10, 24, 34),
+                        rgb565(235, 250, 255), // Bright Ice-White PVC pipes
+                    ),
+                    StructureColor::PlasticBlue => (
+                        rgb565(12, 34, 72),
+                        rgb565(8, 24, 54),
+                        rgb565(6, 16, 38),
+                        rgb565(72, 200, 255), // Electric Sky-Blue plastic
+                    ),
+                    StructureColor::PlasticYellow => (
+                        rgb565(58, 52, 10),
+                        rgb565(44, 38, 8),
+                        rgb565(30, 26, 6),
+                        rgb565(255, 244, 78), // High-Vis Neon Yellow plastic
+                    ),
                 }
             } else {
                 match color {
@@ -2470,6 +2542,24 @@ impl Renderer {
                         rgb565(202, 166, 62),
                         rgb565(168, 134, 46),
                         rgb565(112, 86, 26),
+                    ),
+                    StructureColor::PvcWhite => (
+                        rgb565(242, 244, 248),
+                        rgb565(216, 222, 232),
+                        rgb565(178, 186, 200),
+                        rgb565(122, 132, 148),
+                    ),
+                    StructureColor::PlasticBlue => (
+                        rgb565(56, 174, 245),
+                        rgb565(36, 136, 218),
+                        rgb565(24, 102, 178),
+                        rgb565(16, 64, 120),
+                    ),
+                    StructureColor::PlasticYellow => (
+                        rgb565(250, 226, 58),
+                        rgb565(234, 194, 38),
+                        rgb565(198, 154, 24),
+                        rgb565(136, 98, 18),
                     ),
                 }
             }
@@ -3439,6 +3529,11 @@ impl Renderer {
                         StructureColor::Foliage | StructureColor::Hay => {
                             0.045 + (eff_thick * 0.009).min(0.055)
                         }
+                        StructureColor::PvcWhite
+                        | StructureColor::PlasticBlue
+                        | StructureColor::PlasticYellow => {
+                            0.030 + (eff_thick * 0.006).min(0.035)
+                        }
                     } * low_diffract;
                     raw_occ = (raw_occ + add).min(0.40);
                     if raw_occ >= 0.40 {
@@ -3981,7 +4076,7 @@ impl Renderer {
                 let rem = secs - (mins as f32) * 60.0;
                 let t_str = format!("{mins}:{rem:05.2}");
                 self.draw_text(cx - (t_str.len() as i32) * 3 * s, 3 * s, &t_str, white, s, true);
-                let best = cfg.best_laps_ms[cfg.track_index.min(3)];
+                let best = cfg.best_laps_ms[cfg.track_index.min(cfg.best_laps_ms.len() - 1)];
                 if best > 0 {
                     let bs = best as f32 / 1000.0;
                     let bm = (bs / 60.0) as u32;
@@ -4526,6 +4621,9 @@ impl Renderer {
         let tree_col = blend_rgb565(ui.header_bg, rgb565(70, 165, 70), 5);
         let hay_col = blend_rgb565(ui.header_bg, rgb565(220, 185, 70), 5);
         let fence_col = blend_rgb565(ui.header_bg, rgb565(150, 105, 65), 4);
+        let pvc_col = blend_rgb565(ui.header_bg, rgb565(230, 238, 248), 5);
+        let blue_col = blend_rgb565(ui.header_bg, rgb565(64, 178, 250), 5);
+        let yellow_col = blend_rgb565(ui.header_bg, rgb565(248, 214, 58), 5);
         for s in track.structures {
             let (sx0, sy1) = map_pt(s.min.x, s.min.z);
             let (sx1, sy0) = map_pt(s.max.x, s.max.z);
@@ -4537,6 +4635,9 @@ impl Renderer {
                 StructureColor::Foliage => tree_col,
                 StructureColor::Hay => hay_col,
                 StructureColor::Wood | StructureColor::DarkWood => fence_col,
+                StructureColor::PvcWhite => pvc_col,
+                StructureColor::PlasticBlue => blue_col,
+                StructureColor::PlasticYellow => yellow_col,
                 _ => struct_col,
             };
             self.ui_fill_rect(rx, ry, rw, rh, col);

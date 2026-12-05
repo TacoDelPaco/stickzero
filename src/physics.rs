@@ -1677,7 +1677,7 @@ impl QuadState {
                             self.score += 500;
                             let ms = (self.lap_time * 1000.0) as u32;
                             self.last_lap_ms = ms;
-                            let ti = cfg.track_index.min(3);
+                            let ti = cfg.track_index.min(cfg.best_laps_ms.len() - 1);
                             let is_pb = ms > 1000 && (cfg.best_laps_ms[ti] == 0 || ms < cfg.best_laps_ms[ti]);
                             if is_pb {
                                 cfg.best_laps_ms[ti] = ms;
