@@ -3196,6 +3196,21 @@ mod tests {
         assert!(quad.turtle_active, "Quad must stay in Crash Flip until disarmed");
         assert_eq!(quad.throttle_pct, 0, "Normal throttle must remain disabled until disarmed and re-armed");
 
+        // Disarm while Crash Flip switch is STILL ON -> must keep Crash Flip enabled!
+        quad.apply_aux(aux_disarm_turtle, idle, &mut cfg);
+        assert!(!quad.armed);
+        assert!(quad.turtle_mode, "Crash Flip must remain enabled while switch is still on");
+        quad.step(idle, &mut cfg, track);
+        assert!(!quad.turtle_active);
+
+        // Re-arm with Crash Flip switch STILL ON -> stays in Crash Flip (no normal throttle)
+        quad.apply_aux(aux_turtle_while_armed, idle, &mut cfg);
+        assert!(quad.armed);
+        assert!(quad.turtle_mode, "Re-arming with Crash Flip switch still on must stay in Crash Flip");
+        quad.step(throttle_up, &mut cfg, track);
+        assert!(quad.turtle_active);
+        assert_eq!(quad.throttle_pct, 0, "Normal throttle must stay disabled while Crash Flip switch is still on");
+
         // Disarm with Crash Flip switch OFF -> exits Crash Flip cleanly
         let aux_disarm_off = AuxInputs {
             arm_aux_connected: true,

@@ -4546,9 +4546,15 @@ impl Renderer {
                 self.draw_text(cx - 42 * s, cy - 22 * s, "THROTTLE HIGH", red, s, true);
             } else if quad.arm_aux_connected && !quad.armed {
                 if quad.turtle_mode {
-                    self.draw_text(cx - 36 * s, cy - 22 * s, "TURTLE READY", yellow, s, true);
-                    let hint = "ARM TO CRASH FLIP";
-                    self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+                    if quad.inverted {
+                        self.draw_text(cx - 36 * s, cy - 22 * s, "TURTLE READY", yellow, s, true);
+                        let hint = "ARM TO CRASH FLIP";
+                        self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
+                    } else {
+                        self.draw_text(cx - 39 * s, cy - 22 * s, "CRASH FLIP ON", yellow, s, true);
+                        let hint = "DISENGAGE CRASH FLIP + REARM";
+                        self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, green, s, true);
+                    }
                 } else {
                     self.draw_text(cx - 24 * s, cy - 22 * s, "DISARMED", yellow, s, true);
                     let hint = if quad.on_ground && quad.inverted && quad.turtle_aux_connected {
@@ -4588,7 +4594,7 @@ impl Renderer {
                 let sub = if quad.inverted {
                     "PUSH ROLL / PITCH"
                 } else if quad.arm_aux_connected {
-                    "DISARM + REARM TO FLY"
+                    "DISENGAGE CRASH FLIP + REARM"
                 } else if quad.turtle_aux_connected {
                     "RELEASE CRASH FLIP"
                 } else {
