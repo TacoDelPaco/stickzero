@@ -108,6 +108,28 @@ impl DroneAudioProfile {
                 diff_mix: 0.058,
                 arm_freqs: [980.0, 1320.0, 1760.0],
             },
+            // Happymodel Mobula7 Freestyle HD: RS0802 25000KV + HQProp 40mm 3-blade ducted props -> snappy bright tri-blade rip
+            QuadClass::Mobula7FreestyleHD => Self {
+                idle_hz: 335.0,
+                span_hz: 1210.0,
+                thr_exp: 0.79,
+                max_hz: 2380.0,
+                spool_alpha: 0.0032,
+                sub_amp: 0.05,
+                h2_amp: 0.34,
+                h3_amp: 0.26,
+                h4_amp: 0.09,
+                grit: 0.10,
+                wash_lfo_hz: 21.0,
+                wash_depth: 0.088,
+                noise_lp: 0.17,
+                wind_gain: 0.09,
+                wash_noise_gain: 0.135,
+                motor_gain_idle: 0.053,
+                motor_gain_full: 0.160,
+                diff_mix: 0.057,
+                arm_freqs: [1180.0, 1580.0, 2120.0],
+            },
             // 3" Sub-120g Toothpick: open 3" props, 2S/3S -> snappy mid-high open-air zip & rip
             QuadClass::Toothpick3 => Self {
                 idle_hz: 215.0,
@@ -187,6 +209,7 @@ fn quad_to_u8(quad: QuadClass) -> u8 {
         QuadClass::Toothpick3 => 3,
         QuadClass::Freestyle5 => 4,
         QuadClass::Racer5 => 5,
+        QuadClass::Mobula7FreestyleHD => 6,
     }
 }
 
@@ -198,6 +221,7 @@ fn quad_from_u8(v: u8) -> QuadClass {
         3 => QuadClass::Toothpick3,
         4 => QuadClass::Freestyle5,
         5 => QuadClass::Racer5,
+        6 => QuadClass::Mobula7FreestyleHD,
         _ => QuadClass::Air75II,
     }
 }
@@ -567,6 +591,7 @@ mod tests {
     #[test]
     fn test_drone_audio_profiles_match_each_quad_class() {
         let w65 = DroneAudioProfile::for_quad(QuadClass::Whoop65);
+        let mob7 = DroneAudioProfile::for_quad(QuadClass::Mobula7FreestyleHD);
         let air75 = DroneAudioProfile::for_quad(QuadClass::Air75II);
         let met75 = DroneAudioProfile::for_quad(QuadClass::Meteor75ProII);
         let tp3 = DroneAudioProfile::for_quad(QuadClass::Toothpick3);
@@ -574,7 +599,8 @@ mod tests {
         let fre5 = DroneAudioProfile::for_quad(QuadClass::Freestyle5);
 
         // Smaller high-KV whoops spin at noticeably higher blade-pass frequencies than 3" and 5" quads
-        assert!(w65.idle_hz > air75.idle_hz);
+        assert!(w65.idle_hz > mob7.idle_hz);
+        assert!(mob7.idle_hz > air75.idle_hz);
         assert!(air75.idle_hz > met75.idle_hz);
         assert!(met75.idle_hz > tp3.idle_hz);
         assert!(tp3.idle_hz > rac5.idle_hz);
@@ -584,11 +610,13 @@ mod tests {
         assert!(fre5.sub_amp > air75.sub_amp);
         assert!(rac5.grit > fre5.grit && fre5.grit > air75.grit);
         assert!(met75.h3_amp > air75.h3_amp, "45mm tri-blade Meteor75 should have stronger 3rd harmonic than 2-blade Air75");
+        assert!(mob7.h3_amp > air75.h3_amp, "40mm tri-blade Mobula7 HD should have stronger 3rd harmonic than 2-blade Air75");
 
         // All quad classes roundtrip through atomic u8 index
         for q in [
             QuadClass::Air75II,
             QuadClass::Meteor75ProII,
+            QuadClass::Mobula7FreestyleHD,
             QuadClass::Whoop65,
             QuadClass::Toothpick3,
             QuadClass::Freestyle5,

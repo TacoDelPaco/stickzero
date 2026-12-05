@@ -119,7 +119,7 @@ pub struct QuadState {
 impl QuadState {
     pub fn spawn(track: &Track, cfg: &Config) -> Self {
         let start_v = match cfg.battery_pack {
-            BatteryPack::LavaII580 | BatteryPack::LavaII680 | BatteryPack::Off => 4.35,
+            BatteryPack::LavaII480 | BatteryPack::LavaII580 | BatteryPack::LavaII680 | BatteryPack::Off => 4.35,
             BatteryPack::Stock => 4.20,
         };
         let start_armed = cfg.aux_arm == AuxBinding::None;
@@ -788,7 +788,7 @@ impl QuadState {
             }
             let soc = (1.0 - self.mah_used / pack_mah).clamp(0.0, 1.0);
             let full_v = match cfg.battery_pack {
-                BatteryPack::LavaII580 | BatteryPack::LavaII680 => 4.35,
+                BatteryPack::LavaII480 | BatteryPack::LavaII580 | BatteryPack::LavaII680 => 4.35,
                 _ => 4.20,
             };
             let resting = 3.30 + (full_v - 3.30) * soc;
@@ -3255,5 +3255,60 @@ mod tests {
             quad.step(StickInput::default(), &mut cfg, dive);
         }
         assert_eq!(quad.score, 350, "Hard ground crash in Freestyle should deduct 100 pts");
+    }
+
+    #[test]
+    fn test_mobula7_freestyle_hd_and_lava480_physics() {
+        use crate::config::QuadClass;
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Mobula7FreestyleHD);
+        cfg.set_battery_pack(BatteryPack::LavaII480);
+
+        let mut q = QuadState::spawn(track, &cfg);
+        assert!(
+            (q.cell_voltage - 4.35).abs() < 1e-4,
+            "Lava II 480mAh LiHV pack must start at 4.35V, got {:.3}V",
+            q.cell_voltage
+        );
+        q.armed = true;
+        q.on_ground = false;
+        q.pos = Vec3::new(0.0, 5.0, 0.0);
+        q.vel = Vec3::ZERO;
+        q.rot = Quat::IDENTITY;
+
+        // Calm hover near 32% throttle
+        let hover_stick = StickInput { throttle: 0.32, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..240 {
+            q.step(hover_stick, &mut cfg, track);
+        }
+        assert!(
+            q.vel.y.abs() < 3.5,
+            "Mobula7 Freestyle HD on Lava480 should hover calmly near 32% throttle, got vy={:.2} m/s",
+            q.vel.y
+        );
+
+        // Full-throttle climb accelerates faster on lighter Lava II 480mAh (37g) than heavier Lava II 680mAh (41g)
+        let measure_climb = |pack: BatteryPack| -> f32 {
+            let mut c = Config::default();
+            c.set_quad(QuadClass::Mobula7FreestyleHD);
+            c.set_battery_pack(pack);
+            let mut st = QuadState::spawn(track, &c);
+            st.armed = true;
+            st.on_ground = false;
+            st.pos = Vec3::new(0.0, 3.0, 0.0);
+            st.rot = Quat::IDENTITY;
+            let punch = StickInput { throttle: 0.90, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+            for _ in 0..120 {
+                st.step(punch, &mut c, track);
+            }
+            st.pos.y
+        };
+        let y_480 = measure_climb(BatteryPack::LavaII480);
+        let y_680 = measure_climb(BatteryPack::LavaII680);
+        assert!(
+            y_480 > y_680,
+            "Lighter Lava II 480mAh (37g, y={y_480:.2}m) must out-climb heavier Lava II 680mAh (41g, y={y_680:.2}m)"
+        );
     }
 }

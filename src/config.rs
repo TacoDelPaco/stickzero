@@ -1,6 +1,6 @@
-//! Configuration, BetaFPV whoop & quad presets (Air75 II, Meteor75 Pro II),
+//! Configuration, BetaFPV & Happymodel whoop & quad presets (Air75 II, Meteor75 Pro II, Mobula7 Freestyle HD),
 //! optional "The Zone"-style Drone Tuning (Thrust, Weight, Air Drag, Rotor Grip, Motor Resp, Thr Expo),
-//! Lava II 580mAh / 680mAh battery packs, Prop Wash (Off/Stock/Max),
+//! Lava II 480mAh / 580mAh / 680mAh battery packs, Prop Wash (Off/Stock/Max),
 //! Acro / Horizon / Angle flight modes, custom Betaflight Actual rates, UI Theme (Classic/Monokai),
 //! and radio AUX switch/button bindings.
 
@@ -13,6 +13,7 @@ use crate::tracks::NUM_TRACKS;
 pub enum QuadClass {
     Air75II,
     Meteor75ProII,
+    Mobula7FreestyleHD,
     Whoop65,
     Toothpick3,
     Freestyle5,
@@ -24,6 +25,7 @@ impl QuadClass {
         match self {
             Self::Air75II => "Air75 II 75mm",
             Self::Meteor75ProII => "Meteor75 Pro II",
+            Self::Mobula7FreestyleHD => "Mobula7 Freestyle HD",
             Self::Whoop65 => "65mm Whoop",
             Self::Toothpick3 => "3\" Toothpick",
             Self::Freestyle5 => "5\" Freestyle",
@@ -35,6 +37,7 @@ impl QuadClass {
         match self {
             Self::Air75II => "AIR75 II",
             Self::Meteor75ProII => "METEOR75",
+            Self::Mobula7FreestyleHD => "MOBULA7 HD",
             Self::Whoop65 => "WHOOP65",
             Self::Toothpick3 => "TPICK 3",
             Self::Freestyle5 => "FREE 5",
@@ -45,7 +48,8 @@ impl QuadClass {
     pub fn next(self) -> Self {
         match self {
             Self::Air75II => Self::Meteor75ProII,
-            Self::Meteor75ProII => Self::Whoop65,
+            Self::Meteor75ProII => Self::Mobula7FreestyleHD,
+            Self::Mobula7FreestyleHD => Self::Whoop65,
             Self::Whoop65 => Self::Toothpick3,
             Self::Toothpick3 => Self::Freestyle5,
             Self::Freestyle5 => Self::Racer5,
@@ -57,7 +61,8 @@ impl QuadClass {
         match self {
             Self::Air75II => Self::Racer5,
             Self::Meteor75ProII => Self::Air75II,
-            Self::Whoop65 => Self::Meteor75ProII,
+            Self::Mobula7FreestyleHD => Self::Meteor75ProII,
+            Self::Whoop65 => Self::Mobula7FreestyleHD,
             Self::Toothpick3 => Self::Whoop65,
             Self::Freestyle5 => Self::Toothpick3,
             Self::Racer5 => Self::Freestyle5,
@@ -67,7 +72,16 @@ impl QuadClass {
     /// True for ducted tinywhoops whose prop shrouds add strong edgewise bluff drag and cornering bite.
     #[inline]
     pub const fn is_ducted(self) -> bool {
-        matches!(self, Self::Air75II | Self::Meteor75ProII | Self::Whoop65)
+        matches!(
+            self,
+            Self::Air75II | Self::Meteor75ProII | Self::Mobula7FreestyleHD | Self::Whoop65
+        )
+    }
+
+    /// True for quads equipped with an HDZero digital video transmitter (toggles HDZero visual filter + OSD).
+    #[inline]
+    pub const fn is_hdzero(self) -> bool {
+        matches!(self, Self::Mobula7FreestyleHD)
     }
 
     /// Horizontal (XZ) collision radius in meters (compact for 65mm/75mm tinywhoops, wider for 3"/5").
@@ -75,7 +89,7 @@ impl QuadClass {
     pub const fn collision_radius_xy(self) -> f32 {
         match self {
             Self::Whoop65 => 0.085,
-            Self::Air75II => 0.095,
+            Self::Air75II | Self::Mobula7FreestyleHD => 0.095,
             Self::Meteor75ProII => 0.100,
             Self::Toothpick3 => 0.135,
             Self::Freestyle5 | Self::Racer5 => 0.185,
@@ -89,6 +103,7 @@ impl QuadClass {
         match self {
             Self::Whoop65 => 0.045,
             Self::Air75II => 0.050,
+            Self::Mobula7FreestyleHD => 0.052,
             Self::Meteor75ProII => 0.055,
             Self::Toothpick3 => 0.075,
             Self::Freestyle5 | Self::Racer5 => 0.100,
@@ -97,7 +112,7 @@ impl QuadClass {
 
     pub fn params(self) -> QuadParams {
         match self {
-            // BetaFPV Air75 II Freestyle 75mm (~21g dry + 12g Stock 450mAh = 33g, 36g w/ Lava580, 38g w/ Lava680)
+            // BetaFPV Air75 II Freestyle 75mm (~21g dry + 12g Stock 450mAh = 33g, 34g w/ Lava480, 35g w/ Lava580, 38g w/ Lava680)
             // 0802SE 23000KV + 40mm props: ~155g static thrust (~4.3:1 TWR on 580mAh, ~4.1:1 on 680mAh)
             Self::Air75II => QuadParams {
                 thrust_g: 155,
@@ -111,7 +126,7 @@ impl QuadClass {
                 mah: 450.0,
                 full_amp: 15.5,
             },
-            // BetaFPV Meteor75 Pro II 75mm (~31g dry + 13.5g Stock 550mAh = 45g, 46g w/ Lava580, 48g w/ Lava680)
+            // BetaFPV Meteor75 Pro II 75mm (~31g dry + 13.5g Stock 550mAh = 45g, 44g w/ Lava480, 45g w/ Lava580, 48g w/ Lava680)
             // 1102 22000KV + 45mm props: ~205g static thrust (~4.5:1 TWR on 580mAh, ~4.3:1 on 680mAh)
             Self::Meteor75ProII => QuadParams {
                 thrust_g: 205,
@@ -124,6 +139,21 @@ impl QuadClass {
                 ref_batt_g: 13.5,
                 mah: 550.0,
                 full_amp: 17.5,
+            },
+            // Happymodel Mobula7 Freestyle HD 75mm (24.5g dry w/ HDZero AIO5 + Lux 720p60 cam;
+            // 37g w/ Lava480, 39g w/ Lava580, 41g w/ Lava680)
+            // RS0802 25000KV + HQProp 1.6" (40mm) tri-blade: ~175g static thrust (~4.7:1 TWR on 480mAh, ~4.5:1 on 580mAh)
+            Self::Mobula7FreestyleHD => QuadParams {
+                thrust_g: 175,
+                air_drag: 45,     // 0.45 75mm ducted freestyle whoop bluff drag
+                rotor_grip: 60,   // 0.60 40mm HQProp tri-blade shrouded cornering bite
+                motor_lag_ms: 11, // 11 ms ultra-snappy 25000KV RS0802 Bluejay response
+                thr_mid: 32,      // 0.32
+                idle_accel: 0.22,
+                dry_mass_g: 24.5,
+                ref_batt_g: 12.6,
+                mah: 480.0,
+                full_amp: 16.8,
             },
             // 65mm Indoor Whoop (~18g dry + 8.5g 300mAh = 27g AUW, 0702 27000KV + 31mm props)
             Self::Whoop65 => QuadParams {
@@ -202,6 +232,7 @@ pub struct QuadParams {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BatteryPack {
+    LavaII480,
     LavaII580,
     LavaII680,
     Stock,
@@ -211,6 +242,7 @@ pub enum BatteryPack {
 impl BatteryPack {
     pub fn name(self) -> &'static str {
         match self {
+            Self::LavaII480 => "Lava II 480mAh",
             Self::LavaII580 => "Lava II 580mAh",
             Self::LavaII680 => "Lava II 680mAh",
             Self::Stock => "Stock Pack",
@@ -220,6 +252,7 @@ impl BatteryPack {
 
     pub fn short_name(self) -> &'static str {
         match self {
+            Self::LavaII480 => "Lava480",
             Self::LavaII580 => "Lava580",
             Self::LavaII680 => "Lava680",
             Self::Stock => "Stock",
@@ -229,16 +262,18 @@ impl BatteryPack {
 
     pub fn next(self) -> Self {
         match self {
+            Self::LavaII480 => Self::LavaII580,
             Self::LavaII580 => Self::LavaII680,
             Self::LavaII680 => Self::Stock,
             Self::Stock => Self::Off,
-            Self::Off => Self::LavaII580,
+            Self::Off => Self::LavaII480,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::LavaII580 => Self::Off,
+            Self::LavaII480 => Self::Off,
+            Self::LavaII580 => Self::LavaII480,
             Self::LavaII680 => Self::LavaII580,
             Self::Stock => Self::LavaII680,
             Self::Off => Self::Stock,
@@ -249,6 +284,14 @@ impl BatteryPack {
     pub fn specs(self, quad: &QuadParams) -> (f32, f32, f32) {
         let is_1s_whoop = quad.dry_mass_g <= 40.0;
         match self {
+            // BetaFPV LAVA II 1S 480mAh 95C LiHV (4.35V, 12.6g, BT2.0, Z-folding low-IR cell)
+            Self::LavaII480 => {
+                if is_1s_whoop {
+                    (480.0, 12.6, 0.24)
+                } else {
+                    (quad.mah * 0.95, (quad.ref_batt_g * 0.92).round(), 0.24)
+                }
+            }
             Self::LavaII580 => {
                 if is_1s_whoop {
                     (580.0, 14.4, 0.22)
@@ -1365,9 +1408,13 @@ impl Config {
     /// Switch quad preset and load its real-world physical stock specs (grams, drag, grip, motor lag).
     pub fn set_quad(&mut self, new_quad: QuadClass) {
         self.quad = new_quad;
-        if !matches!(new_quad, QuadClass::Air75II | QuadClass::Meteor75ProII)
-            && matches!(self.battery_pack, BatteryPack::LavaII580 | BatteryPack::LavaII680)
-        {
+        if !matches!(
+            new_quad,
+            QuadClass::Air75II | QuadClass::Meteor75ProII | QuadClass::Mobula7FreestyleHD
+        ) && matches!(
+            self.battery_pack,
+            BatteryPack::LavaII480 | BatteryPack::LavaII580 | BatteryPack::LavaII680
+        ) {
             self.battery_pack = BatteryPack::Stock;
         }
         self.reset_drone_tuning();
@@ -1565,6 +1612,7 @@ impl Config {
                 "quad" => cfg.quad = match v {
                     "air75ii" => QuadClass::Air75II,
                     "meteor75proii" | "meteor85proii" => QuadClass::Meteor75ProII,
+                    "mobula7hd" | "mobula7" | "mobula7freestylehd" => QuadClass::Mobula7FreestyleHD,
                     "whoop65" => QuadClass::Whoop65,
                     "toothpick3" => QuadClass::Toothpick3,
                     "freestyle5" => QuadClass::Freestyle5,
@@ -1572,6 +1620,7 @@ impl Config {
                     _ => QuadClass::Air75II,
                 },
                 "battery_pack" => cfg.battery_pack = match v {
+                    "lava480" => BatteryPack::LavaII480,
                     "lava580" => BatteryPack::LavaII580,
                     "lava680" => BatteryPack::LavaII680,
                     "stock" => BatteryPack::Stock,
@@ -1772,12 +1821,14 @@ impl Config {
         let quad = match self.quad {
             QuadClass::Air75II => "air75ii",
             QuadClass::Meteor75ProII => "meteor75proii",
+            QuadClass::Mobula7FreestyleHD => "mobula7hd",
             QuadClass::Whoop65 => "whoop65",
             QuadClass::Toothpick3 => "toothpick3",
             QuadClass::Freestyle5 => "freestyle5",
             QuadClass::Racer5 => "racer5",
         };
         let batt = match self.battery_pack {
+            BatteryPack::LavaII480 => "lava480",
             BatteryPack::LavaII580 => "lava580",
             BatteryPack::LavaII680 => "lava680",
             BatteryPack::Stock => "stock",
@@ -2168,5 +2219,72 @@ mod tests {
         assert_eq!(parsed.top_score(0, GameMode::Race), 0);
         assert_eq!(parsed.top_score(2, GameMode::Race), 1200);
         assert_eq!(parsed.top_score(5, GameMode::Freestyle), 950);
+    }
+
+    #[test]
+    fn test_mobula7_freestyle_hd_and_lava480_roundtrip() {
+        // Cycle through all 7 quads cleanly
+        let mut q = QuadClass::Air75II;
+        let expected_q = [
+            QuadClass::Air75II,
+            QuadClass::Meteor75ProII,
+            QuadClass::Mobula7FreestyleHD,
+            QuadClass::Whoop65,
+            QuadClass::Toothpick3,
+            QuadClass::Freestyle5,
+            QuadClass::Racer5,
+        ];
+        for &exp in &expected_q {
+            assert_eq!(q, exp);
+            assert_eq!(q.next().prev(), q);
+            q = q.next();
+        }
+        assert_eq!(q, QuadClass::Air75II);
+
+        // Only Mobula7 Freestyle HD toggles HDZero mode
+        assert!(QuadClass::Mobula7FreestyleHD.is_hdzero());
+        assert!(QuadClass::Mobula7FreestyleHD.is_ducted());
+        for &other in &expected_q {
+            if other != QuadClass::Mobula7FreestyleHD {
+                assert!(!other.is_hdzero());
+            }
+        }
+
+        // Cycle through all 5 battery packs including Lava II 480mAh
+        let mut b = BatteryPack::LavaII480;
+        let expected_b = [
+            BatteryPack::LavaII480,
+            BatteryPack::LavaII580,
+            BatteryPack::LavaII680,
+            BatteryPack::Stock,
+            BatteryPack::Off,
+        ];
+        for &exp in &expected_b {
+            assert_eq!(b, exp);
+            assert_eq!(b.next().prev(), b);
+            b = b.next();
+        }
+        assert_eq!(b, BatteryPack::LavaII480);
+
+        // Verify Mobula7 Freestyle HD + Lava II 480mAh AUW & persistence
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Mobula7FreestyleHD);
+        cfg.set_battery_pack(BatteryPack::LavaII480);
+        assert_eq!(cfg.quad, QuadClass::Mobula7FreestyleHD);
+        assert_eq!(cfg.battery_pack, BatteryPack::LavaII480);
+        assert_eq!(cfg.weight_g, 37, "24.5g dry + 12.6g Lava II 480mAh = 37g AUW");
+        assert_eq!(cfg.thrust_g, 175);
+
+        let text = cfg.serialize_to_string();
+        assert!(text.contains("quad=mobula7hd"));
+        assert!(text.contains("battery_pack=lava480"));
+        let parsed = Config::parse_from_str(&text);
+        assert_eq!(parsed.quad, QuadClass::Mobula7FreestyleHD);
+        assert_eq!(parsed.battery_pack, BatteryPack::LavaII480);
+        assert_eq!(parsed.weight_g, 37);
+
+        // Switching to a non-75mm quad resets Lava II 480mAh to Stock
+        cfg.set_quad(QuadClass::Freestyle5);
+        assert_eq!(cfg.battery_pack, BatteryPack::Stock);
     }
 }

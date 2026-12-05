@@ -614,7 +614,7 @@ fn main() {
             menu_time += dt;
         }
         let motors_sounding = !in_menu && quad.armed && (!quad.turtle_active || quad.motor_thr > 0.03);
-        audio.set_flying(motors_sounding, cfg.analog_filter);
+        audio.set_flying(motors_sounding, cfg.analog_filter && !cfg.quad.is_hdzero());
         input.poll(dt, in_menu, &cfg);
         let act = input.take_menu_actions();
 

@@ -778,6 +778,7 @@ fn quad_to_u8(q: QuadClass) -> u8 {
         QuadClass::Toothpick3 => 3,
         QuadClass::Freestyle5 => 4,
         QuadClass::Racer5 => 5,
+        QuadClass::Mobula7FreestyleHD => 6,
     }
 }
 
@@ -789,6 +790,7 @@ fn quad_from_u8(v: u8) -> QuadClass {
         3 => QuadClass::Toothpick3,
         4 => QuadClass::Freestyle5,
         5 => QuadClass::Racer5,
+        6 => QuadClass::Mobula7FreestyleHD,
         _ => QuadClass::Air75II,
     }
 }
@@ -799,6 +801,7 @@ fn battery_to_u8(b: BatteryPack) -> u8 {
         BatteryPack::LavaII680 => 1,
         BatteryPack::Stock => 2,
         BatteryPack::Off => 3,
+        BatteryPack::LavaII480 => 4,
     }
 }
 
@@ -807,6 +810,7 @@ fn battery_from_u8(v: u8) -> BatteryPack {
         0 => BatteryPack::LavaII580,
         1 => BatteryPack::LavaII680,
         2 => BatteryPack::Stock,
+        4 => BatteryPack::LavaII480,
         _ => BatteryPack::Off,
     }
 }
@@ -960,5 +964,22 @@ mod tests {
         ts_list.sort();
         assert_eq!(ts_list, vec![1003, 1004, 1005]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dvr_header_mobula7_and_lava480_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Mobula7FreestyleHD);
+        cfg.set_battery_pack(BatteryPack::LavaII480);
+        let quad = QuadState::spawn(&TRACKS[0], &cfg);
+        let hdr = ReplayHeader::from_flight(&cfg, &quad, 120, 4242);
+        let mut bytes = [0u8; HEADER_BYTES];
+        hdr.write_to(&mut bytes);
+        let parsed = ReplayHeader::read_from(&bytes).expect("parse header");
+        assert_eq!(parsed.quad_class(), QuadClass::Mobula7FreestyleHD);
+        assert_eq!(parsed.battery_pack(), BatteryPack::LavaII480);
+        let rcfg = ReplayClip { header: parsed, frames: Vec::new() }.render_config(&Config::default());
+        assert!(rcfg.quad.is_hdzero());
+        assert_eq!(rcfg.battery_pack, BatteryPack::LavaII480);
     }
 }

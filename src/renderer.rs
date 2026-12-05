@@ -695,6 +695,8 @@ pub struct Renderer {
     analog_last_pos: Option<Vec3>,
     /// Monotonic frame counter driving rolling analog hum bars & H-sync jitter.
     analog_frame: u32,
+    /// Simulated HDZero AIO5 VTX temperature in degrees Celsius (rises with RF power/throttle, cools with airflow).
+    hdzero_vtx_temp_c: f32,
     /// Reusable 1-row scratch buffer for zero-allocation analog H-sync tearing.
     row_scratch: Vec<u16>,
 }
@@ -727,6 +729,7 @@ impl Renderer {
             analog_last_flight_time: None,
             analog_last_pos: None,
             analog_frame: 0,
+            hdzero_vtx_temp_c: 42.0,
             row_scratch: vec![0u16; w],
         }
     }
@@ -883,6 +886,7 @@ impl Renderer {
         self.analog_ground_hold = 0;
         self.analog_last_flight_time = None;
         self.analog_last_pos = None;
+        self.hdzero_vtx_temp_c = 42.0;
     }
 
     pub fn push_stick_trail(&mut self, lx: f32, ly: f32, rx: f32, ry: f32) {
@@ -3161,6 +3165,7 @@ impl Renderer {
         let (arm_r, body_w, body_h, body_l, prop_r, ducted, tall_pack) = match quad_class {
             QuadClass::Whoop65 => (0.20, 0.08, 0.055, 0.09, 0.10, true, false),
             QuadClass::Air75II => (0.24, 0.09, 0.06, 0.10, 0.12, true, false),
+            QuadClass::Mobula7FreestyleHD => (0.24, 0.09, 0.063, 0.105, 0.12, true, false),
             QuadClass::Meteor75ProII => (0.26, 0.10, 0.065, 0.11, 0.13, true, false),
             QuadClass::Toothpick3 => (0.31, 0.08, 0.055, 0.11, 0.14, false, false),
             QuadClass::Freestyle5 => (0.42, 0.13, 0.075, 0.21, 0.19, false, true),
@@ -3387,42 +3392,68 @@ impl Renderer {
             }
         }
 
-        // 7. Realistic 5.8GHz Analog FPV video feed (NTSC scanlines, vignette, multipath snow,
-        //    gentler flyable object occlusion, time-in-bad-signal dwell escalation, and slight
-        //    random interference when resting on the ground)
-        if cfg.analog_filter {
-            let sim_dt = match self.analog_last_flight_time {
-                Some(prev) => {
-                    let d = quad.flight_time - prev;
-                    if d < -0.01 {
-                        self.analog_bad_dwell = 0.0;
-                        0.0
-                    } else if d > 0.0001 {
-                        d.min(0.25)
-                    } else if let Some(prev_pos) = self.analog_last_pos {
-                        if !quad.on_ground && quad.pos.sub(prev_pos).len_sq() > 1e-6 {
-                            (1.0 / fps.max(15) as f32).min(0.1)
-                        } else {
-                            0.0
-                        }
+        // 7. Realistic 5.8GHz FPV video feed:
+        //    - Standard quads: NTSC Analog FX (scanlines, vignette, rolling hum bars, H-sync tearing, B&W snow)
+        //    - Mobula7 Freestyle HD: HDZero "digital analog" FX (crisp progressive 720p60 feed with
+        //      horizontal digital packet-drop slices, RGB chroma sparklies, and YUV macroblock glitches)
+        let is_hdzero = cfg.quad.is_hdzero();
+        let sim_dt = match self.analog_last_flight_time {
+            Some(prev) => {
+                let d = quad.flight_time - prev;
+                if d < -0.01 {
+                    self.analog_bad_dwell = 0.0;
+                    self.hdzero_vtx_temp_c = 42.0;
+                    0.0
+                } else if d > 0.0001 {
+                    d.min(0.25)
+                } else if let Some(prev_pos) = self.analog_last_pos {
+                    if !quad.on_ground && quad.pos.sub(prev_pos).len_sq() > 1e-6 {
+                        (1.0 / fps.max(15) as f32).min(0.1)
                     } else {
                         0.0
                     }
+                } else {
+                    0.0
                 }
-                None => 0.0,
+            }
+            None => 0.0,
+        };
+        if is_hdzero {
+            let thermal_dt = if sim_dt > 0.0 { sim_dt } else { (1.0 / fps.max(15) as f32).min(0.05) };
+            let thr_f = (quad.throttle_pct as f32 / 100.0).clamp(0.0, 1.0);
+            let cooling = if quad.on_ground { 0.0 } else { (quad.speed_kmh() * 0.28).min(14.0) };
+            let target_temp = if quad.armed {
+                // Armed at 200mW: warms up under power, cools smoothly with forward airflow
+                (62.0 + 16.0 * thr_f - cooling).clamp(44.0, 82.0)
+            } else if quad.has_flown {
+                // Sitting idle after flight in 25mW low-power pit mode
+                50.0
+            } else {
+                44.0
             };
+            let t_alpha = (thermal_dt * 0.25).clamp(0.0, 0.25);
+            self.hdzero_vtx_temp_c += (target_temp - self.hdzero_vtx_temp_c) * t_alpha;
+        }
+        if cfg.analog_filter {
             self.analog_last_flight_time = Some(quad.flight_time);
             self.analog_last_pos = Some(quad.pos);
             let noise = self.step_analog_interference(quad, track, sim_dt);
-            self.apply_analog_filter(noise);
+            if is_hdzero {
+                self.apply_hdzero_filter(noise);
+            } else {
+                self.apply_analog_filter(noise);
+            }
         } else {
             self.analog_noise = 0.0;
             self.analog_bad_dwell = 0.0;
             self.analog_last_flight_time = None;
             self.analog_last_pos = None;
+            if is_hdzero {
+                self.analog_frame = self.analog_frame.wrapping_add(1);
+            }
         }
 
-        // 8. Authentic Betaflight OSD (drawn crisp over analog feed)
+        // 8. Authentic Betaflight / HDZero OSD (drawn crisp over video feed)
         self.draw_osd(quad, cfg, track, sticks, fps, frame_ms, bots);
     }
 
@@ -3897,6 +3928,220 @@ impl Renderer {
         self.rng_state = s;
     }
 
+    /// Zero-allocation HDZero 5.8 GHz "digital analog" visual filter (720p60 progressive feed):
+    /// - Clean LOS: crisp progressive HD without dark NTSC scanlines, light optical corner vignette,
+    ///   and faint sensor micro-dither.
+    /// - Degraded RF: authentic fixed-latency HDZero digital interference — preserves vivid scene
+    ///   color (never desaturates to B&W or V-sync rolls) while introducing horizontal packet-drop
+    ///   slice bands, crisp white/black/RGB chroma-error sparklies (magenta/green/cyan), and
+    ///   YUV chroma-corrupted / pixel-hold digital macro-chunks in heavier breakup.
+    fn apply_hdzero_filter(&mut self, interference: f32) {
+        self.analog_frame = self.analog_frame.wrapping_add(1);
+        let mut s = self.rng_state;
+        let sw = self.width;
+        let sh = self.height;
+        let scale = (self.ui_scale().max(1)) as usize;
+        let corner_y = (sh / 12).max(12);
+        let corner_x = (sw / 14).max(20);
+        let noise_lvl = (interference.clamp(0.0, 1.0) * 255.0) as u32;
+
+        // Fast clean-LOS path: crisp progressive HDZero feed (no NTSC scanlines), soft corner optical rolloff
+        if noise_lvl < 14 {
+            for y in 0..sh {
+                let row = y * sw;
+                let yd = y.min(sh - 1 - y);
+                let in_cy = yd < corner_y;
+                for x in 0..sw {
+                    let mut c = self.fb[row + x];
+                    if in_cy {
+                        let xd = x.min(sw - 1 - x);
+                        if xd < corner_x && (yd * corner_x + xd * corner_y) < (corner_x * corner_y) {
+                            // Subtle 7/8 optical corner darkening (cleaner than analog CRT border)
+                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                        }
+                    }
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    if (s & 0xFF) == 0 {
+                        let dither = if (s & 0x100) != 0 {
+                            rgb565(225, 235, 245)
+                        } else {
+                            rgb565(24, 30, 38)
+                        };
+                        c = blend_rgb565(c, dither, 2);
+                    }
+                    self.fb[row + x] = c;
+                }
+            }
+            self.rng_state = s;
+            return;
+        }
+
+        // Signature HDZero digital chroma-error palette (magenta, electric green, cyan, crisp white/black)
+        let hdz_magenta = rgb565(250, 48, 224);
+        let hdz_green = rgb565(42, 250, 96);
+        let hdz_cyan = rgb565(56, 236, 255);
+        let hdz_dark_mag = rgb565(58, 12, 68);
+        let hdz_dark_grn = rgb565(12, 56, 28);
+
+        // Slice-band trigger threshold (out of 1024): sparse crisp stripes in mild breakup,
+        // dense horizontal digital snow & macroblock slices in heavy interference.
+        let slice_trig = if noise_lvl < 110 {
+            16 + ((noise_lvl * noise_lvl) >> 6)
+        } else {
+            190 + ((noise_lvl - 110) * 3)
+        }
+        .min(720);
+
+        // Ambient isolated digital sparkle probability (out of 1024) on clean rows between slices
+        let bg_sparkle_prob = (noise_lvl >> 3).min(42);
+        // Inside an active error slice, sparkle density scales sharply with interference
+        let slice_sparkle_prob = (42 + (noise_lvl * 3) / 2).min(620);
+        // Horizontal digital macroblock corruption begins above moderate interference (> ~0.20)
+        let block_trig = if noise_lvl > 52 {
+            ((noise_lvl - 52) >> 1).min(140)
+        } else {
+            0
+        };
+        let max_block_w = (4 + (noise_lvl as usize >> 5)) * scale;
+
+        let mut slice_rows_left: usize = 0;
+        // 0 = clean progressive row, 1 = digital sparkle stripe, 2 = YUV chroma/macroblock glitch slice, 3 = dropout strip
+        let mut slice_mode: u8 = 0;
+        let mut slice_tint: u16 = hdz_magenta;
+
+        for y in 0..sh {
+            let row = y * sw;
+            let yd = y.min(sh - 1 - y);
+            let in_cy = yd < corner_y;
+
+            if slice_rows_left == 0 {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                if (s & 0x3FF) < slice_trig {
+                    let h_blocks = ((s >> 10) as usize % 3) + 1;
+                    slice_rows_left = (h_blocks * 2 * scale).max(1);
+                    let kind = (s >> 14) & 7;
+                    slice_mode = if noise_lvl > 192 && kind == 0 {
+                        3
+                    } else if noise_lvl > 58 && kind <= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    slice_tint = match (s >> 17) & 3 {
+                        0 => hdz_magenta,
+                        1 => hdz_green,
+                        2 => hdz_cyan,
+                        _ => hdz_green,
+                    };
+                } else {
+                    slice_mode = 0;
+                    slice_rows_left = ((s >> 12) as usize % (3 * scale)) + 1;
+                }
+            }
+            slice_rows_left = slice_rows_left.saturating_sub(1);
+
+            let mut hold_rem: usize = 0;
+            let mut hold_col: u16 = 0;
+            let mut hold_chroma_blend = false;
+
+            for x in 0..sw {
+                let mut c = self.fb[row + x];
+                if in_cy {
+                    let xd = x.min(sw - 1 - x);
+                    if xd < corner_x && (yd * corner_x + xd * corner_y) < (corner_x * corner_y) {
+                        c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    }
+                }
+
+                if hold_rem > 0 {
+                    hold_rem -= 1;
+                    c = if hold_chroma_blend {
+                        blend_rgb565(c, hold_col, 4)
+                    } else {
+                        hold_col
+                    };
+                } else {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    let r10 = s & 0x3FF;
+
+                    if slice_mode == 3 {
+                        // Extreme signal-loss horizontal digital slice dropout (no V-sync roll)
+                        if r10 < 520 {
+                            let pick = (s >> 10) & 7;
+                            c = match pick {
+                                0 => hdz_magenta,
+                                1 => hdz_green,
+                                2 => rgb565(240, 245, 255),
+                                3 | 4 => hdz_dark_mag,
+                                5 => hdz_dark_grn,
+                                _ => rgb565(10, 12, 16),
+                            };
+                        } else {
+                            c = blend_rgb565(c, slice_tint, 5);
+                        }
+                    } else if slice_mode > 0 {
+                        if slice_mode == 2 && block_trig > 0 && r10 < block_trig {
+                            // Corrupted HDZero FEC macroblock: horizontal sample-and-hold or YUV chroma shift
+                            hold_rem = (((s >> 10) as usize) % max_block_w.max(2)) + (2 * scale);
+                            if (s & 0x8000) != 0 && noise_lvl > 115 {
+                                // Frozen pixel-hold tile with subtle chroma corruption
+                                hold_col = blend_rgb565(c, slice_tint, 3);
+                                hold_chroma_blend = false;
+                                c = hold_col;
+                            } else {
+                                // Translucent YUV green/magenta block so gates & world stay visible underneath
+                                hold_col = slice_tint;
+                                hold_chroma_blend = true;
+                                c = blend_rgb565(c, hold_col, 4);
+                            }
+                        } else if r10 < slice_sparkle_prob {
+                            // Crisp 1-2px HDZero digital sparklies (white / black / RGB chroma bit-errors)
+                            let sp = (s >> 10) & 15;
+                            let sp_col = match sp {
+                                0..=4 => rgb565(245, 250, 255), // Crisp white digital sparkle
+                                5..=8 => rgb565(10, 12, 18),    // Deep black bit-drop
+                                9..=11 => hdz_magenta,          // Signature HDZero magenta sparkle
+                                12..=13 => hdz_green,           // Signature HDZero green sparkle
+                                _ => hdz_cyan,                  // Cyan chroma bit-error
+                            };
+                            if noise_lvl > 120 || (s & 0x1000) != 0 {
+                                c = sp_col;
+                                if scale > 1 || (s & 0x2000) != 0 {
+                                    hold_rem = scale;
+                                    hold_col = sp_col;
+                                    hold_chroma_blend = false;
+                                }
+                            } else {
+                                c = ((c >> 1) & 0x7BEF) + ((sp_col >> 1) & 0x7BEF);
+                            }
+                        }
+                    } else if r10 < bg_sparkle_prob {
+                        // Sparse isolated digital sparklies on clean rows (preserves crisp color!)
+                        let sp_col = match (s >> 10) & 7 {
+                            0..=3 => rgb565(242, 248, 255),
+                            4..=5 => rgb565(14, 16, 22),
+                            6 => hdz_magenta,
+                            _ => hdz_green,
+                        };
+                        c = if noise_lvl > 135 {
+                            sp_col
+                        } else {
+                            ((c >> 1) & 0x7BEF) + ((sp_col >> 1) & 0x7BEF)
+                        };
+                    }
+                }
+                self.fb[row + x] = c;
+            }
+        }
+        self.rng_state = s;
+    }
+
     fn draw_edge_arrow(&mut self, tc: Vec3, color: u16) {
         let s = self.ui_scale();
         let sf = s as f32;
@@ -3994,6 +4239,135 @@ impl Renderer {
         self.draw_text(x + 15 * s, y, txt, tcol, s, true);
     }
 
+    /// Draws iconic HDZero Goggle top-bar OSD telemetry (zero heap allocations):
+    /// - Left of timer (`cx - 96*s, 3*s`): Raceband channel (`R1`) + HDZero video mode (`720P60`)
+    /// - Right of timer (`cx + 42*s, 3*s`): VTX RF power (`200MW` armed / `25MW` pit) + live VTX temp (`XXC`)
+    fn draw_hdzero_goggle_osd(&mut self, cx: i32, s: i32, armed: bool, vtx_temp_c: u8) {
+        let hdz_cyan = rgb565(85, 235, 255);
+        let hdz_white = rgb565(235, 245, 255);
+        let hdz_dim = rgb565(150, 195, 225);
+        let green = rgb565(85, 255, 120);
+        let yellow = rgb565(255, 225, 65);
+        let red = rgb565(255, 70, 70);
+
+        // Left HDZero goggle pill: "R1 720P60" (54*s wide, sits cleanly between Mode and Timer)
+        let lx = cx - 96 * s;
+        self.draw_text(lx, 3 * s, "R1", hdz_cyan, s, true);
+        self.draw_text(lx + 18 * s, 3 * s, "720P60", hdz_white, s, true);
+
+        // Right HDZero goggle pill: "200MW 56C" / " 25MW 44C" (54*s wide, sits cleanly between Timer and THR)
+        let rx = cx + 42 * s;
+        let (pwr_str, pwr_col) = if armed {
+            ("200MW", hdz_cyan)
+        } else {
+            (" 25MW", hdz_dim)
+        };
+        self.draw_text(rx, 3 * s, pwr_str, pwr_col, s, true);
+
+        let tc = vtx_temp_c.clamp(20, 99);
+        let tbuf = [b'0' + (tc / 10), b'0' + (tc % 10), b'C'];
+        let tstr = std::str::from_utf8(&tbuf).unwrap_or("45C");
+        let tcol = if tc >= 78 {
+            red
+        } else if tc >= 65 {
+            yellow
+        } else {
+            green
+        };
+        self.draw_text(rx + 36 * s, 3 * s, tstr, tcol, s, true);
+    }
+
+    /// Draws iconic HDZero 4-Antenna Diversity Receiver RSSI meters + `HDZ 100%` readout
+    /// (zero heap allocations). The 4 independent vertical meters subtly track yaw/multipath
+    /// diversity with the strongest active antenna highlighted in HDZero cyan.
+    fn draw_hdzero_vtx_osd(&mut self, x: i32, y: i32, vtx_lq: u8, quad_rot: Quat, s: i32) {
+        let hdz_cyan = rgb565(80, 235, 255);
+        let green = rgb565(85, 255, 120);
+        let yellow = rgb565(255, 225, 65);
+        let orange = rgb565(255, 150, 45);
+        let red = rgb565(255, 70, 70);
+        let dim = rgb565(42, 54, 68);
+        let black = rgb565(0, 0, 0);
+
+        let critical_blink_off = vtx_lq < 20 && ((self.analog_frame / 10) & 1) == 1;
+        let base_col = if vtx_lq >= 75 {
+            green
+        } else if vtx_lq >= 50 {
+            yellow
+        } else if vtx_lq >= 28 {
+            orange
+        } else {
+            red
+        };
+
+        // Compute 4 independent patch/omni antenna RSSI levels from live link quality + heading
+        let yaw_phase = quad_rot.y * 6.283_185 + (self.analog_frame as f32) * 0.04;
+        let spread = if vtx_lq >= 98 { 4.0 } else { 14.0 };
+        let mut ant_lq = [0u8; 4];
+        let mut best_idx = 0usize;
+        let mut best_val = 0u8;
+        for i in 0..4 {
+            let ang = yaw_phase + (i as f32) * 1.570_796;
+            let delta = ang.sin() * spread;
+            let v = ((vtx_lq as f32 + delta).round() as i32).clamp(0, 100) as u8;
+            ant_lq[i] = v;
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+
+        // 4 vertical diversity bars (2*s wide, 7*s tall each, exact same 11*s x 7*s footprint)
+        for i in 0..4 {
+            let bx = x + (i as i32) * 3 * s;
+            self.fill_rect(bx - s, y - s, 4 * s, 9 * s, black);
+            self.fill_rect(bx, y, 2 * s, 7 * s, dim);
+            let fill_h = if critical_blink_off {
+                0
+            } else {
+                (((ant_lq[i] as i32) * 7 + 50) / 100).clamp(0, 7)
+            };
+            if fill_h > 0 {
+                let bcol = if i == best_idx && vtx_lq >= 50 { hdz_cyan } else { base_col };
+                self.fill_rect(bx, y + (7 - fill_h) * s, 2 * s, fill_h * s, bcol);
+            }
+        }
+
+        // Stack-formatted "HDZ 100%" / "HDZ  84%" readout (zero heap allocation per frame)
+        let mut buf = *b"HDZ 100%";
+        if vtx_lq < 100 {
+            buf[4] = b' ';
+            buf[5] = if vtx_lq >= 10 { b'0' + (vtx_lq / 10) } else { b' ' };
+            buf[6] = b'0' + (vtx_lq % 10);
+        }
+        let txt = std::str::from_utf8(&buf).unwrap_or("HDZ ---%");
+        let tcol = if critical_blink_off {
+            rgb565(175, 45, 45)
+        } else if vtx_lq >= 75 {
+            hdz_cyan
+        } else {
+            base_col
+        };
+        self.draw_text(x + 15 * s, y, txt, tcol, s, true);
+    }
+
+    /// Draws crisp black-outlined HDZero MSP DisplayPort precision crosshair.
+    fn draw_hdzero_crosshair(&mut self, cx: i32, cy: i32, s: i32) {
+        let black = rgb565(0, 0, 0);
+        let white = rgb565(245, 250, 255);
+        let cyan = rgb565(85, 235, 255);
+        // 1px black outline behind wings + top chevron
+        self.fill_rect(cx - 7 * s, cy - s, 6 * s, 3 * s, black);
+        self.fill_rect(cx + 2 * s, cy - s, 6 * s, 3 * s, black);
+        self.fill_rect(cx - s, cy - 4 * s, 3 * s, 4 * s, black);
+        // Crisp white wings + cyan inner ticks
+        self.fill_rect(cx - 6 * s, cy, 3 * s, s, white);
+        self.fill_rect(cx - 3 * s, cy, s, s, cyan);
+        self.fill_rect(cx + 3 * s, cy, s, s, cyan);
+        self.fill_rect(cx + 4 * s, cy, 3 * s, s, white);
+        self.fill_rect(cx, cy - 3 * s, s, 2 * s, white);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_osd(
         &mut self,
@@ -4011,7 +4385,8 @@ impl Renderer {
         let green = rgb565(85, 255, 120);
         let red = rgb565(255, 70, 70);
         let batt_on = cfg.battery_pack != BatteryPack::Off;
-        let vtx_lq = self.current_vtx_lq();
+        let is_hdzero = cfg.quad.is_hdzero();
+        let vtx_lq = if cfg.analog_filter { self.current_vtx_lq() } else { 100 };
 
         let w = self.w();
         let h = self.h();
@@ -4030,11 +4405,21 @@ impl Renderer {
             return;
         }
 
-        // Betaflight crosshair
+        // Crosshair (crisp outlined HDZero MSP reticle on Mobula7 HD, classic Betaflight ticks on analog)
         if cfg.osd_crosshair {
-            self.fill_rect(cx - 5 * s, cy, 4 * s, s, white);
-            self.fill_rect(cx + 2 * s, cy, 4 * s, s, white);
-            self.fill_rect(cx, cy - 3 * s, s, 2 * s, white);
+            if is_hdzero {
+                self.draw_hdzero_crosshair(cx, cy, s);
+            } else {
+                self.fill_rect(cx - 5 * s, cy, 4 * s, s, white);
+                self.fill_rect(cx + 2 * s, cy, 4 * s, s, white);
+                self.fill_rect(cx, cy - 3 * s, s, 2 * s, white);
+            }
+        }
+
+        // HDZero Goggle Top-Bar OSD (channel, 720P60 mode, RF power, live AIO5 VTX temp)
+        if is_hdzero {
+            let vtx_temp = self.hdzero_vtx_temp_c.round().clamp(20.0, 99.0) as u8;
+            self.draw_hdzero_goggle_osd(cx, s, quad.armed, vtx_temp);
         }
 
         // Top-left: Mode (IMU MODE / ACRO / HORIZON / ANGLE / TURTLE) + Gate / Points
@@ -4115,9 +4500,12 @@ impl Renderer {
             self.draw_text(w - pw - 4 * s, 23 * s, &perf_str, rgb565(180, 195, 210), s, true);
         }
 
-        // Bottom-left: VTX Link Quality signal (linked to analog interference) + Betaflight Cell Voltage
+        // Bottom-left: HDZero 4-Antenna Diversity / Analog VTX Link Quality + Betaflight Cell Voltage
         let batt_y = if cfg.stick_overlay.is_visible() { h - 41 * s } else { h - 11 * s };
-        if cfg.analog_filter {
+        if is_hdzero {
+            let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_osd);
+            self.draw_hdzero_vtx_osd(4 * s, vtx_y, vtx_lq, quad.rot, s);
+        } else if cfg.analog_filter {
             let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_osd);
             self.draw_vtx_signal_osd(4 * s, vtx_y, vtx_lq, s);
         }
@@ -4146,7 +4534,8 @@ impl Renderer {
         // Bottom-center: Betaflight Craft Name + Speed / Altitude
         if cfg.osd_craft_speed {
             let craft = cfg.quad.craft_name();
-            self.draw_text(cx - (craft.len() as i32) * 3 * s, h - 20 * s, craft, rgb565(215, 225, 235), s, true);
+            let craft_col = if is_hdzero { rgb565(180, 240, 255) } else { rgb565(215, 225, 235) };
+            self.draw_text(cx - (craft.len() as i32) * 3 * s, h - 20 * s, craft, craft_col, s, true);
             let spd = format!("{:3.0}KPH {:2.0}M", quad.speed_kmh(), (quad.pos.y - cfg.quad.collision_half_height()).max(0.0));
             self.draw_text(cx - (spd.len() as i32) * 3 * s, h - 10 * s, &spd, white, s, true);
         }
@@ -4219,7 +4608,13 @@ impl Renderer {
                 };
                 self.draw_text(cx - (prompt.len() as i32) * 3 * s, 32 * s, prompt, red, s, true);
             } else if cfg.analog_filter && vtx_lq <= 40 {
-                let warn = if vtx_lq <= 18 { "SIGNAL LOSS" } else { "VTX LOW" };
+                let warn = if is_hdzero {
+                    if vtx_lq <= 18 { "HDZ SIGNAL LOSS" } else { "HDZ LOW LINK" }
+                } else if vtx_lq <= 18 {
+                    "SIGNAL LOSS"
+                } else {
+                    "VTX LOW"
+                };
                 let wcol = if vtx_lq <= 18 { red } else { yellow };
                 if (self.analog_frame / 12) & 1 == 0 {
                     self.draw_text(cx - (warn.len() as i32) * 3 * s, 32 * s, warn, wcol, s, true);
@@ -5028,6 +5423,9 @@ impl Renderer {
 
                 self.ui_draw_text(cx + 6, cy + 21, cfg.quad.name(), ui.title, 1, false);
                 self.ui_draw_text(cx + 6, cy + 32, cfg.battery_pack.name(), ui.val, 1, false);
+                if cfg.quad.is_hdzero() {
+                    self.ui_draw_text(cx + cw - 42, cy + 32, "HDZERO", rgb565(85, 235, 255), 1, false);
+                }
 
                 let stats: [(&str, f32, String, u16); 4] = [
                     ("TWR ", (cfg.effective_twr() / 9.0).clamp(0.0, 1.0), format!("{:.1}:1", cfg.effective_twr()), ui.ok),
@@ -5094,7 +5492,8 @@ impl Renderer {
                 self.ui_draw_text(cx + 6, cy + 72, &cur, ui.title, 1, false);
                 let style_s = format!("Style: {} ({})", cfg.render_style.name(), cfg.render_style.hint());
                 self.ui_draw_text(cx + 6, cy + 86, &style_s, ui.val, 1, false);
-                let fx = format!("Analog FX: {} | Sky: {}", if cfg.analog_filter { "ON" } else { "OFF" }, if cfg.sky_detail { "ON" } else { "OFF" });
+                let fx_lbl = if cfg.quad.is_hdzero() { "HDZero FX" } else { "Analog FX" };
+                let fx = format!("{fx_lbl}: {} | Sky: {}", if cfg.analog_filter { "ON" } else { "OFF" }, if cfg.sky_detail { "ON" } else { "OFF" });
                 self.ui_draw_text(cx + 6, cy + 98, &fx, ui.muted, 1, false);
                 self.ui_draw_text(cx + 6, cy + 111, "[Enter] Theme | Settings: Style", ui.sel_label, 1, false);
             }
@@ -5107,10 +5506,11 @@ impl Renderer {
                 } else {
                     cfg.flight_mode.name()
                 };
+                let fx_tag = if cfg.quad.is_hdzero() { "HDZ" } else { "FX" };
                 let rows: [(&str, String); 4] = [
                     ("FLIGHT", format!("{} / {}", cfg.game_mode.name(), fm)),
                     ("RATES ", cfg.rates_summary()),
-                    ("CAMERA", format!("{}d FOV{} FX:{}", cfg.camera_tilt_deg, cfg.fov_deg, if cfg.analog_filter { "ON" } else { "OFF" })),
+                    ("CAMERA", format!("{}d FOV{} {fx_tag}:{}", cfg.camera_tilt_deg, cfg.fov_deg, if cfg.analog_filter { "ON" } else { "OFF" })),
                     ("SYSTEM", format!("{} | {} | {}", cfg.ui_theme.name(), cfg.render_style.short_name(), cfg.hdmi_resolution.serialize())),
                 ];
                 for (i, (k, v)) in rows.iter().enumerate() {
@@ -5513,6 +5913,9 @@ impl Renderer {
         let rh = 128;
         self.ui_draw_panel(rx, ry, rw, rh, ui.header_bg, ui.muted, 7);
         self.ui_draw_text(rx + 6, ry + 5, "TELEMETRY", ui.tag, 1, false);
+        if cfg.quad.is_hdzero() {
+            self.ui_draw_text(rx + rw - 41, ry + 5, "HDZERO", rgb565(85, 235, 255), 1, false);
+        }
 
         let twr = cfg.effective_twr();
         let hover_pct = ((1.0 / twr.max(1.0)) * 100.0).round().clamp(10.0, 95.0) as u8;
@@ -5850,7 +6253,8 @@ impl Renderer {
                 let lw = 190;
                 self.ui_draw_panel(lx, 42, lw, 110, ui.bg, ui.muted, 7);
 
-                let labels = ["Cam Tilt", "FOV", "Analog FX"];
+                let fx_label = if cfg.quad.is_hdzero() { "HDZero FX" } else { "Analog FX" };
+                let labels = ["Cam Tilt", "FOV", fx_label];
                 for (i, k) in labels.iter().enumerate() {
                     let y = 52 + (i as i32) * 26;
                     let is_sel = !focus_tabs && i == row;
@@ -5885,8 +6289,9 @@ impl Renderer {
             }
             SettingsTab::Osd => {
                 self.ui_draw_panel(6, 42, UI_W - 12, 110, ui.bg, ui.muted, 7);
+                let master_hint = if cfg.quad.is_hdzero() { "HDZero + BF HUD" } else { "Master HUD" };
                 let items: [(&str, &str); 10] = [
-                    ("OSD", "Master HUD"),
+                    ("OSD", master_hint),
                     ("Crosshair", "Center aim"),
                     ("Flight Mode", "Mode & score"),
                     ("Timer", "Flight / lap"),
@@ -7223,6 +7628,7 @@ mod tests {
         for qc in [
             QuadClass::Whoop65,
             QuadClass::Air75II,
+            QuadClass::Mobula7FreestyleHD,
             QuadClass::Meteor75ProII,
             QuadClass::Toothpick3,
             QuadClass::Freestyle5,
@@ -7243,6 +7649,113 @@ mod tests {
                 diff_px > 40,
                 "Bot clones of {qc:?} should visibly render in 3D + OSD, diff_px={diff_px}"
             );
+        }
+    }
+
+    #[test]
+    fn test_hdzero_visual_filter_and_osd_toggled_by_mobula7() {
+        let track = &TRACKS[0];
+
+        // 1. Clean LOS HDZero filter preserves progressive brightness (no dark odd-row NTSC scanlines)
+        let solid = rgb565(64, 160, 224);
+        let mut r_analog = Renderer::with_size(320, 170);
+        let mut r_hdz = Renderer::with_size(320, 170);
+        r_analog.fb.fill(solid);
+        r_hdz.fb.fill(solid);
+        r_analog.apply_analog_filter(0.0);
+        r_hdz.apply_hdzero_filter(0.0);
+        assert_ne!(
+            r_analog.fb[85 * 320 + 160],
+            solid,
+            "Analog filter should darken odd NTSC scanlines"
+        );
+        // Most center progressive pixels on HDZero remain full brightness (only ~1/256 micro-dither)
+        let center_unchanged = (120..200)
+            .filter(|&x| r_hdz.fb[85 * 320 + x] == solid)
+            .count();
+        assert!(
+            center_unchanged >= 74,
+            "Clean LOS HDZero must stay progressive without dark NTSC scanlines, unchanged={center_unchanged}/80"
+        );
+
+        // 2. Degraded RF HDZero filter injects crisp digital chroma/slice interference while keeping vivid color
+        let vivid_blue = rgb565(32, 96, 240);
+        r_hdz.fb.fill(vivid_blue);
+        r_hdz.apply_hdzero_filter(0.70);
+        let mut glitch_px = 0usize;
+        let mut vivid_kept = 0usize;
+        for &c in &r_hdz.fb {
+            if c != vivid_blue {
+                glitch_px += 1;
+            } else {
+                vivid_kept += 1;
+            }
+        }
+        assert!(glitch_px > 1200, "Heavy HDZero RF interference must produce visible digital glitch slices/sparklies, glitch_px={glitch_px}");
+        assert!(vivid_kept > 10_000, "HDZero must preserve vivid scene color rather than desaturating entire frame to B&W, vivid_kept={vivid_kept}");
+
+        // Exercise full HDZero interference sweep + 4-antenna diversity widget without panics
+        for level in [0.0_f32, 0.15, 0.35, 0.65, 0.92] {
+            r_hdz.apply_hdzero_filter(level);
+            r_hdz.draw_hdzero_vtx_osd(
+                4,
+                Renderer::osd_vtx_y(170, 1, true, true),
+                Renderer::vtx_link_quality(level),
+                Quat::IDENTITY,
+                1,
+            );
+        }
+
+        // 3. HDZero OSD elements toggle automatically on Mobula7 Freestyle HD and revert on other quads
+        for (w, h) in [(320usize, 170usize), (640, 360), (960, 540)] {
+            let mut cfg_air = Config::default();
+            cfg_air.set_quad(QuadClass::Air75II);
+            cfg_air.set_battery_pack(BatteryPack::LavaII480);
+            cfg_air.analog_filter = false;
+
+            let mut cfg_mob = cfg_air.clone();
+            cfg_mob.set_quad(QuadClass::Mobula7FreestyleHD);
+            cfg_mob.set_battery_pack(BatteryPack::LavaII480);
+
+            let mut q = QuadState::spawn(track, &cfg_mob);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 4.0, 0.0);
+            q.rot = Quat::IDENTITY;
+            q.throttle_pct = 45;
+
+            let mut r_air = Renderer::with_size(w, h);
+            let mut r_mob = Renderer::with_size(w, h);
+            r_air.render_flight(&q, &cfg_air, track, StickInput::default(), 60, 1.0);
+            r_mob.render_flight(&q, &cfg_mob, track, StickInput::default(), 60, 1.0);
+
+            // Top HDZero goggle bar region (y = 0..14*s, between Mode and Timer, and between Timer and THR)
+            let s = (w / 320).max(1);
+            let cx = w / 2;
+            let mut top_hdz_diff = 0usize;
+            for y in 0..(14 * s) {
+                for x in (cx - 98 * s)..(cx - 40 * s) {
+                    if r_air.fb[y * w + x] != r_mob.fb[y * w + x] {
+                        top_hdz_diff += 1;
+                    }
+                }
+                for x in (cx + 40 * s)..(cx + 98 * s) {
+                    if r_air.fb[y * w + x] != r_mob.fb[y * w + x] {
+                        top_hdz_diff += 1;
+                    }
+                }
+            }
+            assert!(
+                top_hdz_diff > 40 * s * s,
+                "Mobula7 HD must render HDZero top-bar goggle OSD at {w}x{h}, diff={top_hdz_diff}"
+            );
+
+            // Disabling master OSD hides HDZero OSD elements cleanly
+            let mut cfg_no_osd = cfg_mob.clone();
+            cfg_no_osd.osd_enabled = false;
+            let mut r_no_osd = Renderer::with_size(w, h);
+            r_no_osd.render_flight(&q, &cfg_no_osd, track, StickInput::default(), 60, 1.0);
+            assert_ne!(r_mob.fb, r_no_osd.fb);
         }
     }
 }
