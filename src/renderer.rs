@@ -6050,13 +6050,13 @@ impl Renderer {
         let footer = if tab == SettingsTab::Rates && rate_edit.is_some() {
             "[0-9/Bksp] Edit | [Ent] Set | [Esc] Cancel"
         } else if focus_tabs {
-            "[Tab/Fn+Tab] Nav | [Ent] Edit | [Esc] Save"
+            "[Tab] Next Tab | [Ent] Open | [Esc] Back"
         } else if tab == SettingsTab::Rates && row == 0 {
-            "[Tab/Fn+Tab] Nav | [</> ] Axis | [Esc] Save"
+            "[Tab] Next | [Ent] Axis | [Esc] Tabs"
         } else if tab == SettingsTab::Rates && row >= 2 {
-            "[Tab/Fn+Tab] Nav | [0-9] Type | [Esc] Save"
+            "[Tab] Next | [Ent/0-9] Edit | [Esc] Tabs"
         } else {
-            "[Tab/Fn+Tab] Nav | [Ent] Edit | [Esc] Save"
+            "[Tab] Next | [Ent] Change | [Esc] Tabs"
         };
         self.draw_footer(footer, None, ui);
     }

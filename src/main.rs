@@ -773,7 +773,7 @@ fn main() {
                         }
                         5 if act.select => {
                             settings_row = 0;
-                            settings_focus_tabs = false;
+                            settings_focus_tabs = true;
                             rate_edit = None;
                             sub_return = AppScreen::MainMenu;
                             screen = AppScreen::Settings;
@@ -1182,7 +1182,7 @@ fn main() {
                             }
                             4 => {
                                 settings_row = 0;
-                                settings_focus_tabs = false;
+                                settings_focus_tabs = true;
                                 rate_edit = None;
                                 sub_return = AppScreen::Paused;
                                 screen = AppScreen::Settings;
@@ -1229,8 +1229,12 @@ fn main() {
                         rate_edit = None;
                     }
                 } else if act.back {
-                    cfg.save();
-                    screen = sub_return;
+                    if !settings_focus_tabs {
+                        settings_focus_tabs = true;
+                    } else {
+                        cfg.save();
+                        screen = sub_return;
+                    }
                 } else if act.tab_prev {
                     let (nt, nr, nf) = step_settings_tab(settings_tab, settings_row, settings_focus_tabs, false);
                     settings_tab = nt;
@@ -1633,30 +1637,28 @@ fn main() {
     cfg.save();
 }
 
-/// Step through every Settings tab header and every menu item in sequence, looping around.
-/// `forward = true` (`Tab`) advances tab header -> row 0 -> ... -> last row -> next tab header;
-/// `forward = false` (`Fn+Tab` / `Shift+Tab`) traverses the exact reverse order.
+/// Step within the active Settings focus level, looping around:
+/// - When `focus_tabs` is true (on the tab strip): `Tab` advances to the next tab
+///   (`Shift+Tab` goes to the previous tab).
+/// - When `focus_tabs` is false (inside a tab's options): `Tab` advances to the next row
+///   within the current tab (`Shift+Tab` goes to the previous row); `Esc` backs out to the tab strip.
 fn step_settings_tab(
     tab: SettingsTab,
     row: usize,
     focus_tabs: bool,
     forward: bool,
 ) -> (SettingsTab, usize, bool) {
-    if forward {
-        if focus_tabs {
-            (tab, 0, false)
-        } else if row + 1 < tab.row_count() {
-            (tab, row + 1, false)
-        } else {
-            (tab.next(), 0, true)
-        }
-    } else if focus_tabs {
-        let prev = tab.prev();
-        (prev, prev.row_count().saturating_sub(1), false)
-    } else if row > 0 {
-        (tab, row - 1, false)
+    if focus_tabs {
+        let next_tab = if forward { tab.next() } else { tab.prev() };
+        (next_tab, 0, true)
     } else {
-        (tab, 0, true)
+        let rows = tab.row_count().max(1);
+        let next_row = if forward {
+            (row + 1) % rows
+        } else {
+            (row + rows - 1) % rows
+        };
+        (tab, next_row, false)
     }
 }
 
@@ -1665,27 +1667,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_settings_tab_walks_all_tabs_and_items_and_loops() {
-        let total_stops: usize = SettingsTab::ALL.iter().map(|t| 1 + t.row_count()).sum();
+    fn test_settings_tab_cycles_tabs_and_rows_independently() {
+        // On the tab strip, Tab cycles through all category tabs and loops
         let mut cur = (SettingsTab::Flight, 0usize, true);
-        let mut forward_path = Vec::with_capacity(total_stops);
-        for _ in 0..total_stops {
-            forward_path.push(cur);
+        let mut visited_tabs = Vec::new();
+        for _ in 0..SettingsTab::ALL.len() {
+            visited_tabs.push(cur.0);
             cur = step_settings_tab(cur.0, cur.1, cur.2, true);
+            assert!(cur.2, "Tab on tab strip must stay on tab strip");
+            assert_eq!(cur.1, 0);
         }
-        assert_eq!(cur, (SettingsTab::Flight, 0, true), "Tab must loop back to start");
-        // Verify every tab header and every row was visited exactly once
-        for t in SettingsTab::ALL {
-            assert!(forward_path.contains(&(t, 0, true)), "Missing header for {t:?}");
-            for r in 0..t.row_count() {
-                assert!(forward_path.contains(&(t, r, false)), "Missing row {r} for {t:?}");
+        assert_eq!(cur, (SettingsTab::Flight, 0, true));
+        assert_eq!(visited_tabs.as_slice(), &SettingsTab::ALL);
+
+        // Reverse (Shift+Tab) walks tabs in exact reverse order
+        for expected in SettingsTab::ALL.iter().rev() {
+            cur = step_settings_tab(cur.0, cur.1, cur.2, false);
+            assert_eq!(cur, (*expected, 0, true));
+        }
+
+        // Inside any tab, Tab cycles through that tab's rows and loops without leaving the tab
+        for tab in SettingsTab::ALL {
+            let rows = tab.row_count();
+            let mut r = (tab, 0usize, false);
+            for expected_row in 0..rows {
+                assert_eq!(r, (tab, expected_row, false));
+                r = step_settings_tab(r.0, r.1, r.2, true);
             }
-        }
-        // Reverse (Fn+Tab / Shift+Tab) must walk the exact mirror path back to start
-        let mut rev = (SettingsTab::Flight, 0usize, true);
-        for expected in forward_path.iter().rev() {
-            rev = step_settings_tab(rev.0, rev.1, rev.2, false);
-            assert_eq!(rev, *expected);
+            assert_eq!(r, (tab, 0, false), "Tab inside {tab:?} must loop to row 0");
+            let prev = step_settings_tab(r.0, r.1, r.2, false);
+            assert_eq!(prev, (tab, rows - 1, false), "Shift+Tab at row 0 must wrap to last row");
         }
     }
 }
