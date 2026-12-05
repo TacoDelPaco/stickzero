@@ -204,6 +204,12 @@ impl QuadState {
             || self.rot.basis().1.y < 0.35
     }
 
+    /// True when the post-flight stats card should be displayed (battery depleted, or
+    /// disarmed after flying while upright and not mid-crash).
+    pub fn show_post_flight_stats(&self) -> bool {
+        self.battery_empty || (!self.armed && self.has_flown && !self.is_upside_down_or_crashed())
+    }
+
     /// Apply radio AUX switches / buttons and keyboard flight toggles.
     /// Returns `true` if the quad just transitioned from disarmed to armed.
     pub fn apply_aux(&mut self, aux: AuxInputs, input: StickInput, cfg: &mut Config) -> bool {

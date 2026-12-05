@@ -866,7 +866,7 @@ fn main() {
                             job.cancel();
                         }
                     } else if act.back {
-                        dvr_entries = dvr.list_entries(dvr_return == AppScreen::Paused);
+                        dvr_entries = dvr.list_entries(dvr_return == AppScreen::Paused || dvr_return == AppScreen::Flying);
                         screen = dvr_player_return;
                     } else {
                         if act.select {
@@ -1051,6 +1051,26 @@ fn main() {
                 if act.back {
                     pause_idx = 0;
                     screen = AppScreen::Paused;
+                } else if quad.show_post_flight_stats() && act.select {
+                    // End-of-flight "REPLAY DVR FOOTAGE": jump straight into the just-finished
+                    // flight's DVR clip, or open the DVR library if no frames were captured.
+                    dvr_return = AppScreen::Flying;
+                    dvr_entries = dvr.list_entries(true);
+                    dvr_idx = 0;
+                    dvr_note = None;
+                    if let Some(clip) = dvr.snapshot_live_clip() {
+                        dvr_clip = Some(clip);
+                        dvr_frame = 0;
+                        dvr_accum = 0.0;
+                        dvr_paused = false;
+                        dvr_speed_idx = 2;
+                        dvr_show_hud = true;
+                        dvr_player_return = AppScreen::Flying;
+                        renderer.reset_stick_trail();
+                        screen = AppScreen::DvrPlayer;
+                    } else {
+                        screen = AppScreen::DvrBrowser;
+                    }
                 } else {
                     let track = &TRACKS[cfg.track_index];
                     if act.toggle_imu && input.has_imu() && !input.has_controller() {

@@ -4021,9 +4021,7 @@ impl Renderer {
 
         // Post-Flight Betaflight Stats Card when Disarmed after flying or when Battery is Empty!
         // Disabled while upside down or crashed so crash-flip / turtle recovery isn't obstructed.
-        let show_stats = quad.battery_empty
-            || (!quad.armed && quad.has_flown && !quad.is_upside_down_or_crashed());
-        if show_stats {
+        if quad.show_post_flight_stats() {
             self.draw_post_flight_stats(quad, cfg);
             return;
         }
@@ -4263,9 +4261,9 @@ impl Renderer {
     fn draw_post_flight_stats(&mut self, quad: &QuadState, cfg: &Config) {
         let ui = ui_colors(cfg.ui_theme);
         let mx = 46;
-        let my = 20;
+        let my = 12;
         let mw = UI_W - 92;
-        let mh = UI_H - 40;
+        let mh = UI_H - 24;
         self.ui_fill_rect(mx, my, mw, mh, ui.header_bg);
         self.ui_draw_rect(mx, my, mw, mh, ui.sel_border);
 
@@ -4275,8 +4273,8 @@ impl Renderer {
             "DISARMED - STATS"
         };
         let tcol = if quad.battery_empty { rgb565(255, 80, 80) } else { ui.sel_label };
-        self.ui_draw_text(UI_W / 2 - (title.len() as i32) * 3, my + 8, title, tcol, 1, false);
-        self.ui_draw_hline(mx + 8, mx + mw - 9, my + 19, ui.header_line);
+        self.ui_draw_text(UI_W / 2 - (title.len() as i32) * 3, my + 7, title, tcol, 1, false);
+        self.ui_draw_hline(mx + 8, mx + mw - 9, my + 17, ui.header_line);
 
         let ft = quad.flight_time as u32;
         let mins = ft / 60;
@@ -4296,10 +4294,27 @@ impl Renderer {
         ];
 
         for (i, (k, v)) in lines.iter().enumerate() {
-            let y = my + 26 + (i as i32) * 15;
+            let y = my + 24 + (i as i32) * 13;
             self.ui_draw_text(mx + 14, y, k, ui.label, 1, false);
             self.ui_draw_text(mx + 124, y, v, ui.sel_val, 1, false);
         }
+
+        let btn_x = mx + 12;
+        let btn_y = my + 96;
+        let btn_w = mw - 24;
+        let btn_h = 18;
+        self.ui_fill_rect(btn_x, btn_y, btn_w, btn_h, ui.sel_bg);
+        self.ui_draw_rect(btn_x, btn_y, btn_w, btn_h, ui.sel_border);
+        self.ui_fill_rect(btn_x, btn_y, 3, btn_h, ui.ok);
+        let btn_label = "[ENT] REPLAY DVR FOOTAGE";
+        self.ui_draw_text(
+            UI_W / 2 - (btn_label.len() as i32) * 3,
+            btn_y + 5,
+            btn_label,
+            ui.sel_label,
+            1,
+            false,
+        );
 
         let footer = if quad.battery_empty {
             "[R] FRESH PACK | [ESC] MENU"
