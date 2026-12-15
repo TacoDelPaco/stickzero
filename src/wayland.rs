@@ -280,10 +280,10 @@ impl WaylandDisplay {
             Some(o) => (
                 o.obj_id,
                 Some(o.global_name),
-                if o.width > 0 { o.width as usize } else { 1280 },
-                if o.height > 0 { o.height as usize } else { 720 },
+                if o.width > 0 { o.width as usize } else { 1920 },
+                if o.height > 0 { o.height as usize } else { 1080 },
             ),
-            None => (0, None, 1280, 720),
+            None => (0, None, 1920, 1080),
         };
 
         let wl_surface_id = next_id;

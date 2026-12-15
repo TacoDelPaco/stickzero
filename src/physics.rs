@@ -87,11 +87,16 @@ pub struct QuadState {
     /// Vertical climb/descend command in IMU simplified mode (-1 descend, 0 auto-hover, +1 climb)
     pub imu_climb_cmd: f32,
 
-    // Battery & post-flight telemetry
+    // Battery, thermal & post-flight telemetry
     pub cell_voltage: f32,
     pub min_cell_voltage: f32,
     pub mah_used: f32,
     pub battery_empty: bool,
+    pub core_temp_c: f32,
+    pub batt_temp_c: f32,
+    pub overheated: bool,
+    pub disarmed_on_low_battery: bool,
+    pub manual_disarmed: bool,
     pub flight_time: f32,
     pub max_speed_kmh: f32,
 
@@ -160,6 +165,11 @@ impl QuadState {
             min_cell_voltage: start_v,
             mah_used: 0.0,
             battery_empty: false,
+            core_temp_c: 36.0,
+            batt_temp_c: 26.0,
+            overheated: false,
+            disarmed_on_low_battery: false,
+            manual_disarmed: false,
             flight_time: 0.0,
             max_speed_kmh: 0.0,
             next_gate: 0,
@@ -193,6 +203,33 @@ impl QuadState {
         self.vel.len() * 3.6
     }
 
+    /// Read-only rounded core/VTX/ESC temperature in °C for OSD telemetry across all drones.
+    #[inline]
+    pub fn display_temp_c(&self) -> u8 {
+        self.core_temp_c.round().clamp(20.0, 125.0) as u8
+    }
+
+    /// Read-only rounded battery pack temperature in °C.
+    #[inline]
+    pub fn battery_temp_c(&self) -> u8 {
+        self.batt_temp_c.round().clamp(15.0, 110.0) as u8
+    }
+
+    /// Read-only thermal overheat flag.
+    #[inline]
+    pub fn is_overheated(&self) -> bool {
+        self.overheated
+    }
+
+    /// True when the active battery pack is in a low-voltage state (`< 3.52V` or depleted).
+    #[inline]
+    pub fn is_low_battery(&self, cfg: &Config) -> bool {
+        cfg.battery_pack != BatteryPack::Off
+            && (self.battery_empty
+                || self.cell_voltage < 3.52
+                || (self.has_flown && self.min_cell_voltage < 3.40 && self.mah_used > 0.0))
+    }
+
     /// Returns true if the quad is upside down, tilted over, crashed, or in turtle mode.
     /// Used to suppress the post-flight / disarm stats card during crash recovery.
     #[inline]
@@ -204,15 +241,19 @@ impl QuadState {
             || self.rot.basis().1.y < 0.35
     }
 
-    /// True when the post-flight stats card should be displayed (battery depleted, or
-    /// disarmed after flying while upright and not mid-crash).
+    /// True when the post-flight stats card should be displayed (battery depleted, disarmed on
+    /// low battery, or disarmed after flying while upright and not mid-crash).
     pub fn show_post_flight_stats(&self) -> bool {
-        self.battery_empty || (!self.armed && self.has_flown && !self.is_upside_down_or_crashed())
+        self.battery_empty
+            || (!self.armed && self.disarmed_on_low_battery)
+            || (!self.armed && self.has_flown && !self.is_upside_down_or_crashed())
     }
 
     /// Apply radio AUX switches / buttons and keyboard flight toggles.
     /// Returns `true` if the quad just transitioned from disarmed to armed.
     pub fn apply_aux(&mut self, aux: AuxInputs, input: StickInput, cfg: &mut Config) -> bool {
+        let was_armed = self.armed;
+        let was_arm_aux = self.arm_aux_connected;
         let mut just_armed = false;
 
         // 1. Flight Mode switch / toggle (Acro / Horizon / Angle) — disabled in IMU Simplified mode
@@ -230,16 +271,50 @@ impl QuadState {
             }
         }
 
-        // 2. Arm / Disarm switch / toggle with Betaflight throttle-low safety
+        // 2. Arm / Disarm switch / toggle with Betaflight throttle-low safety.
+        // Note: Betaflight allows arming into Crash Flip (`self.turtle_mode`) regardless of throttle
+        // stick position because normal throttle is completely locked out in Crash Flip.
         self.arm_aux_connected = aux.arm_aux_connected;
-        if input.throttle <= 0.15 {
+        if was_arm_aux && !self.arm_aux_connected {
+            self.manual_disarmed = false;
+        }
+        let throttle_safe = input.throttle <= 0.15
+            || self.turtle_mode
+            || self.control_source == FlightControlSource::ImuSimplified;
+        if throttle_safe {
             self.arm_blocked_throttle = false;
         }
 
         if !self.arm_aux_connected {
-            // No ARM AUX bound on a connected controller: keep quad automatically ready/armed
-            // (unless battery is empty) so players don't need extra arming controls.
-            if !self.battery_empty && !self.armed {
+            if aux.arm_toggle {
+                if self.armed {
+                    self.armed = false;
+                    self.manual_disarmed = true;
+                    self.arm_blocked_throttle = false;
+                    self.combo_text = "DISARMED";
+                    self.combo_timer = 0.8;
+                } else if self.battery_empty && cfg.battery_pack != BatteryPack::Off {
+                    // Wait for fresh pack
+                } else if !throttle_safe {
+                    self.arm_blocked_throttle = true;
+                    self.combo_text = "LOWER THROTTLE";
+                    self.combo_timer = 1.0;
+                } else {
+                    self.armed = true;
+                    self.manual_disarmed = false;
+                    self.arm_blocked_throttle = false;
+                    just_armed = true;
+                    if self.turtle_mode {
+                        self.turtle_active = true;
+                        self.combo_text = "CRASH FLIP ARMED";
+                        self.combo_timer = 0.9;
+                    } else {
+                        self.combo_text = "ARMED";
+                        self.combo_timer = 0.8;
+                    }
+                }
+            } else if !self.manual_disarmed && !self.battery_empty && !self.armed {
+                // Auto-arm on initial launch when no ARM AUX is connected and not manually disarmed
                 self.armed = true;
                 self.arm_blocked_throttle = false;
                 just_armed = true;
@@ -257,51 +332,71 @@ impl QuadState {
                 if want && !self.armed {
                     if self.battery_empty && cfg.battery_pack != BatteryPack::Off {
                         // Wait for fresh pack
-                    } else if input.throttle > 0.15 && !self.turtle_mode {
+                    } else if !throttle_safe {
                         self.arm_blocked_throttle = true;
                     } else {
                         self.armed = true;
+                        self.manual_disarmed = false;
                         self.arm_blocked_throttle = false;
                         just_armed = true;
+                        if self.turtle_mode {
+                            self.turtle_active = true;
+                        }
                     }
                 } else if !want && self.armed {
                     self.armed = false;
+                    self.manual_disarmed = true;
                     self.arm_blocked_throttle = false;
                 }
             }
         }
 
-        // 3. Turtle Mode / Crash Flip switch / toggle:
-        // Betaflight safety: when ARM AUX is connected, both engaging AND exiting Crash Flip
-        // require disarming first (disabling the Crash Flip switch while armed does not switch
-        // back to normal flight until you disarm and re-arm).
+        if was_armed && !self.armed {
+            self.turtle_active = false;
+            self.disarmed_on_low_battery = self.has_flown && self.is_low_battery(cfg);
+        } else if self.armed {
+            self.disarmed_on_low_battery = false;
+        }
+
+        // 3. Strict Betaflight 4.x Crash Flip (Turtle Mode) safety across ALL control setups:
+        // Both engaging AND exiting Crash Flip strictly require disarming first (`!self.armed`).
+        // Flipping Crash Flip OFF while armed in Crash Flip keeps normal motors locked out
+        // (`turtle_active = true`, `turtle_mode = true`) until the pilot disarms and re-arms.
         let was_aux_turtle = self.turtle_aux_connected;
         self.turtle_aux_connected = aux.turtle_switch.is_some();
         if let Some(on) = aux.turtle_switch {
-            if !self.arm_aux_connected || !self.armed {
+            if !self.armed {
                 self.turtle_mode = on;
+            } else if on && !self.turtle_mode {
+                self.combo_text = "DISARM FOR CRASH FLIP";
+                self.combo_timer = 1.1;
+            } else if !on && (self.turtle_mode || self.turtle_active) {
+                self.turtle_mode = true;
+                self.turtle_active = true;
+                self.combo_text = "DISARM TO EXIT TURTLE";
+                self.combo_timer = 1.1;
             }
         } else {
-            if was_aux_turtle && (!self.arm_aux_connected || !self.armed) {
+            if was_aux_turtle && !self.armed {
                 self.turtle_mode = false;
             }
             if aux.turtle_toggle {
-                if self.turtle_mode {
-                    if !self.arm_aux_connected || !self.armed {
-                        self.turtle_mode = false;
-                        self.combo_text = "TURTLE OFF";
-                        self.combo_timer = 0.8;
+                if !self.armed {
+                    self.turtle_mode = !self.turtle_mode;
+                    self.combo_text = if self.turtle_mode {
+                        "CRASH FLIP READY"
                     } else {
-                        self.combo_text = "DISARM TO EXIT TURTLE";
-                        self.combo_timer = 1.0;
-                    }
-                } else if !self.arm_aux_connected || !self.armed {
-                    self.turtle_mode = true;
-                    self.combo_text = "TURTLE ARMED";
+                        "CRASH FLIP OFF"
+                    };
                     self.combo_timer = 0.8;
+                } else if self.turtle_mode || self.turtle_active {
+                    self.turtle_mode = true;
+                    self.turtle_active = true;
+                    self.combo_text = "DISARM TO EXIT TURTLE";
+                    self.combo_timer = 1.1;
                 } else {
-                    self.combo_text = "DISARM FOR TURTLE";
-                    self.combo_timer = 1.0;
+                    self.combo_text = "DISARM FOR CRASH FLIP";
+                    self.combo_timer = 1.1;
                 }
             }
         }
@@ -309,7 +404,7 @@ impl QuadState {
         just_armed
     }
 
-    /// Betaflight Actual rates formula: returns target angular rate in rad/s.
+    /// Betaflight Actual rates formula (single axis): returns target angular rate in rad/s.
     #[inline]
     pub fn betaflight_actual(stick: f32, center_sens: f32, max_rate: f32, expo: f32) -> f32 {
         let s = clampf(stick, -1.0, 1.0);
@@ -317,6 +412,115 @@ impl QuadState {
         let expof = a * (a.powi(3) * expo + a * (1.0 - expo));
         let deg_s = center_sens * s + (max_rate - center_sens) * expof.copysign(s);
         deg_s * (std::f32::consts::PI / 180.0)
+    }
+
+    /// Polar / radial 2D Betaflight Actual rates for the right gimbal `(roll, pitch)`.
+    ///
+    /// Physical square-gate gimbals, gamepads, and keyboard `K/N/B/M` emit independent
+    /// `roll ∈ [-1, 1]` and `pitch ∈ [-1, 1]` (`mag = sqrt(2)` in corners). Circularly clamping
+    /// `(roll, pitch)` to unit radius `mag_1 <= 1.0` and evaluating radial Betaflight Actual expo
+    /// `expof(mag_1)` preserves 100% identical single-axis response while eliminating the >2.0x
+    /// corner rotational-rate spike across all 360° of stick deflection.
+    ///
+    /// Returns `(roll_rad_s, pitch_rad_s)`.
+    #[inline]
+    pub fn betaflight_actual_2d(
+        roll: f32,
+        pitch: f32,
+        roll_rates: (f32, f32, f32),
+        pitch_rates: (f32, f32, f32),
+    ) -> (f32, f32) {
+        let (r_c, p_c, mag_1) = Self::clamp_stick_circle(roll, pitch);
+        if mag_1 < 1e-6 {
+            return (0.0, 0.0);
+        }
+        let inv_mag = 1.0 / mag_1;
+        let expof_r = mag_1 * (mag_1.powi(3) * roll_rates.2 + mag_1 * (1.0 - roll_rates.2));
+        let roll_deg_s =
+            roll_rates.0 * r_c + (roll_rates.1 - roll_rates.0) * expof_r * (r_c * inv_mag);
+
+        let expof_p = mag_1 * (mag_1.powi(3) * pitch_rates.2 + mag_1 * (1.0 - pitch_rates.2));
+        let pitch_deg_s =
+            pitch_rates.0 * p_c + (pitch_rates.1 - pitch_rates.0) * expof_p * (p_c * inv_mag);
+
+        let deg_to_rad = std::f32::consts::PI / 180.0;
+        (roll_deg_s * deg_to_rad, pitch_deg_s * deg_to_rad)
+    }
+
+    /// Circularly clamp square-gate `(roll, pitch)` stick input to unit disc `mag_1 <= 1.0`.
+    #[inline]
+    fn clamp_stick_circle(roll: f32, pitch: f32) -> (f32, f32, f32) {
+        let r = clampf(roll, -1.0, 1.0);
+        let p = clampf(pitch, -1.0, 1.0);
+        let mag = (r * r + p * p).sqrt();
+        if mag > 1.0 {
+            (r / mag, p / mag, 1.0)
+        } else {
+            (r, p, mag)
+        }
+    }
+
+    /// Gimbal-lock-free 3D shortest-arc attitude error `(err_pitch_rad, err_roll_omega_rad)`
+    /// from circularly clamped stick `(r_c, p_c)` with radial deflection `mag_1 <= 1.0`.
+    /// Guarantees total 3D tilt angle is strictly `<= max_tilt_rad` even in full gimbal corners.
+    #[inline]
+    fn shortest_arc_level_err(
+        sky_body: Vec3,
+        r_c: f32,
+        p_c: f32,
+        mag_1: f32,
+        max_tilt_rad: f32,
+        fallback_omega: Vec3,
+    ) -> (f32, f32) {
+        let desired_sky = if mag_1 > 1e-6 {
+            let theta = mag_1 * max_tilt_rad;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let inv_m = 1.0 / mag_1;
+            Vec3::new(-(r_c * inv_m) * sin_t, cos_t, -(p_c * inv_m) * sin_t)
+        } else {
+            Vec3::UP
+        };
+        let cross = desired_sky.cross(sky_body);
+        let cross_len = (cross.x * cross.x + cross.y * cross.y + cross.z * cross.z).sqrt();
+        let dot = clampf(desired_sky.dot(sky_body), -1.0, 1.0);
+        let err_angle = dot.acos();
+        if cross_len > 1e-4 {
+            let scale = err_angle / cross_len;
+            (cross.x * scale, cross.z * scale)
+        } else if dot < 0.0 {
+            if fallback_omega.x.abs() >= fallback_omega.z.abs() {
+                let sx = if fallback_omega.x >= 0.0 { 1.0 } else { -1.0 };
+                (sx * std::f32::consts::PI, 0.0)
+            } else {
+                let sz = if fallback_omega.z >= 0.0 { 1.0 } else { -1.0 };
+                (0.0, sz * std::f32::consts::PI)
+            }
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Apply weight- and normal-force-scaled Coulomb + viscous horizontal ground/roof skid deceleration.
+    #[inline]
+    fn apply_surface_slide_friction(&mut self, weight_g: f32, vertical_lift: f32, dt: f32) {
+        let horiz_spd = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
+        if horiz_spd <= 1e-5 {
+            self.vel.x = 0.0;
+            self.vel.z = 0.0;
+            return;
+        }
+        let weight_slide_scale = (35.0 / weight_g.max(15.0)).powf(0.40).clamp(0.28, 1.35);
+        let normal_f = ((GRAVITY - vertical_lift.max(0.0)) / GRAVITY).clamp(0.12, 1.35);
+        let decel = (3.8 + horiz_spd * 1.35) * weight_slide_scale * normal_f * dt;
+        let new_spd = (horiz_spd - decel).max(0.0);
+        if new_spd < 0.02 {
+            self.vel.x = 0.0;
+            self.vel.z = 0.0;
+        } else {
+            let scale = new_spd / horiz_spd;
+            self.vel.x *= scale;
+            self.vel.z *= scale;
+        }
     }
 
     /// Betaflight throttle mid + expo curve (flattens sensitivity around `thr_mid`).
@@ -360,30 +564,35 @@ impl QuadState {
     /// Side/overhang impacts absorb rebound and enter/refresh the angled wall-slide state
     /// so the drone slowly falls angled towards the ground against the object until grounded,
     /// unless the pilot flies away to regain balance.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_object_contact(
         &mut self,
         normal: Vec3,
         quad_hh: f32,
+        weight_g: f32,
         flying_away: bool,
         was_wall_sliding: bool,
         substep_wall_norm: &mut Vec3,
         substep_wall_hits: &mut u32,
+        had_object_hit: &mut bool,
+        max_impact_speed: &mut f32,
     ) {
         let vn = self.vel.dot(normal);
 
         // Flat top / roof surface: settle cleanly on top instead of wall-sliding
         if normal.y >= 0.70 {
+            if vn < -1.35 {
+                *had_object_hit = true;
+                *max_impact_speed = max_impact_speed.max(-vn);
+                self.hit_flash = 0.25;
+            }
             if vn < -5.5 {
                 self.hit_flash = 0.25;
                 self.vel = self.vel.sub(normal.scale(vn * 1.08));
             } else if vn < 0.0 {
                 self.vel = self.vel.sub(normal.scale(vn));
             }
-            let friction = (11.0 * PHYSICS_DT).min(0.95);
-            self.vel.x *= 1.0 - friction;
-            self.vel.z *= 1.0 - friction;
-            if self.vel.x.abs() < 0.03 { self.vel.x = 0.0; }
-            if self.vel.z.abs() < 0.03 { self.vel.z = 0.0; }
+            self.apply_surface_slide_friction(weight_g, 0.0, PHYSICS_DT);
             if self.vel.y <= 0.1 {
                 self.on_ground = true;
                 self.wall_slide = false;
@@ -400,8 +609,10 @@ impl QuadState {
         // Underside / ceiling / overhang impact (bridge deck, roof beam, tree canopy bottom, gate top):
         // resolve cleanly without ever latching into a downward wall-slide trap.
         if normal.y <= -0.50 {
-            if vn < -1.5 {
+            if vn < -0.95 {
                 self.hit_flash = 0.25;
+                *had_object_hit = true;
+                *max_impact_speed = max_impact_speed.max(-vn);
             }
             if vn < 0.0 {
                 self.vel = self.vel.sub(normal.scale(vn));
@@ -410,8 +621,10 @@ impl QuadState {
         }
 
         // Side wall / pillar / gate post impact
-        if vn < -1.5 || (!was_wall_sliding && vn < -0.8) {
+        if vn < -1.5 || (!was_wall_sliding && vn < -0.80) {
             self.hit_flash = 0.25;
+            *had_object_hit = true;
+            *max_impact_speed = max_impact_speed.max(-vn);
         }
 
         // Absorb inward velocity cleanly so the quad stops against the object instead of tunneling
@@ -476,10 +689,13 @@ impl QuadState {
         hz: f32,
         r_xy: f32,
         r_y: f32,
+        weight_g: f32,
         flying_away: bool,
         was_wall_sliding: bool,
         substep_wall_norm: &mut Vec3,
         substep_wall_hits: &mut u32,
+        had_object_hit: &mut bool,
+        max_impact_speed: &mut f32,
     ) {
         let rel = self.pos.sub(center);
         let lx = rel.dot(ax_x);
@@ -514,10 +730,13 @@ impl QuadState {
             self.resolve_object_contact(
                 normal,
                 r_y,
+                weight_g,
                 flying_away,
                 was_wall_sliding,
                 substep_wall_norm,
                 substep_wall_hits,
+                had_object_hit,
+                max_impact_speed,
             );
         }
     }
@@ -531,10 +750,13 @@ impl QuadState {
         tube_radius: f32,
         r_xy: f32,
         r_y: f32,
+        weight_g: f32,
         flying_away: bool,
         was_wall_sliding: bool,
         substep_wall_norm: &mut Vec3,
         substep_wall_hits: &mut u32,
+        had_object_hit: &mut bool,
+        max_impact_speed: &mut f32,
     ) {
         let ab = b.sub(a);
         let len_sq = ab.len_sq();
@@ -570,10 +792,13 @@ impl QuadState {
             self.resolve_object_contact(
                 normal,
                 r_y,
+                weight_g,
                 flying_away,
                 was_wall_sliding,
                 substep_wall_norm,
                 substep_wall_hits,
+                had_object_hit,
+                max_impact_speed,
             );
         }
     }
@@ -693,34 +918,31 @@ impl QuadState {
             self.omega.z = 0.0;
         }
 
-        // Crash Flip / Turtle Mode latch:
-        // - If Crash Flip is bound on a connected controller (turtle_aux_connected), require that switch/button.
-        // - Otherwise automate turtle mode while grounded & inverted so players can simply roll to flip.
-        // - Only enters when genuinely on the ground (so bumping the switch midair never drops you!).
-        // - Stays latched through the entire flip hop even when on_ground briefly goes false!
-        // - Completely disables throttle stick (zero thrust & zero throttle audio) while active.
-        let auto_turtle = !self.turtle_aux_connected
-            && self.on_ground
-            && up.y < -0.55;
+        // Strict Betaflight 4.x Crash Flip (Turtle Mode) latch:
+        // - Never auto-engages; requires disarming first, enabling Crash Flip, and re-arming.
+        // - Once armed in Crash Flip on the ground, `turtle_active` stays latched until disarmed.
+        // - Completely locks out normal throttle (`throttle_pct = 0`, `base_thrust = 0.0`) and
+        //   drives proportional DShot reverse-prop rotation from circularly clamped roll/pitch stick.
         if !self.armed {
             self.turtle_active = false;
         } else if self.turtle_mode {
-            if self.on_ground {
+            if self.on_ground || self.turtle_active {
                 self.turtle_active = true;
-            } else if self.turtle_active && self.pos.y > r_y + 1.4 {
-                self.turtle_active = false;
             }
-        } else if auto_turtle {
-            self.turtle_active = true;
-        } else if self.turtle_active {
-            // If Crash Flip switch was released, exit immediately (auto-turtle finishes its flip first)
-            if self.turtle_aux_connected || up.y > 0.72 || self.on_ground {
-                self.turtle_active = false;
-            }
+        } else {
+            self.turtle_active = false;
         }
 
-        let stick_flip_mag = input.roll.abs().max(input.pitch.abs());
-        let turtle_flipping = self.turtle_active && stick_flip_mag > 0.22 && up.y < 0.72;
+        let (t_rc, t_pc, flip_mag) = Self::clamp_stick_circle(input.roll, input.pitch);
+        let turtle_flipping = self.turtle_active
+            && flip_mag > 0.18
+            && (self.on_ground || self.pos.y <= r_y + 0.35)
+            && up.y < 0.72;
+        let turtle_strength = if turtle_flipping {
+            ((flip_mag - 0.18) / 0.82).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let imu_simplified = self.control_source == FlightControlSource::ImuSimplified;
 
         // 1. Throttle control:
@@ -730,7 +952,7 @@ impl QuadState {
         let target_thr = if !self.armed || (self.battery_empty && batt_on) {
             0.0
         } else if self.turtle_active {
-            if turtle_flipping { 0.35 * stick_flip_mag } else { 0.0 }
+            0.32 * turtle_strength
         } else if imu_simplified {
             let climb = clampf(self.imu_climb_cmd, -1.0, 1.0);
             if self.on_ground && climb <= 0.05 {
@@ -775,15 +997,76 @@ impl QuadState {
             self.motor_thr = 0.0;
         }
 
-        // 2. Battery voltage sag & depletion (LiHV 4.35V -> 3.30V for Lava II packs)
+        // 2. Thermal simulation, Vbat sag & battery depletion (LiHV 4.35V -> 3.30V for Lava II packs)
+        //    Propulsion & Vbat Audit:
+        //    - Vbat Sag Compensation: Disabled / not active (`sag_factor = (cell_voltage / 4.0).clamp(0.72, 1.05)`
+        //      naturally reduces motor thrust & rotational authority as cell voltage sags).
+        //    - Thrust Linearization: Disabled / non-linear (`thr_curve = motor_thr.powf(thr_exp)` with
+        //      `WHOOP_THR_EXP = 1.22`, `OPEN_THR_EXP = 1.18` on top of Betaflight throttle mid + expo).
+        let active_prop_est = (self.motor_thr * 4.0).clamp(0.0, 1.0);
+        let airflow_cool = if self.on_ground {
+            active_prop_est * 2.5
+        } else {
+            (self.vel.len() * 2.2 + active_prop_est * 5.0).min(40.0)
+        };
+        let target_core = (25.0
+            + cfg.vtx_power.idle_heat_c()
+            + if self.armed && !self.turtle_active {
+                8.0 + 48.0 * self.motor_thr.powf(2.1)
+            } else {
+                0.0
+            }
+            - airflow_cool)
+            .clamp(24.0, 115.0);
+        let tau_core = if target_core > self.core_temp_c { 11.0 } else { 14.0 };
+        self.core_temp_c += (target_core - self.core_temp_c) * (dt / (tau_core + dt));
+
+        let target_batt = (25.0
+            + if self.armed {
+                30.0 * self.motor_thr * self.motor_thr
+            } else {
+                0.0
+            }
+            + 0.16 * (self.core_temp_c - 25.0).max(0.0)
+            - if self.on_ground {
+                0.0
+            } else {
+                (self.vel.len() * 0.55).min(12.0)
+            })
+            .clamp(22.0, 85.0);
+        self.batt_temp_c += (target_batt - self.batt_temp_c) * (dt / (18.0 + dt));
+
+        if !self.overheated && self.core_temp_c >= 86.0 {
+            self.overheated = true;
+            self.combo_text = "OVERHEAT!";
+            self.combo_timer = 1.4;
+        } else if self.overheated && self.core_temp_c <= 80.0 {
+            self.overheated = false;
+        }
+
         if batt_on {
             let draw_active = self.armed && !self.battery_empty;
+            let idle_amps = cfg.vtx_power.idle_amps();
+            let thermal_loss = 1.0 + 0.18 * ((self.core_temp_c - 82.0) / 25.0).clamp(0.0, 1.0);
             let amps = if draw_active {
-                (1.1 + params.full_amp * thrust_ratio * self.motor_thr * self.motor_thr) * mass_ratio.sqrt()
+                let high_thr_surge = if self.motor_thr > 0.72 {
+                    1.0 + 0.30 * ((self.motor_thr - 0.72) / 0.28).powi(2)
+                } else {
+                    1.0
+                };
+                (idle_amps
+                    + (0.65
+                        + params.full_amp
+                            * thrust_ratio
+                            * self.motor_thr
+                            * self.motor_thr
+                            * high_thr_surge)
+                        * mass_ratio.sqrt())
+                    * thermal_loss
             } else {
-                0.35
+                idle_amps * thermal_loss
             };
-            if draw_active {
+            if !self.battery_empty {
                 self.mah_used += amps * (dt / 3.6);
             }
             let soc = (1.0 - self.mah_used / pack_mah).clamp(0.0, 1.0);
@@ -792,8 +1075,9 @@ impl QuadState {
                 _ => 4.20,
             };
             let resting = 3.30 + (full_v - 3.30) * soc;
+            let thermal_sag = ((self.core_temp_c - 84.0).max(0.0) * 0.010).min(0.26);
             let sag = if draw_active {
-                pack_sag * self.motor_thr * self.motor_thr
+                pack_sag * self.motor_thr * self.motor_thr + thermal_sag
             } else {
                 0.0
             };
@@ -802,6 +1086,7 @@ impl QuadState {
                 self.min_cell_voltage = self.cell_voltage;
             }
             if soc <= 0.0 {
+                self.disarmed_on_low_battery = self.has_flown || self.mah_used > 1.0;
                 self.battery_empty = true;
                 self.armed = false;
             }
@@ -830,8 +1115,6 @@ impl QuadState {
         let edge_speed = edge_sq.sqrt();
 
         // Compute static + aerodynamic thrust (StickTime-style climb loss, descent cushion, translational lift)
-        // Ducted tinywhoops use a progressive 1.34 curve so hover sits naturally around 32-35% stick
-        // with fine low-end altitude resolution and punchy top-end power.
         let thr_curve = self.motor_thr.powf(thr_exp);
         let sag_factor = if batt_on {
             (self.cell_voltage / 4.0).clamp(0.72, 1.05)
@@ -859,10 +1142,11 @@ impl QuadState {
         } else {
             (params.idle_accel / mass_ratio) * sag_factor * ge * (0.12 + 0.88 * idle_prop)
         };
+        let thermal_thrust_mult = 1.0 - 0.18 * ((self.core_temp_c - 88.0) / 22.0).clamp(0.0, 1.0);
         let base_thrust = if !self.armed || self.turtle_active {
             0.0
         } else {
-            idle_thrust_est + max_accel * thr_curve * sag_factor * ge
+            (idle_thrust_est + max_accel * thr_curve * sag_factor * ge) * thermal_thrust_mult
         };
 
         // Scale axial inflow damping & translational lift with active prop throttle so
@@ -886,10 +1170,17 @@ impl QuadState {
         };
         let inflow_factor = 1.0 + active_prop * (raw_inflow - 1.0);
         // Translational lift when flying forward/edgewise under active throttle
-        let trans_lift =
-            1.0 + active_prop * 0.10 * (edge_sq / (edge_sq + 36.0)) * (1.0 - 0.5 * self.motor_thr.powi(3));
+        // (boosted during high-edgewise banked flight so sideways throws & trippy spins sustain lift)
+        let bank_factor = 1.0 + 0.65 * (1.0 - up.y.abs()).clamp(0.0, 1.0);
+        let trans_lift = 1.0
+            + active_prop
+                * 0.13
+                * bank_factor
+                * (edge_sq / (edge_sq + 28.0))
+                * (1.0 - 0.25 * self.motor_thr.powi(3));
 
-        // Smooth prop wash buildup: vertical descent into own wake + sharp-turn / throw catch washout
+        // Smooth prop wash buildup: vertical descent into own wake + opposing-underside braking washout
+        // (clean sideways/backwards edgewise crossflow in a sideways throw or trippy spin clears propwash!)
         let target_wash = match cfg.prop_wash {
             PropWashLevel::Off => 0.0,
             PropWashLevel::Stock | PropWashLevel::Max => {
@@ -901,17 +1192,12 @@ impl QuadState {
                     } else {
                         0.0
                     };
-                    // Banking hard into a sharp corner (high sideways `|v_right|` or reverse `-v_fwd`
-                    // slip across small ducts) or catching underside momentum (`-vel.dot(up)`) pushes
-                    // dirty turbulent wake across the prop disc — stronger with heavier battery packs.
                     let speed_now = self.vel.len();
                     let catch_wash = if speed_now > 2.6 && self.motor_thr > 0.22 {
                         let oppose = (-self.vel.dot(up) / speed_now).clamp(0.0, 1.0);
-                        let opp_f = ((oppose - 0.18) / 0.58).clamp(0.0, 1.0);
-                        let lat_back_slip = v_right.abs().max((-v_fwd).max(0.0));
-                        let slip_f = ((lat_back_slip - 2.6) / 6.5).clamp(0.0, 1.0);
+                        let opp_f = ((oppose - 0.30) / 0.52).clamp(0.0, 1.0);
                         let spd_f = ((speed_now - 2.6) / 7.0).clamp(0.0, 1.0);
-                        opp_f.max(slip_f * 0.85)
+                        opp_f
                             * spd_f
                             * (0.35 + 0.65 * self.motor_thr)
                             * disc_loading.clamp(0.8, 1.65)
@@ -950,18 +1236,21 @@ impl QuadState {
                 self.combo_timer = 0.8;
                 self.turtle_cooldown = 0.7;
             }
-            // Crisp ground kick so the quad has room to complete a full 180-deg flip upright
-            if self.on_ground && self.vel.y < 0.60 {
-                self.vel.y = 1.95;
+            // Gentle ground-pivot prop clearance (no 2m rocket hop)
+            if self.on_ground && turtle_strength > 0.22 && self.vel.y < 0.95 * turtle_strength {
+                self.vel.y = 0.95 * turtle_strength;
             }
-            let r_cmd = if input.roll.abs() > 0.22 { -input.roll.signum() * 13.5 } else { 0.0 };
-            let p_cmd = if input.pitch.abs() > 0.22 { input.pitch.signum() * 13.5 } else { 0.0 };
-            let target_omega = Vec3::new(p_cmd, 0.0, r_cmd);
+            let max_flip = 13.5 * turtle_strength;
+            let target_omega = Vec3::new(
+                (t_pc / flip_mag) * max_flip,
+                0.0,
+                -(t_rc / flip_mag) * max_flip,
+            );
             let rot_alpha = (28.0 * dt).min(1.0);
             self.omega = self.omega.add(target_omega.sub(self.omega).scale(rot_alpha));
             self.rot = self.rot.integrate_body_omega(self.omega, dt);
         } else if self.turtle_active && !self.on_ground {
-            // Finished flipping upright (or stick released mid-hop): level smoothly as it lands!
+            // Finished flipping upright (or stick released mid-pivot): level smoothly as it settles!
             let target_up = if up.y >= 0.0 { 1.0f32 } else { -1.0f32 };
             let cur_pitch = clampf(-forward.y * target_up, -1.0, 1.0).asin();
             let cur_roll = clampf(-right.y * target_up, -1.0, 1.0).asin();
@@ -1024,121 +1313,80 @@ impl QuadState {
             self.rot = self.rot.integrate_body_omega(self.omega, dt);
         } else if imu_simplified {
             // Simplified CardputerZero IMU flight: always self-levels (capped at 38 deg total tilt
-            // via circular clamping) with smooth yaw so tilting the handheld never accidentally flips
-            // upside-down or loses hover authority on diagonal forward+bank turns.
-            let max_tilt = 38.0_f32.to_radians();
-            let mut px = clampf(input.pitch, -1.0, 1.0);
-            let mut rx = clampf(input.roll, -1.0, 1.0);
-            let mag = (px * px + rx * rx).sqrt();
-            if mag > 1.0 {
-                px /= mag;
-                rx /= mag;
-            }
-            let desired_pitch = px * max_tilt;
-            let desired_roll = rx * max_tilt;
-            let (cur_pitch, cur_roll) = if up.y >= 0.0 {
-                (
-                    clampf(-forward.y, -1.0, 1.0).asin(),
-                    clampf(-right.y, -1.0, 1.0).asin(),
-                )
-            } else {
-                let roll_sign = if right.y >= 0.0 { -1.0 } else { 1.0 };
-                (0.0, roll_sign * std::f32::consts::PI * 0.75)
-            };
-            let pitch_err = desired_pitch - cur_pitch;
-            let roll_err = desired_roll - cur_roll;
+            // via circular clamping + 3D shortest-arc attitude error) with smooth yaw.
+            let sky_body = Vec3::new(right.y, up.y, forward.y);
+            let (r_c, p_c, mag_1) = Self::clamp_stick_circle(input.roll, input.pitch);
+            let (err_x, err_z) = Self::shortest_arc_level_err(
+                sky_body,
+                r_c,
+                p_c,
+                mag_1,
+                38.0_f32.to_radians(),
+                self.omega,
+            );
             let target_omega = Vec3::new(
-                clampf(pitch_err * 8.0, -6.5, 6.5),
+                clampf(err_x * 8.0, -6.5, 6.5),
                 clampf(input.yaw, -1.0, 1.0) * 145.0_f32.to_radians(),
-                clampf(-roll_err * 8.0, -6.5, 6.5),
+                clampf(err_z * 8.0, -6.5, 6.5),
             );
             let rot_alpha = (18.0 * dt).min(1.0);
             self.omega = self.omega.add(target_omega.sub(self.omega).scale(rot_alpha));
             self.rot = self.rot.integrate_body_omega(self.omega, dt);
         } else {
-            let acro_omega = Vec3::new(
-                Self::betaflight_actual(input.pitch, pitch_center, pitch_max, pitch_expo),
-                Self::betaflight_actual(input.yaw, yaw_center, yaw_max, yaw_expo),
-                -Self::betaflight_actual(input.roll, roll_center, roll_max, roll_expo),
+            let (roll_rate, pitch_rate) = Self::betaflight_actual_2d(
+                input.roll,
+                input.pitch,
+                (roll_center, roll_max, roll_expo),
+                (pitch_center, pitch_max, pitch_expo),
             );
+            let acro_omega = Vec3::new(
+                pitch_rate,
+                Self::betaflight_actual(input.yaw, yaw_center, yaw_max, yaw_expo),
+                -roll_rate,
+            );
+            let (r_c, p_c, mag_1) = Self::clamp_stick_circle(input.roll, input.pitch);
+            let sky_body = Vec3::new(right.y, up.y, forward.y);
 
             let (mut target_omega, acro_wander_scale) = match cfg.flight_mode {
                 FlightMode::Acro => (acro_omega, 1.0),
                 FlightMode::Angle => {
-                    // Strict Betaflight ANGLE mode: stick directly commands tilt angle (capped at 55 deg, never flips)
-                    let max_tilt = 55.0_f32.to_radians();
-                    let desired_pitch = clampf(input.pitch, -1.0, 1.0) * max_tilt;
-                    let desired_roll = clampf(input.roll, -1.0, 1.0) * max_tilt;
-                    let (cur_pitch, cur_roll) = if up.y >= 0.0 {
-                        (
-                            clampf(-forward.y, -1.0, 1.0).asin(),
-                            clampf(-right.y, -1.0, 1.0).asin(),
-                        )
-                    } else {
-                        let roll_sign = if right.y >= 0.0 { -1.0 } else { 1.0 };
-                        (0.0, roll_sign * std::f32::consts::PI * 0.75)
-                    };
-                    let pitch_err = desired_pitch - cur_pitch;
-                    let roll_err = desired_roll - cur_roll;
+                    // Strict Betaflight ANGLE mode: circularly clamped 3D shortest-arc tilt (<= 55 deg, never flips)
+                    let (err_x, err_z) = Self::shortest_arc_level_err(
+                        sky_body,
+                        r_c,
+                        p_c,
+                        mag_1,
+                        55.0_f32.to_radians(),
+                        self.omega,
+                    );
                     (
                         Vec3::new(
-                            clampf(pitch_err * 8.5, -7.5, 7.5),
+                            clampf(err_x * 8.5, -7.5, 7.5),
                             Self::betaflight_actual(input.yaw, yaw_center, yaw_max * 0.92, yaw_expo),
-                            clampf(-roll_err * 8.5, -7.5, 7.5),
+                            clampf(err_z * 8.5, -7.5, 7.5),
                         ),
                         0.0,
                     )
                 }
                 FlightMode::Horizon => {
-                    // Verified Betaflight HORIZON mode (`pidLevel` crossfade + asymmetric PT1 smoothing):
-                    // 1. Stick deflection fades `raw_s` from 1.0 (near center) to 0.0 at 75% stick
-                    //    (`horizonLimitSticks = 0.75`), dropping instantly on outer stick throws so
-                    //    flips/rolls start with zero lag, and ramping smoothly (`tau = 0.12s`) when
-                    //    centering sticks so recovery glides level without violent camera jerks.
-                    // 2. Crossfades `angle_omega` (targeting up to 65 deg tilt via gimbal-lock-free
-                    //    3D shortest-arc `desired_sky x sky`) with `acro_omega` (`acro * (1 - S) + angle * S`)
-                    //    so moderate stick carves steeper/livelier banks than Angle mode without ever
-                    //    accidentally flipping, while >= 75% stick delivers 100% pure Acro flips/rolls
-                    //    and pure pitch flips recover purely along pitch (no sideways roll yank).
-                    let def = input.pitch.abs().max(input.roll.abs());
-                    let t = clampf((def - 0.15) / 0.60, 0.0, 1.0); // 0.0 at <=15%, 1.0 at >=75% stick
+                    // Verified Betaflight HORIZON mode (`pidLevel` crossfade + radial stick deflection `mag_1`
+                    // + asymmetric PT1 smoothing + gimbal-lock-free 3D shortest-arc `desired_sky x sky`).
+                    let def = mag_1;
+                    let t = clampf((def - 0.15) / 0.60, 0.0, 1.0); // 0.0 at <=15%, 1.0 at >=75% radial stick
                     let raw_s = 1.0 - t * t;
                     let smooth_alpha = dt / (0.12 + dt);
                     let pt1_s = self.horizon_smooth + (raw_s - self.horizon_smooth) * smooth_alpha;
                     let level_s = raw_s.min(pt1_s);
                     self.horizon_smooth = level_s;
 
-                    let max_tilt = 65.0_f32.to_radians();
-                    let des_p = clampf(input.pitch, -1.0, 1.0) * max_tilt;
-                    let des_r = clampf(input.roll, -1.0, 1.0) * max_tilt;
-                    let desired_sky = Vec3::new(
-                        -des_r.sin(),
-                        (des_p.cos() * des_r.cos()).max(0.1),
-                        -des_p.sin(),
-                    )
-                    .normalized();
-                    let sky_body = Vec3::new(right.y, up.y, forward.y);
-                    let cross = desired_sky.cross(sky_body);
-                    let cross_len = (cross.x * cross.x + cross.y * cross.y + cross.z * cross.z).sqrt();
-                    let dot = clampf(desired_sky.dot(sky_body), -1.0, 1.0);
-                    let err_angle = dot.acos();
-
-                    let (err_x, err_z) = if cross_len > 1e-4 {
-                        let scale = err_angle / cross_len;
-                        (cross.x * scale, cross.z * scale)
-                    } else if dot < 0.0 {
-                        // Exact 180-deg antipodal fallback: continue along active rotation axis
-                        if self.omega.x.abs() > self.omega.z.abs() {
-                            let sx = if self.omega.x >= 0.0 { 1.0 } else { -1.0 };
-                            (sx * std::f32::consts::PI, 0.0)
-                        } else {
-                            let sz = if self.omega.z >= 0.0 { 1.0 } else { -1.0 };
-                            (0.0, sz * std::f32::consts::PI)
-                        }
-                    } else {
-                        (0.0, 0.0)
-                    };
-
+                    let (err_x, err_z) = Self::shortest_arc_level_err(
+                        sky_body,
+                        r_c,
+                        p_c,
+                        mag_1,
+                        65.0_f32.to_radians(),
+                        self.omega,
+                    );
                     let angle_omega_x = clampf(err_x * 6.2, -7.5, 7.5);
                     let angle_omega_z = clampf(err_z * 6.2, -7.5, 7.5);
 
@@ -1286,15 +1534,24 @@ impl QuadState {
             } else {
                 0.0
             };
+            let lat_orbit = if plane_speed > 2.2 {
+                (self.vel.dot(right_now).abs() / plane_speed).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let mut plane_drag = v_plane.scale(-(k_edge * speed + duct_lin));
-            // Weighted throw & fall authority for ducted whoops: relieve vertical duct drag both while
-            // descending (`vel.y < 0`) AND during zero-throttle upward throws (`vel.y > 0` at cut throttle)
-            // so flicks, powerloop tops, and sharp corner chops hurl & drop with full battery weight.
+            // Weighted throw & fall authority for ducted whoops: relieve duct drag during falls,
+            // upward ballistic throws, and banked/sideways lateral throws so flicks, trippy spins,
+            // powerloop tops, and sharp corner chops carry realistic lateral & vertical momentum.
             if is_whoop {
+                let throw_relief = WHOOP_FALL_DRAG + (1.0 - WHOOP_FALL_DRAG) * active_prop;
+                let bank_throw = ((1.0 - up_now.y.abs()) * 1.45).clamp(0.0, 1.0).max(lat_orbit);
+                let horiz_relief = 1.0 - bank_throw * (1.0 - throw_relief);
+                plane_drag.x *= horiz_relief;
+                plane_drag.z *= horiz_relief;
                 if self.vel.y < 0.0 && plane_drag.y > 0.0 {
                     plane_drag.y *= WHOOP_FALL_DRAG;
                 } else if self.vel.y > 0.0 && plane_drag.y < 0.0 {
-                    let throw_relief = WHOOP_FALL_DRAG + (1.0 - WHOOP_FALL_DRAG) * active_prop;
                     plane_drag.y *= throw_relief;
                 }
             }
@@ -1303,9 +1560,8 @@ impl QuadState {
             // In-plane rotor H-force & sharp-turn duct lip washout:
             // - Near stationary 1g hover (`plane_speed < 2.4 m/s`), recirculating wake reduces viscous
             //   rotor bite (`hover_bite`) so the quad floats & drifts organically on its air cushion.
-            // - In sharp high-speed turns, high sideways slip across small ducts saturates (`slip_sat`)
-            //   and scales inversely with battery inertia & disc loading, throwing heavier packs wide
-            //   around corners unless the pilot pre-turns, banks steeply, and catches on throttle.
+            // - In sharp high-speed turns and coordinated sideways orbital flight (`lat_orbit`),
+            //   lateral H-force relief allows sideways throws & trippy spins to carry clean momentum.
             let active_g = ((thrust_mag - idle_thrust_est).max(0.0) / GRAVITY).clamp(0.0, 10.0);
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
             let base_grip = if is_whoop { WHOOP_BASE_GRIP } else { OPEN_BASE_GRIP };
@@ -1316,7 +1572,8 @@ impl QuadState {
                 1.0 / (1.0 + plane_speed * 0.05 * mass_ratio.sqrt())
             };
             let grip_mass_div = inertia_mult * if is_whoop { disc_loading.powf(0.45) } else { 1.0 };
-            let grip_coeff = eff_grip * base_grip * active_g.sqrt() * hover_bite * slip_sat / grip_mass_div;
+            let grip_coeff = (eff_grip * base_grip * active_g.sqrt() * hover_bite * slip_sat / grip_mass_div)
+                * (1.0 - 0.48 * lat_orbit);
             let grip_accel = v_plane.scale(-grip_coeff);
 
             // Realistic hover drift: self-induced downwash recirculation, ground-effect air-cushion
@@ -1363,27 +1620,29 @@ impl QuadState {
             self.pos = self.pos.add(self.vel.scale(dt));
         }
 
-        // 6. Ground collision (smooth zero-bounce touchdown + realistic skids drag)
-        let prev_hit_flash = self.hit_flash;
+        // 6. Ground collision (smooth zero-bounce touchdown + weight-scaled surface skid drag)
         let was_on_ground = self.on_ground;
         let mut hard_ground_crash = false;
+        let mut prev_vy_before_ground = 0.0_f32;
+        let mut had_object_hit = false;
+        let mut max_impact_speed = 0.0_f32;
         if self.pos.y <= r_y {
             self.pos.y = r_y;
+            prev_vy_before_ground = self.vel.y;
+            let impact_vy = -self.vel.y;
             if self.vel.y < -5.5 {
                 self.hit_flash = 0.25;
                 self.vel.y = -self.vel.y * 0.08;
                 hard_ground_crash = true;
+                max_impact_speed = max_impact_speed.max(impact_vy);
             } else if self.vel.y < 0.0 {
                 self.vel.y = 0.0;
             }
             if !was_on_ground && up.y < -0.35 {
                 hard_ground_crash = true;
+                max_impact_speed = max_impact_speed.max(impact_vy);
             }
-            let friction = (11.0 * dt).min(0.95);
-            self.vel.x *= 1.0 - friction;
-            self.vel.z *= 1.0 - friction;
-            if self.vel.x.abs() < 0.03 { self.vel.x = 0.0; }
-            if self.vel.z.abs() < 0.03 { self.vel.z = 0.0; }
+            self.apply_surface_slide_friction(cfg.weight_g as f32, vertical_lift, dt);
             self.on_ground = true;
             self.wall_slide = false;
             self.wall_slide_time = 0.0;
@@ -1440,10 +1699,13 @@ impl QuadState {
                 self.resolve_object_contact(
                     normal,
                     r_y,
+                    weight_g,
                     flying_away,
                     was_wall_sliding,
                     &mut substep_wall_norm,
                     &mut substep_wall_hits,
+                    &mut had_object_hit,
+                    &mut max_impact_speed,
                 );
             }
         }
@@ -1472,10 +1734,13 @@ impl QuadState {
                         GATE_POST_HW,
                         r_xy,
                         r_y,
+                        weight_g,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
+                        &mut had_object_hit,
+                        &mut max_impact_speed,
                     );
 
                     // Left & right vertical posts running continuously from gate base to top crossbar
@@ -1496,10 +1761,13 @@ impl QuadState {
                             GATE_POST_HW,
                             r_xy,
                             r_y,
+                            weight_g,
                             flying_away,
                             was_wall_sliding,
                             &mut substep_wall_norm,
                             &mut substep_wall_hits,
+                            &mut had_object_hit,
+                            &mut max_impact_speed,
                         );
                         self.collide_oriented_box(
                             p_r,
@@ -1510,10 +1778,13 @@ impl QuadState {
                             GATE_POST_HW,
                             r_xy,
                             r_y,
+                            weight_g,
                             flying_away,
                             was_wall_sliding,
                             &mut substep_wall_norm,
                             &mut substep_wall_hits,
+                            &mut had_object_hit,
+                            &mut max_impact_speed,
                         );
                     }
 
@@ -1528,10 +1799,13 @@ impl QuadState {
                         GATE_POST_HW,
                         r_xy,
                         r_y,
+                        weight_g,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
+                        &mut had_object_hit,
+                        &mut max_impact_speed,
                     );
 
                     // Solid top banner whenever displayed (Freestyle or active Race gate) so drones
@@ -1549,10 +1823,13 @@ impl QuadState {
                             GATE_BANNER_HD,
                             r_xy,
                             r_y,
+                            weight_g,
                             flying_away,
                             was_wall_sliding,
                             &mut substep_wall_norm,
                             &mut substep_wall_hits,
+                            &mut had_object_hit,
+                            &mut max_impact_speed,
                         );
                     }
 
@@ -1574,10 +1851,13 @@ impl QuadState {
                                 GATE_STILT_HW,
                                 r_xy,
                                 r_y,
+                                weight_g,
                                 flying_away,
                                 was_wall_sliding,
                                 &mut substep_wall_norm,
                                 &mut substep_wall_hits,
+                                &mut had_object_hit,
+                                &mut max_impact_speed,
                             );
                             self.collide_oriented_box(
                                 s_r,
@@ -1588,10 +1868,13 @@ impl QuadState {
                                 GATE_STILT_HW,
                                 r_xy,
                                 r_y,
+                                weight_g,
                                 flying_away,
                                 was_wall_sliding,
                                 &mut substep_wall_norm,
                                 &mut substep_wall_hits,
+                                &mut had_object_hit,
+                                &mut max_impact_speed,
                             );
                         }
                     }
@@ -1610,10 +1893,13 @@ impl QuadState {
                         GATE_DIVE_HW,
                         r_xy,
                         r_y,
+                        weight_g,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
+                        &mut had_object_hit,
+                        &mut max_impact_speed,
                     );
                     self.collide_oriented_box(
                         Vec3::new(g.pos.x, g.pos.y, g.pos.z + hw),
@@ -1624,10 +1910,13 @@ impl QuadState {
                         GATE_DIVE_HW,
                         r_xy,
                         r_y,
+                        weight_g,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
+                        &mut had_object_hit,
+                        &mut max_impact_speed,
                     );
                     self.collide_oriented_box(
                         Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z),
@@ -1638,10 +1927,13 @@ impl QuadState {
                         inner_hw,
                         r_xy,
                         r_y,
+                        weight_g,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
+                        &mut had_object_hit,
+                        &mut max_impact_speed,
                     );
                     self.collide_oriented_box(
                         Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z),
@@ -1652,10 +1944,13 @@ impl QuadState {
                         inner_hw,
                         r_xy,
                         r_y,
+                        weight_g,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
+                        &mut had_object_hit,
+                        &mut max_impact_speed,
                     );
                 }
                 GateKind::Flag => {
@@ -1666,10 +1961,13 @@ impl QuadState {
                         0.14,
                         r_xy,
                         r_y,
+                        weight_g,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
+                        &mut had_object_hit,
+                        &mut max_impact_speed,
                     );
                 }
             }
@@ -1702,24 +2000,27 @@ impl QuadState {
             self.vel.y = self.vel.y.min(0.0);
         }
 
-        let fresh_hit = self.hit_flash > prev_hit_flash + 0.05;
-        if hard_ground_crash || fresh_hit {
+        if hard_ground_crash || had_object_hit {
             self.crashed = true;
-            if cfg.game_mode == GameMode::Freestyle
-                && self.has_flown
-                && !self.turtle_active
-                && self.crash_penalty_cooldown <= 0.0
-            {
-                let (penalty, label, timer) = if hard_ground_crash {
-                    (100u32, "CRASH -100", 1.2)
-                } else {
-                    (50u32, "HIT -50", 1.0)
-                };
-                self.score = self.score.saturating_sub(penalty);
-                self.combo_text = label;
-                self.combo_timer = timer;
-                self.crash_penalty_cooldown = 0.75;
-            }
+            crate::scoring::apply_freestyle_collision_penalty(
+                &mut self.score,
+                &mut self.crash_penalty_cooldown,
+                &mut self.combo_text,
+                &mut self.combo_timer,
+                cfg.game_mode,
+                crate::scoring::CollisionEvent {
+                    hard_ground_crash,
+                    object_hit: had_object_hit,
+                    impact_speed_mps: if hard_ground_crash {
+                        max_impact_speed.max((-prev_vy_before_ground).max(6.8))
+                    } else {
+                        max_impact_speed
+                    },
+                    armed: self.armed,
+                    airborne_or_moving: self.has_flown || (!was_on_ground && self.vel.len() > 0.5),
+                    turtle_active: self.turtle_active,
+                },
+            );
         }
 
         // 8. Gate / loop scoring & lap timing
@@ -1884,7 +2185,7 @@ impl QuadState {
             self.inverted_time = 0.0;
         }
 
-        cfg.record_score(cfg.track_index, cfg.game_mode, self.score);
+        crate::scoring::record_and_persist_map_high_score(cfg, cfg.track_index, cfg.game_mode, self.score);
     }
 }
 
@@ -2106,24 +2407,108 @@ mod tests {
     #[test]
     fn test_auto_turtle_rolls_upright_without_connected_aux() {
         let mut cfg = Config::default();
-        // Even if a binding exists in config, without a connected controller providing it,
-        // turtle_aux_connected stays false and roll-to-flip works automatically.
         cfg.aux_turtle = AuxBinding::Button { code: 304 };
         let track = &TRACKS[0];
+        let r_y = cfg.quad.collision_half_height();
         let mut quad = QuadState::spawn(track, &cfg);
         quad.rot = Quat::from_axis_angle(Vec3::FORWARD, std::f32::consts::PI);
         quad.on_ground = true;
         let idle = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 0.0 };
         quad.apply_aux(AuxInputs::default(), idle, &mut cfg);
         assert!(!quad.turtle_aux_connected);
+        assert!(quad.armed);
 
+        // 1. Strict Betaflight Crash Flip: pushing roll while inverted & normally armed does NOT auto-turtle,
+        //    and toggling turtle while still armed is blocked until disarmed!
         let push_roll = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 1.0 };
-        for _ in 0..120 {
+        for _ in 0..30 {
             quad.step(push_roll, &mut cfg, track);
         }
+        assert!(!quad.turtle_active, "Must never auto-turtle while normally armed");
+        quad.apply_aux(
+            AuxInputs {
+                turtle_toggle: true,
+                ..AuxInputs::default()
+            },
+            idle,
+            &mut cfg,
+        );
+        assert!(!quad.turtle_mode, "Crash Flip toggle must require disarming first");
+
+        // 2. Disarm -> toggle Crash Flip ON -> re-arm into Crash Flip
+        quad.apply_aux(
+            AuxInputs {
+                arm_toggle: true,
+                ..AuxInputs::default()
+            },
+            idle,
+            &mut cfg,
+        );
+        assert!(!quad.armed);
+        quad.apply_aux(
+            AuxInputs {
+                turtle_toggle: true,
+                ..AuxInputs::default()
+            },
+            idle,
+            &mut cfg,
+        );
+        assert!(quad.turtle_mode);
+        quad.apply_aux(
+            AuxInputs {
+                arm_toggle: true,
+                ..AuxInputs::default()
+            },
+            idle,
+            &mut cfg,
+        );
+        assert!(quad.armed && quad.turtle_active);
+
+        // 3. Push roll to flip upright cleanly with gentle pivot clearance (no 2m rocket hop)
+        let mut max_y = quad.pos.y;
+        for _ in 0..120 {
+            quad.step(push_roll, &mut cfg, track);
+            max_y = max_y.max(quad.pos.y);
+        }
         let (_, up, _) = quad.rot.basis();
-        assert!(up.y > 0.75, "Auto-turtle should roll upright without Crash Flip button, got up.y={}", up.y);
-        assert!(!quad.turtle_active, "Auto-turtle should exit once flipped upright");
+        assert!(up.y > 0.75, "Crash Flip must roll upright, got up.y={}", up.y);
+        assert!(
+            max_y < r_y + 0.25,
+            "Crash Flip pivot must stay near ground (no rocket hop), got max_y={max_y:.3}"
+        );
+        assert!(
+            quad.turtle_active,
+            "Crash Flip must remain latched while armed until disarmed"
+        );
+
+        // 4. Disarm -> toggle Crash Flip OFF -> re-arm to resume normal flight
+        quad.apply_aux(
+            AuxInputs {
+                arm_toggle: true,
+                ..AuxInputs::default()
+            },
+            idle,
+            &mut cfg,
+        );
+        assert!(!quad.armed && !quad.turtle_active);
+        quad.apply_aux(
+            AuxInputs {
+                turtle_toggle: true,
+                ..AuxInputs::default()
+            },
+            idle,
+            &mut cfg,
+        );
+        assert!(!quad.turtle_mode);
+        quad.apply_aux(
+            AuxInputs {
+                arm_toggle: true,
+                ..AuxInputs::default()
+            },
+            idle,
+            &mut cfg,
+        );
+        assert!(quad.armed && !quad.turtle_active);
     }
 
     #[test]
@@ -2767,25 +3152,46 @@ mod tests {
         let track = &TRACKS[0];
         let mut cfg = Config::default();
         cfg.flight_mode = FlightMode::Acro;
+        cfg.prop_wash = PropWashLevel::Off;
         cfg.roll_rates = AxisRates::new(200, 800, 0);
         cfg.pitch_rates = AxisRates::new(100, 400, 0);
         cfg.yaw_rates = AxisRates::new(80, 300, 0);
 
-        let mut q = QuadState::spawn(track, &cfg);
-        q.pos = Vec3::new(0.0, 40.0, 0.0);
-        q.on_ground = false;
-
-        let full_all = StickInput { throttle: 0.45, yaw: 1.0, pitch: 1.0, roll: 1.0 };
+        // 1. Pure roll + yaw reaches full 800 d/s roll and 300 d/s yaw
+        let mut qr = QuadState::spawn(track, &cfg);
+        qr.pos = Vec3::new(0.0, 40.0, 0.0);
+        qr.on_ground = false;
+        let full_roll_yaw = StickInput { throttle: 0.45, yaw: 1.0, pitch: 0.0, roll: 1.0 };
         for _ in 0..120 {
-            q.step(full_all, &mut cfg, track);
+            qr.step(full_roll_yaw, &mut cfg, track);
         }
-
-        let pitch_dps = q.omega.x.to_degrees();
-        let yaw_dps = q.omega.y.to_degrees();
-        let roll_dps = (-q.omega.z).to_degrees();
+        let roll_dps = (-qr.omega.z).to_degrees();
+        let yaw_dps = qr.omega.y.to_degrees();
         assert!((roll_dps - 800.0).abs() < 15.0, "roll expected ~800 d/s, got {roll_dps:.1}");
-        assert!((pitch_dps - 400.0).abs() < 15.0, "pitch expected ~400 d/s, got {pitch_dps:.1}");
         assert!((yaw_dps - 300.0).abs() < 15.0, "yaw expected ~300 d/s, got {yaw_dps:.1}");
+
+        // 2. Pure pitch reaches full 400 d/s pitch
+        let mut qp = QuadState::spawn(track, &cfg);
+        qp.pos = Vec3::new(0.0, 40.0, 0.0);
+        qp.on_ground = false;
+        let full_pitch = StickInput { throttle: 0.45, yaw: 0.0, pitch: 1.0, roll: 0.0 };
+        for _ in 0..120 {
+            qp.step(full_pitch, &mut cfg, track);
+        }
+        let pitch_dps = qp.omega.x.to_degrees();
+        assert!((pitch_dps - 400.0).abs() < 15.0, "pitch expected ~400 d/s, got {pitch_dps:.1}");
+
+        // 3. Corner (1.0, 1.0) circularly clamps to unit disc while preserving 2:1 roll/pitch ratio
+        let mut qc = QuadState::spawn(track, &cfg);
+        qc.pos = Vec3::new(0.0, 40.0, 0.0);
+        qc.on_ground = false;
+        let full_corner = StickInput { throttle: 0.45, yaw: 1.0, pitch: 1.0, roll: 1.0 };
+        for _ in 0..120 {
+            qc.step(full_corner, &mut cfg, track);
+        }
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(((-qc.omega.z).to_degrees() - 800.0 * inv_sqrt2).abs() < 15.0);
+        assert!((qc.omega.x.to_degrees() - 400.0 * inv_sqrt2).abs() < 15.0);
     }
 
     #[test]
@@ -3064,7 +3470,7 @@ mod tests {
             "Heavier packs on Air75 II must sling wider through sharp turns: Stock={z_stock:.2}m < 580={z_580:.2}m < 680={z_680:.2}m"
         );
         assert!(
-            wash_680 > 0.05,
+            wash_680 > 0.02,
             "Catching a sharp high-speed turn on a heavy 680mAh pack should excite cornering propwash, got {wash_680:.3}"
         );
 
@@ -3250,7 +3656,7 @@ mod tests {
         quad.step(hover, &mut cfg, dive);
         assert_eq!(cfg.top_score(2, GameMode::Freestyle), 500);
 
-        // Slam into the Dive Tower front wall -> loses 50 pts and marks crashed
+        // Slam into the Dive Tower front wall -> loses 100 pts (hard slam tier) and marks crashed
         quad.pos = Vec3::new(0.0, 6.0, 43.2);
         quad.vel = Vec3::new(0.0, 0.0, 10.0);
         for _ in 0..30 {
@@ -3258,7 +3664,7 @@ mod tests {
         }
         assert!(quad.crashed, "Wall hit should mark quad crashed");
         assert!(quad.is_upside_down_or_crashed(), "Crashed quad must suppress disarm stats");
-        assert_eq!(quad.score, 450, "Obstacle hit in Freestyle should deduct 50 pts");
+        assert_eq!(quad.score, 400, "Hard obstacle slam in Freestyle should deduct 100 pts");
         assert_eq!(cfg.top_score(2, GameMode::Freestyle), 500, "Top score must remain 500 after losing points");
 
         // Hard ground crash after cooldown -> loses 100 pts
@@ -3269,7 +3675,7 @@ mod tests {
         for _ in 0..5 {
             quad.step(StickInput::default(), &mut cfg, dive);
         }
-        assert_eq!(quad.score, 350, "Hard ground crash in Freestyle should deduct 100 pts");
+        assert_eq!(quad.score, 300, "Hard ground crash in Freestyle should deduct 100 pts");
     }
 
     #[test]

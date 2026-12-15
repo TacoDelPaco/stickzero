@@ -87,6 +87,7 @@ pub enum FlightControlSource {
 }
 
 const MAX_KEY_CODE: usize = 768; // Covers keyboard, BTN_JOYSTICK (0x120..), BTN_GAMEPAD (0x130..), BTN_TRIGGER_HAPPY (0x2c0..)
+const KEY_Q: u16 = 16;
 
 #[inline]
 fn set_key_bit(keys_down: &mut [u64; MAX_KEY_CODE / 64], code: u16, down: bool) {
@@ -1037,6 +1038,7 @@ pub struct MenuActions {
     pub typed_char: Option<char>,
     pub tab_prev: bool,
     pub tab_next: bool,
+    pub open_workbench: bool,
     pub respawn: bool,
     pub calibrate: bool,
     pub recenter_imu: bool,
@@ -1055,11 +1057,11 @@ pub struct AuxInputs {
     pub arm_aux_connected: bool,
     /// Latched ARM switch state (Some(true)=ARM, Some(false)=DISARM) if bound to an EV_ABS switch.
     pub arm_switch: Option<bool>,
-    /// Edge-triggered toggle for ARM (bound EV_KEY button or keyboard Tab).
+    /// Edge-triggered toggle for ARM (bound EV_KEY button or keyboard Q).
     pub arm_toggle: bool,
     /// Latched FLIGHT MODE switch state (supports 2-pos Acro/Angle and 3-pos Acro/Horizon/Angle).
     pub mode_switch: Option<FlightMode>,
-    /// Edge-triggered toggle for Flight Mode (bound EV_KEY button or keyboard M).
+    /// Edge-triggered toggle for Flight Mode (bound EV_KEY button or keyboard E).
     pub mode_toggle: bool,
     /// Latched TURTLE switch state (Some(true)=TURTLE ON) if bound to an EV_ABS switch.
     pub turtle_switch: Option<bool>,
@@ -2200,7 +2202,7 @@ impl InputManager {
     /// - Left Gimbal (Throttle / Yaw): CardputerZero arrow keys (`F`/`X`/`Z`/`C`, `Up`/`Down`/`Left`/`Right`)
     /// - Right Gimbal (Pitch / Roll): `K` (pitch forward), `N` (pitch back), `B` (roll left), `M` (roll right)
     /// - Flight shortcuts: `Space` = zero IMU, `I` = toggle IMU / keyboard-only, `E` = cycle flight mode,
-    ///   `T` = turtle, `R` = respawn, `Tab` = arm/disarm
+    ///   `T` = turtle, `R` = respawn, `Q` = arm/disarm, `Tab` = drone workbench
     fn process_key_event(&mut self, code: u16, val: i32, in_menu: bool) {
         let pressed = val == 1;
         let repeat = val == 1 || val == 2;
@@ -2321,6 +2323,11 @@ impl InputManager {
                     self.pending.toggle_imu = true;
                 }
             }
+            KEY_Q => {
+                if pressed && !in_menu {
+                    self.kb_arm_toggle = true;
+                }
+            }
             KEY_TAB => {
                 if in_menu {
                     if repeat {
@@ -2331,7 +2338,7 @@ impl InputManager {
                         }
                     }
                 } else if pressed {
-                    self.kb_arm_toggle = true;
+                    self.pending.open_workbench = true;
                 }
             }
             KEY_E => {
@@ -3069,12 +3076,26 @@ mod tests {
         // Tab and Shift+Tab emit tab_next and tab_prev in menus
         mgr.process_key_event(KEY_TAB, 1, true);
         let a1 = mgr.take_menu_actions();
-        assert!(a1.tab_next && !a1.tab_prev);
+        assert!(a1.tab_next && !a1.tab_prev && !a1.open_workbench);
         mgr.process_key_event(KEY_LEFTSHIFT, 1, true);
         mgr.process_key_event(KEY_TAB, 1, true);
         mgr.process_key_event(KEY_LEFTSHIFT, 0, true);
         let a2 = mgr.take_menu_actions();
-        assert!(a2.tab_prev && !a2.tab_next);
+        assert!(a2.tab_prev && !a2.tab_next && !a2.open_workbench);
+
+        // Outside menus (in flight): Tab opens Drone Workbench (does not toggle arm),
+        // while [Q] toggles keyboard arm/disarm.
+        mgr.kb_arm_toggle = false;
+        mgr.process_key_event(KEY_TAB, 1, false);
+        let a_wb = mgr.take_menu_actions();
+        assert!(a_wb.open_workbench && !a_wb.tab_next && !a_wb.tab_prev);
+        assert!(!mgr.aux_inputs(&cfg).arm_toggle);
+
+        mgr.process_key_event(KEY_Q, 1, true);
+        assert!(!mgr.aux_inputs(&cfg).arm_toggle, "[Q] in menus must not toggle arm");
+        mgr.process_key_event(KEY_Q, 1, false);
+        assert!(mgr.aux_inputs(&cfg).arm_toggle, "[Q] in flight must toggle arm/disarm");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

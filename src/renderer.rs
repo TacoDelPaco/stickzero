@@ -2,6 +2,7 @@
 //! per-pixel 16-bit perspective-correct Z-buffer, solid 3D racing gates,
 //! authentic Betaflight OSD + post-flight statistics, and CardputerZero 1.9" menus.
 
+use crate::config::{CameraProfile, VtxPower};
 use crate::bots::{BotDrone, BotSwarm};
 use crate::config::{
     race_laps_label, AuxBinding, AxisRates, BatteryPack, Config, DisplayOutput, FovPreset,
@@ -114,9 +115,9 @@ impl SettingsTab {
         match self {
             Self::Flight => 6,
             Self::Rates => 5,
-            Self::Camera => 3,
-            Self::Osd => 10,
-            Self::System => 11,
+            Self::Camera => 4,
+            Self::Osd => 12,
+            Self::System => 12,
         }
     }
 }
@@ -2797,49 +2798,24 @@ impl Renderer {
 
         // 4. Solid 3D Racing Gates (Z-buffered volume posts & beams so they never disappear!)
         for (idx, g) in track.gates.iter().enumerate() {
-            let is_next = active_gate.map_or(true, |ag| idx == ag);
-            let main_col = if cel_on {
-                if is_next { cp.active_gate } else { cp.idle_gate }
-            } else if is_next {
-                pal.active_gate
-            } else {
-                pal.idle_gate
-            };
-            let hi_col = if cel_on {
-                if is_next { cp.active_gate_hi } else { cp.idle_gate_hi }
-            } else if is_next {
-                pal.active_gate_hi
-            } else if pal.wireframe {
-                rgb565(255, 200, 80)
-            } else {
-                rgb565(225, 230, 235)
-            };
-            let main_side = blend_rgb565(main_col, rgb565(18, 22, 30), 2);
-            let hi_side = blend_rgb565(hi_col, main_col, 3);
-            // In Comic Ink mode, outer Z-buffer silhouette ink wraps every gate post & crossbar cleanly
-            // from the outside; in Cel-Shaded mode, clean soft edges keep gates crisp & vibrant.
-            let beam_edge = if comic_ink {
-                main_col
-            } else if cel_on {
-                main_side
-            } else {
-                hi_col
-            };
-            let top_edge = if comic_ink {
-                hi_col
-            } else if cel_on {
-                hi_side
-            } else {
-                main_col
-            };
-            let banner_edge = if comic_ink {
-                cp.ink
-            } else if cel_on {
-                main_side
-            } else {
-                hi_col
-            };
-            let wf = pal.wireframe;
+            // Role-aware palette (Workstream C): Active gate pops (neon lime + banner in Wireframe),
+            // the UpNext gate glows subtly, and remaining gates recede.
+            let gs = crate::gate_style::resolve_gate_style(
+                idx,
+                track.gates.len(),
+                active_gate,
+                cfg.theme,
+                cfg.render_style,
+            );
+            let is_next = gs.show_banner;
+            let main_col = gs.main_col;
+            let hi_col = gs.hi_col;
+            let main_side = gs.main_side;
+            let hi_side = gs.hi_side;
+            let beam_edge = gs.beam_edge;
+            let top_edge = gs.top_edge;
+            let banner_edge = if comic_ink { cp.ink } else { gs.banner_edge };
+            let _ = cel_on;
 
             match g.kind {
                 GateKind::Box => {
@@ -2925,7 +2901,7 @@ impl Renderer {
                     );
 
                     // Solid top banner stacked cleanly ABOVE the top crossbar (zero coplanar Z-fighting!)
-                    if is_next && !wf {
+                    if is_next {
                         let banner_cy = top_y + GATE_TOP_HW + GATE_BANNER_H * 0.5;
                         let banner_c = Vec3::new(g.pos.x, banner_cy, g.pos.z);
                         self.draw_gate_box(
@@ -3293,27 +3269,328 @@ impl Renderer {
             self.draw_bot_drone(b, cfg.quad, cam_pos, cam_inv);
         }
         // Subtle screen-space rival tags (B1 / B2) so distant bots remain trackable on the 320x170 LCD
-        let s = self.ui_scale();
-        let w = self.w();
-        let h = self.h();
-        for b in &bots.bots {
-            if !b.active {
-                continue;
-            }
-            let tc = Self::world_to_cam(b.pos.add(Vec3::new(0.0, 0.55, 0.0)), cam_pos, cam_inv);
-            if tc.z > 0.6 && tc.z < 95.0 {
-                let p = self.project_sv(tc);
-                let sx = p.x as i32;
-                let sy = p.y as i32;
-                if sx >= 8 * s && sx < w - 16 * s && sy >= 12 * s && sy < h - 12 * s {
-                    let (tag, col) = if b.color_idx == 0 {
-                        ("B1", rgb565(60, 235, 255))
-                    } else {
-                        ("B2", rgb565(255, 165, 45))
-                    };
-                    self.draw_text(sx - 6 * s, sy - 9 * s, tag, col, s, true);
+        if cfg.osd_enabled && cfg.osd_bot_names {
+            let s = self.ui_scale();
+            let w = self.w();
+            let h = self.h();
+            for b in &bots.bots {
+                if !b.active {
+                    continue;
+                }
+                let tc = Self::world_to_cam(b.pos.add(Vec3::new(0.0, 0.55, 0.0)), cam_pos, cam_inv);
+                if tc.z > 0.6 && tc.z < 95.0 {
+                    let p = self.project_sv(tc);
+                    let sx = p.x as i32;
+                    let sy = p.y as i32;
+                    if sx >= 8 * s && sx < w - 16 * s && sy >= 12 * s && sy < h - 12 * s {
+                        let (tag, col) = if b.color_idx == 0 {
+                            ("B1", rgb565(60, 235, 255))
+                        } else {
+                            ("B2", rgb565(255, 165, 45))
+                        };
+                        self.draw_text(sx - 6 * s, sy - 9 * s, tag, col, s, true);
+                    }
                 }
             }
+        }
+    }
+
+    /// Render foreshortened front-left and front-right propellers, motor bell nubs, and whoop ducts
+    /// creeping into the bottom corners of the camera view at low camera tilt (`<= 24°`, zero heap allocs).
+    fn draw_low_angle_props(&mut self, quad: &QuadState, cfg: &Config) {
+        if cfg.camera_tilt_deg > 24 {
+            return;
+        }
+        let fov_boost = (FovPreset::effective_hfov_deg(cfg.fov_deg) / 100.0).clamp(0.9, 1.25);
+        let base_vis = ((25.0 - cfg.camera_tilt_deg as f32) / 25.0).clamp(0.0, 1.0);
+        let vis = (base_vis * fov_boost).clamp(0.0, 1.25);
+        if vis <= 0.01 {
+            return;
+        }
+
+        let sw = self.width as i32;
+        let sh = self.height as i32;
+        let wf = sw as f32;
+        let hf = sh as f32;
+        let spinning = quad.armed || quad.motor_thr >= 0.02;
+        let ducted = cfg.quad.is_ducted();
+
+        let disc_col = rgb565(175, 198, 222);
+        let tip_col = rgb565(220, 238, 255);
+        let streak_col = rgb565(42, 50, 64);
+        let blade_body = rgb565(34, 40, 52);
+        let blade_hi = rgb565(138, 156, 180);
+        let duct_top = rgb565(112, 126, 148);
+        let duct_shade = rgb565(44, 52, 66);
+        let bell_hi = rgb565(175, 190, 212);
+        let bell_dark = rgb565(46, 54, 68);
+
+        for side_idx in 0..2 {
+            let side = if side_idx == 0 { -1.0_f32 } else { 1.0_f32 };
+            let cx = if side_idx == 0 { wf * 0.16 } else { wf * 0.84 };
+            let v_clamped = vis.min(1.0);
+            let rx = (wf * (0.142 + 0.026 * v_clamped)).max(8.0);
+            let ry = (hf * (0.052 + 0.036 * v_clamped)).max(4.0);
+            let cy = hf + ry * 0.50 - (hf * 0.165) * vis;
+
+            let max_rx = if ducted { rx * 1.18 } else { rx * 1.02 };
+            let max_ry = if ducted { ry * 1.30 } else { ry * 1.06 };
+            let x0 = ((cx - max_rx).floor() as i32).max(0);
+            let x1 = ((cx + max_rx).ceil() as i32).min(sw - 1);
+            let y0 = ((cy - max_ry).floor() as i32).max(0);
+            let y1 = ((cy + max_ry).ceil() as i32).min(sh - 1);
+            if x0 > x1 || y0 > y1 {
+                continue;
+            }
+
+            let inv_rx = 1.0 / rx;
+            let inv_ry = 1.0 / ry;
+            let base_phase = if spinning {
+                quad.flight_time * (42.0 + 96.0 * quad.motor_thr) + (side_idx as f32) * 1.15
+            } else if side_idx == 0 {
+                0.38
+            } else {
+                1.26
+            };
+
+            let mut static_blades = [(0.0_f32, 0.0_f32); 3];
+            if !spinning {
+                for (k, slot) in static_blades.iter_mut().enumerate() {
+                    let a = base_phase + (k as f32) * 2.094_395;
+                    *slot = (a.cos(), a.sin());
+                }
+            }
+
+            for y in y0..=y1 {
+                let row = (y as usize) * self.width;
+                let ny = (y as f32 - cy) * inv_ry;
+                let ny2 = ny * ny;
+
+                // Per-scanline CMOS rolling-shutter phase bend when spinning
+                let blades = if spinning {
+                    let rs_phase = base_phase + ((y - y0) as f32) * 0.048 * side;
+                    let a0 = rs_phase;
+                    let a1 = rs_phase + 2.094_395;
+                    let a2 = rs_phase + 4.188_790;
+                    [(a0.cos(), a0.sin()), (a1.cos(), a1.sin()), (a2.cos(), a2.sin())]
+                } else {
+                    static_blades
+                };
+
+                for x in x0..=x1 {
+                    let nx = (x as f32 - cx) * inv_rx;
+                    let r2 = nx * nx + ny2;
+                    let idx = row + (x as usize);
+                    let c = self.fb[idx];
+
+                    if ducted && r2 > 1.02 && r2 <= 1.36 {
+                        let dcol = if ny < -0.22 { duct_top } else { duct_shade };
+                        self.fb[idx] = blend_rgb565(c, dcol, 6);
+                    } else if r2 <= 0.042 {
+                        let bcol = if ny < -0.07 { bell_hi } else { bell_dark };
+                        self.fb[idx] = bcol;
+                    } else if r2 <= 1.0 {
+                        if spinning {
+                            let mut out = if r2 > 0.86 {
+                                blend_rgb565(c, tip_col, 3)
+                            } else {
+                                blend_rgb565(c, disc_col, 1)
+                            };
+                            for &(bx, by) in &blades {
+                                let along = nx * bx + ny * by;
+                                if along > 0.0 {
+                                    let perp = (nx * by - ny * bx).abs();
+                                    if perp < 0.12 * (0.45 + 0.55 * r2) {
+                                        out = blend_rgb565(out, streak_col, 3);
+                                        break;
+                                    }
+                                }
+                            }
+                            self.fb[idx] = out;
+                        } else {
+                            for &(bx, by) in &blades {
+                                let along = nx * bx + ny * by;
+                                if along > 0.0 && along <= 0.98 {
+                                    let signed_perp = nx * by - ny * bx;
+                                    let half_chord = 0.095 * (1.0 - 0.35 * along);
+                                    if signed_perp.abs() <= half_chord {
+                                        let bcol = if signed_perp > half_chord * 0.32 {
+                                            blade_hi
+                                        } else {
+                                            blade_body
+                                        };
+                                        self.fb[idx] = blend_rgb565(c, bcol, 6);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply zero-allocation per-camera-sensor color science & lens optics directly to `self.fb`.
+    fn apply_camera_hardware_profile(&mut self, profile: CameraProfile) {
+        let sw = self.width;
+        let sh = self.height;
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        let half_w = (sw as i32 / 2).max(1);
+        let half_h = (sh as i32 / 2).max(1);
+
+        match profile {
+            CameraProfile::C03 => {
+                // BETAFPV C03 micro-CMOS: warm punchy mid/high lift, rich darks, rounded 2.1mm corner vignette
+                for y in 0..sh {
+                    let row = y * sw;
+                    let ny = ((y as i32 - half_h) * 256) / half_h;
+                    let ny2 = ny * ny;
+                    for x in 0..sw {
+                        let c = self.fb[row + x];
+                        let mut r = (c >> 11) & 31;
+                        let mut g = (c >> 5) & 63;
+                        let mut b = c & 31;
+
+                        if r >= 7 {
+                            r = (r + 2).min(31);
+                        } else if r >= 2 {
+                            r += 1;
+                        }
+                        if g >= 14 {
+                            g = (g + 1).min(63);
+                        }
+                        if b > 0 && (r + b) < 14 {
+                            b -= 1;
+                        }
+                        let mut out = (r << 11) | (g << 5) | b;
+
+                        if ny2 > 22_000 {
+                            let nx = ((x as i32 - half_w) * 256) / half_w;
+                            let r2 = nx * nx + ny2;
+                            if r2 > 106_000 {
+                                out = ((out >> 1) & 0x7BEF) + ((out >> 3) & 0x18E3);
+                            } else if r2 > 76_000 {
+                                out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
+                            }
+                        } else {
+                            let nx = ((x as i32 - half_w) * 256) / half_w;
+                            let r2 = nx * nx + ny2;
+                            if r2 > 76_000 {
+                                out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
+                            }
+                        }
+                        self.fb[row + x] = out;
+                    }
+                }
+            }
+            CameraProfile::Pinchy => {
+                // Pinchy 1.8mm fisheye: zero-alloc scanline parabolic radial X-warp + circular fisheye corner mask + vivid pop
+                let hood_col = rgb565(8, 10, 14);
+                for y in 0..sh {
+                    let row = y * sw;
+                    self.row_scratch[..sw].copy_from_slice(&self.fb[row..row + sw]);
+                    let ny = ((y as i32 - half_h) * 256) / half_h;
+                    let ny2 = ny * ny;
+                    for x in 0..sw {
+                        let dx = x as i32 - half_w;
+                        let nx = (dx * 256) / half_w;
+                        let r2 = (nx * nx + ny2) >> 8; // 0..=512 (center=0, mid-edge=256, corner=512)
+                        if r2 > 452 {
+                            self.fb[row + x] = hood_col;
+                            continue;
+                        }
+                        let warp_scale = 1024 + ((r2 * 184) >> 9);
+                        let src_x = half_w + ((dx * warp_scale) >> 10);
+                        if src_x < 0 || src_x >= sw as i32 {
+                            self.fb[row + x] = hood_col;
+                            continue;
+                        }
+                        let c = self.row_scratch[src_x as usize];
+                        let r = (c >> 11) & 31;
+                        let g = (c >> 5) & 63;
+                        let b = c & 31;
+                        // Vivid high-contrast fisheye color pop
+                        let r_pop = if r > 4 { ((r * 35) >> 5).min(31) } else { r.saturating_sub(1) };
+                        let g_pop = if g > 9 { ((g * 34) >> 5).min(63) } else { g.saturating_sub(1) };
+                        let b_pop = if b > 4 { ((b * 35) >> 5).min(31) } else { b.saturating_sub(1) };
+                        let mut out = (r_pop << 11) | (g_pop << 5) | b_pop;
+
+                        if r2 > 410 {
+                            out = blend_rgb565(out, hood_col, 5);
+                        } else if r2 > 335 {
+                            out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
+                        }
+                        self.fb[row + x] = out;
+                    }
+                }
+            }
+            CameraProfile::AirCam => {
+                // Caddx AirCam WDR: clean shadow lift + neutral-cool daylight balance + light vignette
+                for y in 0..sh {
+                    let row = y * sw;
+                    let ny = ((y as i32 - half_h) * 256) / half_h;
+                    let ny2 = ny * ny;
+                    for x in 0..sw {
+                        let c = self.fb[row + x];
+                        let mut r = (c >> 11) & 31;
+                        let mut g = (c >> 5) & 63;
+                        let mut b = c & 31;
+
+                        // WDR shadow recovery on dark channels
+                        if r < 12 {
+                            r += (13 - r) >> 2;
+                        }
+                        if g < 24 {
+                            g += (26 - g) >> 2;
+                        }
+                        if b < 12 {
+                            b += (13 - b) >> 2;
+                        }
+                        // Crisp neutral-cool daylight balance
+                        if b >= 6 && b < 31 {
+                            b += 1;
+                        }
+                        let mut out = (r << 11) | (g << 5) | b;
+
+                        let nx = ((x as i32 - half_w) * 256) / half_w;
+                        if nx * nx + ny2 > 96_000 {
+                            out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
+                        }
+                        self.fb[row + x] = out;
+                    }
+                }
+            }
+            CameraProfile::HdZero => {
+                // HDZero Nano 720p60 digital sensor: crisp progressive micro-contrast clarity
+                for y in 0..sh {
+                    let row = y * sw;
+                    for x in 0..sw {
+                        let c = self.fb[row + x];
+                        let mut r = (c >> 11) & 31;
+                        let mut g = (c >> 5) & 63;
+                        let mut b = c & 31;
+
+                        if r >= 18 && r < 31 {
+                            r += 1;
+                        } else if r <= 2 && r > 0 {
+                            r -= 1;
+                        }
+                        if g >= 34 && g < 63 {
+                            g += 1;
+                        } else if g <= 4 && g > 0 {
+                            g -= 1;
+                        }
+                        if b >= 14 && b < 31 {
+                            b += 1;
+                        }
+                        self.fb[row + x] = (r << 11) | (g << 5) | b;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3360,6 +3637,11 @@ impl Renderer {
             }
         }
 
+        // 4D. Low-angle front propeller / whoop-duct visibility (before camera optics & RF post-FX)
+        if cfg.camera_tilt_deg <= 24 {
+            self.draw_low_angle_props(quad, cfg);
+        }
+
         // 5. Hit flash border
         if quad.hit_flash > 0.0 {
             let red = rgb565(255, 45, 45);
@@ -3392,11 +3674,14 @@ impl Renderer {
             }
         }
 
-        // 7. Realistic 5.8GHz FPV video feed:
-        //    - Standard quads: NTSC Analog FX (scanlines, vignette, rolling hum bars, H-sync tearing, B&W snow)
-        //    - Mobula7 Freestyle HD: HDZero "digital analog" FX (crisp progressive 720p60 feed with
-        //      horizontal digital packet-drop slices, RGB chroma sparklies, and YUV macroblock glitches)
-        let is_hdzero = cfg.quad.is_hdzero();
+        // 7. Camera Hardware Visual Profile + Realistic 5.8GHz FPV video feed:
+        //    - C03 / Pinchy / AirCam: NTSC Analog FX (scanlines, vignette, rolling hum bars, H-sync tearing, B&W snow)
+        //    - HDZero Nano / Mobula7 Freestyle HD: HDZero "digital analog" FX (crisp progressive 720p60 feed
+        //      with horizontal digital packet-drop slices, RGB chroma sparklies, and YUV macroblock glitches)
+        let cam_hw = cfg.camera_profile.resolve(cfg.quad);
+        let is_hdzero = cam_hw == CameraProfile::HdZero;
+        self.apply_camera_hardware_profile(cam_hw);
+
         let sim_dt = match self.analog_last_flight_time {
             Some(prev) => {
                 let d = quad.flight_time - prev;
@@ -3423,10 +3708,8 @@ impl Renderer {
             let thr_f = (quad.throttle_pct as f32 / 100.0).clamp(0.0, 1.0);
             let cooling = if quad.on_ground { 0.0 } else { (quad.speed_kmh() * 0.28).min(14.0) };
             let target_temp = if quad.armed {
-                // Armed at 200mW: warms up under power, cools smoothly with forward airflow
                 (62.0 + 16.0 * thr_f - cooling).clamp(44.0, 82.0)
             } else if quad.has_flown {
-                // Sitting idle after flight in 25mW low-power pit mode
                 50.0
             } else {
                 44.0
@@ -3437,7 +3720,7 @@ impl Renderer {
         if cfg.analog_filter {
             self.analog_last_flight_time = Some(quad.flight_time);
             self.analog_last_pos = Some(quad.pos);
-            let noise = self.step_analog_interference(quad, track, sim_dt);
+            let noise = self.step_analog_interference_with_vtx(quad, track, sim_dt, cfg.vtx_power);
             if is_hdzero {
                 self.apply_hdzero_filter(noise);
             } else {
@@ -3470,26 +3753,43 @@ impl Renderer {
         Self::vtx_link_quality(self.analog_noise)
     }
 
-    /// Raw instantaneous 5.8 GHz RF attenuation components `(rf_loss, hit_loss, horiz_dist)`.
-    /// Inside the map center range, high link margin keeps object occlusion and low-altitude
-    /// flight mild and easily flyable; attenuation strengthens only further out toward/past
-    /// the outer perimeter.
+    /// Raw instantaneous 5.8 GHz RF attenuation components `(rf_loss, hit_loss, horiz_dist)`
+    /// at the 200 mW reference baseline.
+    #[allow(dead_code)]
     fn compute_raw_rf_loss(quad: &QuadState, track: &Track) -> (f32, f32, f32) {
+        Self::compute_raw_rf_loss_with_vtx(quad, track, VtxPower::Mw200)
+    }
+
+    /// Raw instantaneous 5.8 GHz RF attenuation components `(rf_loss, hit_loss, horiz_dist)`
+    /// scaled by VTX RF output power (`Pit`, `25mW`, `100mW`, `200mW`, `400mW`).
+    pub fn compute_raw_rf_loss_with_vtx(
+        quad: &QuadState,
+        track: &Track,
+        vtx_power: VtxPower,
+    ) -> (f32, f32, f32) {
         let rx = Vec3::new(track.start_pos.x, 1.65, track.start_pos.z);
         let to_q = quad.pos.sub(rx);
         let horiz_dist = (to_q.x * to_q.x + to_q.z * to_q.z).sqrt();
         let dist = to_q.len();
+        let r_scale = vtx_power.rf_range_scale();
 
-        // 1. Out-of-bounds / extreme range attenuation (all race gates sit within <= 84m)
-        let oob_h = ((horiz_dist - 88.0) / 62.0).clamp(0.0, 1.0);
+        // 1. Out-of-bounds / extreme range attenuation + Pit-mode near-field attenuation
+        let oob_h = ((horiz_dist - 88.0 * r_scale) / 62.0).clamp(0.0, 1.0);
         let oob_loss = 0.16 * oob_h + 0.74 * oob_h * oob_h;
-        let oob_alt = ((quad.pos.y - 54.0) / 50.0).clamp(0.0, 1.0) * 0.55;
-        let range_loss = oob_loss.max(oob_alt);
+        let oob_alt = ((quad.pos.y - 54.0 * r_scale) / 50.0).clamp(0.0, 1.0) * 0.55;
+        let base_range = oob_loss.max(oob_alt);
+        let range_loss = if vtx_power == VtxPower::Pit {
+            let pit_loss = ((horiz_dist - 8.0) / 26.0).clamp(0.0, 1.0) * 0.72;
+            (base_range + pit_loss * (1.0 - 0.55 * base_range)).clamp(0.0, 1.0)
+        } else {
+            base_range
+        };
 
-        // 2. Low-to-ground Fresnel zone & ground-bounce multipath ONLY when further out (> 52m)
+        // 2. Low-to-ground Fresnel zone & ground-bounce multipath ONLY when further out (> 52m * r_scale)
         //    and skimming close to the ground (< 2.2m). Zero inside map center range!
-        let fresnel_loss = if horiz_dist > 52.0 && quad.pos.y < 2.2 {
-            let far_f = ((horiz_dist - 52.0) / 52.0).clamp(0.0, 1.35);
+        let fresnel_start = 52.0 * r_scale;
+        let fresnel_loss = if horiz_dist > fresnel_start && quad.pos.y < 2.2 {
+            let far_f = ((horiz_dist - fresnel_start) / 52.0).clamp(0.0, 1.35);
             let low_f = ((2.2 - quad.pos.y) / 2.2).clamp(0.0, 1.0);
             (far_f * far_f * low_f * low_f * 0.34).min(0.48)
         } else {
@@ -3497,9 +3797,6 @@ impl Renderer {
         };
 
         // 3. Distance-scaled non-line-of-sight (NLOS) ray-AABB occlusion through structures.
-        //    Inside map center range (< 45m), strong 5.8 GHz link margin & local reflections keep
-        //    occlusion mild (0.26..0.46x); further out (45..95m+), weaker link margin makes
-        //    obstacles attenuate the signal much more strongly.
         let mut raw_occ = 0.0_f32;
         if dist > 1.5 {
             let inv_x = if to_q.x.abs() > 1e-6 { 1.0 / to_q.x } else { f32::INFINITY };
@@ -3579,7 +3876,9 @@ impl Renderer {
         } else {
             (0.46 + 0.58 * ((horiz_dist - 45.0) / 45.0)).min(1.22)
         };
-        let occ_loss = (raw_occ * occ_dist_scale).min(0.44);
+        let occ_scale = vtx_power.rf_occlusion_scale();
+        let occ_cap = (0.44_f32 * occ_scale).clamp(0.30, 0.85);
+        let occ_loss = (raw_occ * occ_dist_scale * occ_scale).min(occ_cap);
 
         // 4. Instantaneous VTX impact glitch burst
         let hit_loss = if quad.hit_flash > 0.0 {
@@ -3595,15 +3894,20 @@ impl Renderer {
     }
 
     /// Computes instantaneous 5.8 GHz analog FPV RF interference baseline in `0.0..=1.0`
-    /// (zero allocations) from the pilot ground station at the launch pad to the drone:
-    /// - Out-of-bounds / long-range distance attenuation
-    /// - Distance-scaled ray-AABB object occlusion (mild near center, stronger further out)
-    /// - Low-to-ground grazing Fresnel fade only when airborne further out from center
-    /// - Slight capped floor when resting on the ground (live random shimmer added per frame)
-    /// - Instantaneous impact glitch spike
+    /// at the 200 mW reference VTX power (zero allocations).
     #[allow(dead_code)]
     pub fn compute_analog_interference(quad: &QuadState, track: &Track) -> f32 {
-        let (rf_loss, hit_loss, horiz_dist) = Self::compute_raw_rf_loss(quad, track);
+        Self::compute_analog_interference_with_vtx(quad, track, VtxPower::Mw200)
+    }
+
+    /// Computes instantaneous 5.8 GHz analog FPV RF interference baseline in `0.0..=1.0`
+    /// scaled by `vtx_power` (zero allocations).
+    pub fn compute_analog_interference_with_vtx(
+        quad: &QuadState,
+        track: &Track,
+        vtx_power: VtxPower,
+    ) -> f32 {
+        let (rf_loss, hit_loss, horiz_dist) = Self::compute_raw_rf_loss_with_vtx(quad, track, vtx_power);
         if quad.on_ground {
             let base = if rf_loss > 0.14 {
                 0.09
@@ -3618,18 +3922,24 @@ impl Renderer {
         }
     }
 
-    /// Advances stateful 5.8 GHz analog RF interference (zero allocations):
-    /// - Inside map center range (`<= 46m`), even behind obstacles and close to the ground,
-    ///   interference stays light and completely flyable (dwell adds at most a subtle shimmer).
-    /// - Further out (`> 46m..95m+`), lingering too long behind an obstacle OR staying too low
-    ///   to the ground progressively worsens interference into heavy breakup until the drone
-    ///   climbs or returns to clearer line-of-sight.
-    /// - On the ground (`quad.on_ground`): dwell never accumulates; video shows slight random
-    ///   analog shimmer so grounded recovery stays realistic and readable.
+    /// Advances stateful 5.8 GHz analog RF interference at the 200 mW reference VTX power.
+    #[allow(dead_code)]
     pub fn step_analog_interference(&mut self, quad: &QuadState, track: &Track, dt: f32) -> f32 {
+        self.step_analog_interference_with_vtx(quad, track, dt, VtxPower::Mw200)
+    }
+
+    /// Advances stateful 5.8 GHz analog RF interference scaled by `vtx_power` (zero allocations).
+    pub fn step_analog_interference_with_vtx(
+        &mut self,
+        quad: &QuadState,
+        track: &Track,
+        dt: f32,
+        vtx_power: VtxPower,
+    ) -> f32 {
         const BAD_SIGNAL_THRESH: f32 = 0.09;
-        let (rf_loss, hit_loss, horiz_dist) = Self::compute_raw_rf_loss(quad, track);
+        let (rf_loss, hit_loss, horiz_dist) = Self::compute_raw_rf_loss_with_vtx(quad, track, vtx_power);
         let dt = dt.clamp(0.0, 0.25);
+        let r_scale = vtx_power.rf_range_scale();
 
         // Advance fast zero-alloc xorshift32 for organic RF shimmer
         let mut s = self.rng_state;
@@ -3666,13 +3976,14 @@ impl Renderer {
         } else {
             self.analog_ground_hold = 0;
 
-            // Distance factor gating heavy dwell breakup: 0.0 inside map center (<= 46m),
-            // ramping up to 1.0 further out (>= 88m).
-            let far_factor = ((horiz_dist - 46.0) / 42.0).clamp(0.0, 1.0);
+            // Distance factor gating heavy dwell breakup: 0.0 inside map center (<= 46m * r_scale),
+            // ramping up to 1.0 further out.
+            let far_factor = ((horiz_dist - 46.0 * r_scale) / 42.0).clamp(0.0, 1.0);
 
-            // Staying too low (< 1.8m) while further out (> 62m) also stresses the 5.8 GHz grazing link
-            let low_far_stress = if horiz_dist > 62.0 && quad.pos.y < 1.8 {
-                let ff = ((horiz_dist - 62.0) / 34.0).clamp(0.0, 1.25);
+            // Staying too low (< 1.8m) while further out (> 62m * r_scale) also stresses the 5.8 GHz grazing link
+            let low_far_start = 62.0 * r_scale;
+            let low_far_stress = if horiz_dist > low_far_start && quad.pos.y < 1.8 {
+                let ff = ((horiz_dist - low_far_start) / 34.0).clamp(0.0, 1.25);
                 let lf = ((1.8 - quad.pos.y) / 1.8).clamp(0.0, 1.0);
                 ff * lf * lf * 0.30
             } else {
@@ -3689,11 +4000,8 @@ impl Renderer {
             }
 
             let max_dwell_add = if effective_bad > BAD_SIGNAL_THRESH {
-                // Center range caps extra dwell at +0.07 (always flyable);
-                // further out allows up to +0.58 heavy breakup when lingering too long!
                 0.07 + 0.51 * far_factor
             } else {
-                // Brief subtle receiver re-lock shimmer when popping back into clear LOS
                 0.08 * far_factor + 0.03
             };
             let dwell_loss = self.analog_bad_dwell * max_dwell_add;
@@ -4239,42 +4547,104 @@ impl Renderer {
         self.draw_text(x + 15 * s, y, txt, tcol, s, true);
     }
 
-    /// Draws iconic HDZero Goggle top-bar OSD telemetry (zero heap allocations):
-    /// - Left of timer (`cx - 96*s, 3*s`): Raceband channel (`R1`) + HDZero video mode (`720P60`)
-    /// - Right of timer (`cx + 42*s, 3*s`): VTX RF power (`200MW` armed / `25MW` pit) + live VTX temp (`XXC`)
-    fn draw_hdzero_goggle_osd(&mut self, cx: i32, s: i32, armed: bool, vtx_temp_c: u8) {
+    /// Formats elapsed seconds into `prefix` + `M:SS.CC` (or `MM:SS.CC`) on a stack buffer (zero heap allocations).
+    #[inline]
+    fn fmt_osd_time<'a>(buf: &'a mut [u8; 16], prefix: &[u8], secs: f32) -> &'a str {
+        let total_cs = (secs.max(0.0) * 100.0).round() as u32;
+        let cs = (total_cs % 100) as u8;
+        let tot_s = total_cs / 100;
+        let sec = (tot_s % 60) as u8;
+        let min = (tot_s / 60).min(99) as u8;
+        let mut n = 0usize;
+        for &b in prefix {
+            if n < 8 {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        if min >= 10 {
+            buf[n] = b'0' + (min / 10);
+            n += 1;
+        }
+        buf[n] = b'0' + (min % 10);
+        buf[n + 1] = b':';
+        buf[n + 2] = b'0' + (sec / 10);
+        buf[n + 3] = b'0' + (sec % 10);
+        buf[n + 4] = b'.';
+        buf[n + 5] = b'0' + (cs / 10);
+        buf[n + 6] = b'0' + (cs % 10);
+        n += 7;
+        std::str::from_utf8(&buf[..n]).unwrap_or("0:00.00")
+    }
+
+    /// Universal top-bar VTX & temperature OSD telemetry for ALL drones (zero heap allocations):
+    /// - Left of timer (`cx - 96*s, 3*s`, HDZero feeds only): Raceband channel (`R1`) + video mode (`720P60`)
+    /// - Right of timer (`cx + 42*s, 3*s`, ALL drones): VTX RF power (`200MW`, `400MW`, `100MW`, ` 25MW`, `  PIT`)
+    ///   + optional live Core/VTX temperature (`XXC` / `1XXC`) at `rx + 36*s, 3*s`
+    #[allow(clippy::too_many_arguments)]
+    fn draw_topbar_vtx_temp_osd(
+        &mut self,
+        cx: i32,
+        s: i32,
+        is_hdzero: bool,
+        armed: bool,
+        vtx_power: VtxPower,
+        show_temp: bool,
+        temp_c: u32,
+    ) {
         let hdz_cyan = rgb565(85, 235, 255);
         let hdz_white = rgb565(235, 245, 255);
         let hdz_dim = rgb565(150, 195, 225);
+        let analog_amber = rgb565(255, 215, 95);
+        let analog_dim = rgb565(160, 172, 188);
         let green = rgb565(85, 255, 120);
         let yellow = rgb565(255, 225, 65);
         let red = rgb565(255, 70, 70);
 
-        // Left HDZero goggle pill: "R1 720P60" (54*s wide, sits cleanly between Mode and Timer)
-        let lx = cx - 96 * s;
-        self.draw_text(lx, 3 * s, "R1", hdz_cyan, s, true);
-        self.draw_text(lx + 18 * s, 3 * s, "720P60", hdz_white, s, true);
+        if is_hdzero {
+            let lx = cx - 96 * s;
+            self.draw_text(lx, 3 * s, "R1", hdz_cyan, s, true);
+            self.draw_text(lx + 18 * s, 3 * s, "720P60", hdz_white, s, true);
+        }
 
-        // Right HDZero goggle pill: "200MW 56C" / " 25MW 44C" (54*s wide, sits cleanly between Timer and THR)
         let rx = cx + 42 * s;
-        let (pwr_str, pwr_col) = if armed {
-            ("200MW", hdz_cyan)
+        let pwr_str = vtx_power.osd_tag();
+        let pwr_col = if vtx_power == VtxPower::Pit {
+            if armed { yellow } else { rgb565(175, 155, 95) }
+        } else if armed {
+            if is_hdzero { hdz_cyan } else { analog_amber }
+        } else if is_hdzero {
+            hdz_dim
         } else {
-            (" 25MW", hdz_dim)
+            analog_dim
         };
         self.draw_text(rx, 3 * s, pwr_str, pwr_col, s, true);
 
-        let tc = vtx_temp_c.clamp(20, 99);
-        let tbuf = [b'0' + (tc / 10), b'0' + (tc % 10), b'C'];
-        let tstr = std::str::from_utf8(&tbuf).unwrap_or("45C");
-        let tcol = if tc >= 78 {
-            red
-        } else if tc >= 65 {
-            yellow
-        } else {
-            green
-        };
-        self.draw_text(rx + 36 * s, 3 * s, tstr, tcol, s, true);
+        if show_temp {
+            let tc = temp_c.min(199);
+            let mut tbuf = [0u8; 4];
+            let tlen = if tc >= 100 {
+                tbuf[0] = b'1';
+                tbuf[1] = b'0' + (((tc / 10) % 10) as u8);
+                tbuf[2] = b'0' + ((tc % 10) as u8);
+                tbuf[3] = b'C';
+                4
+            } else {
+                tbuf[0] = if tc >= 10 { b'0' + ((tc / 10) as u8) } else { b' ' };
+                tbuf[1] = b'0' + ((tc % 10) as u8);
+                tbuf[2] = b'C';
+                3
+            };
+            let tstr = std::str::from_utf8(&tbuf[..tlen]).unwrap_or("45C");
+            let tcol = if tc >= 85 {
+                red
+            } else if tc >= 68 {
+                yellow
+            } else {
+                green
+            };
+            self.draw_text(rx + 36 * s, 3 * s, tstr, tcol, s, true);
+        }
     }
 
     /// Draws iconic HDZero 4-Antenna Diversity Receiver RSSI meters + `HDZ 100%` readout
@@ -4385,7 +4755,7 @@ impl Renderer {
         let green = rgb565(85, 255, 120);
         let red = rgb565(255, 70, 70);
         let batt_on = cfg.battery_pack != BatteryPack::Off;
-        let is_hdzero = cfg.quad.is_hdzero();
+        let is_hdzero = cfg.camera_profile.resolve(cfg.quad) == CameraProfile::HdZero;
         let vtx_lq = if cfg.analog_filter { self.current_vtx_lq() } else { 100 };
 
         let w = self.w();
@@ -4405,7 +4775,7 @@ impl Renderer {
             return;
         }
 
-        // Crosshair (crisp outlined HDZero MSP reticle on Mobula7 HD, classic Betaflight ticks on analog)
+        // Crosshair (crisp outlined HDZero MSP reticle on HDZero camera profile, classic Betaflight ticks on analog)
         if cfg.osd_crosshair {
             if is_hdzero {
                 self.draw_hdzero_crosshair(cx, cy, s);
@@ -4416,11 +4786,17 @@ impl Renderer {
             }
         }
 
-        // HDZero Goggle Top-Bar OSD (channel, 720P60 mode, RF power, live AIO5 VTX temp)
-        if is_hdzero {
-            let vtx_temp = self.hdzero_vtx_temp_c.round().clamp(20.0, 99.0) as u8;
-            self.draw_hdzero_goggle_osd(cx, s, quad.armed, vtx_temp);
-        }
+        // Universal Top-Bar VTX Power & Temperature OSD (+ HDZero R1 720P60 left pill when HDZero active)
+        let disp_temp = quad.display_temp_c() as u32;
+        self.draw_topbar_vtx_temp_osd(
+            cx,
+            s,
+            is_hdzero,
+            quad.armed,
+            cfg.vtx_power,
+            cfg.osd_temp,
+            disp_temp,
+        );
 
         // Top-left: Mode (IMU MODE / ACRO / HORIZON / ANGLE / TURTLE) + Gate / Points
         let imu_mode = quad.control_source == FlightControlSource::ImuSimplified;
@@ -4454,28 +4830,36 @@ impl Renderer {
             }
         }
 
-        // Top-center: Betaflight Flight Timer (Freestyle) or Lap Timer (Time Trial)
+        // Top-center: Betaflight Flight Timer (Freestyle) or Lap + Total + PB Timer (Time Trial, zero-alloc)
         if cfg.osd_timer {
             if cfg.game_mode == GameMode::Race {
-                let secs = quad.lap_time;
-                let mins = (secs / 60.0) as u32;
-                let rem = secs - (mins as f32) * 60.0;
-                let t_str = format!("{mins}:{rem:05.2}");
-                self.draw_text(cx - (t_str.len() as i32) * 3 * s, 3 * s, &t_str, white, s, true);
+                let mut tbuf = [0u8; 16];
+                let t_str = Self::fmt_osd_time(&mut tbuf, b"", quad.lap_time);
+                self.draw_text(cx - (t_str.len() as i32) * 3 * s, 3 * s, t_str, white, s, true);
+
+                let mut tot_buf = [0u8; 16];
+                let tot_str = Self::fmt_osd_time(&mut tot_buf, b"TOT ", quad.race_time);
+                self.draw_text(cx - (tot_str.len() as i32) * 3 * s, 13 * s, tot_str, cyan, s, true);
+
                 let best = cfg.best_laps_ms[cfg.track_index.min(cfg.best_laps_ms.len() - 1)];
                 if best > 0 {
-                    let bs = best as f32 / 1000.0;
-                    let bm = (bs / 60.0) as u32;
-                    let br = bs - (bm as f32) * 60.0;
-                    let b_str = format!("PB {bm}:{br:05.2}");
-                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, 13 * s, &b_str, green, s, true);
+                    let mut pb_buf = [0u8; 16];
+                    let b_str = Self::fmt_osd_time(&mut pb_buf, b"PB ", best as f32 / 1000.0);
+                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, 23 * s, b_str, green, s, true);
                 }
             } else {
-                let ft = quad.flight_time as u32;
-                let mins = ft / 60;
-                let secs = ft % 60;
-                let t_str = format!("{mins:02}:{secs:02}");
-                self.draw_text(cx - 15 * s, 3 * s, &t_str, white, s, true);
+                let ft = quad.flight_time.max(0.0) as u32;
+                let mins = (ft / 60).min(99) as u8;
+                let secs = (ft % 60) as u8;
+                let fbuf = [
+                    b'0' + (mins / 10),
+                    b'0' + (mins % 10),
+                    b':',
+                    b'0' + (secs / 10),
+                    b'0' + (secs % 10),
+                ];
+                let t_str = std::str::from_utf8(&fbuf).unwrap_or("00:00");
+                self.draw_text(cx - 15 * s, 3 * s, t_str, white, s, true);
                 let top = cfg.top_score(cfg.track_index, GameMode::Freestyle);
                 if top > 0 {
                     let b_str = format!("TOP {top}");
@@ -4544,26 +4928,40 @@ impl Renderer {
         if cfg.osd_warnings {
             if quad.arm_blocked_throttle {
                 self.draw_text(cx - 42 * s, cy - 22 * s, "THROTTLE HIGH", red, s, true);
-            } else if quad.arm_aux_connected && !quad.armed {
+            } else if !quad.armed && (quad.arm_aux_connected || !quad.battery_empty) {
                 if quad.turtle_mode {
                     if quad.inverted {
                         self.draw_text(cx - 36 * s, cy - 22 * s, "TURTLE READY", yellow, s, true);
-                        let hint = "ARM TO CRASH FLIP";
+                        let hint = if quad.arm_aux_connected {
+                            "ARM TO CRASH FLIP"
+                        } else {
+                            "PRESS [Q] TO ARM"
+                        };
                         self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
                     } else {
                         self.draw_text(cx - 39 * s, cy - 22 * s, "CRASH FLIP ON", yellow, s, true);
-                        let hint = "DISENGAGE CRASH FLIP + REARM";
+                        let hint = if quad.arm_aux_connected {
+                            "DISENGAGE CRASH FLIP + REARM"
+                        } else {
+                            "PRESS [T] EXIT + [Q] TO ARM"
+                        };
                         self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, green, s, true);
                     }
                 } else {
                     self.draw_text(cx - 24 * s, cy - 22 * s, "DISARMED", yellow, s, true);
-                    let hint = if quad.on_ground && quad.inverted && quad.turtle_aux_connected {
-                        "ENGAGE CRASH FLIP + ARM"
-                    } else {
-                        match cfg.aux_arm {
-                            AuxBinding::Button { .. } => "PRESS ARM BUTTON",
-                            _ => "FLIP ARM SWITCH",
+                    let hint = if quad.arm_aux_connected {
+                        if quad.on_ground && quad.inverted && quad.turtle_aux_connected {
+                            "ENGAGE CRASH FLIP + ARM"
+                        } else {
+                            match cfg.aux_arm {
+                                AuxBinding::Button { .. } => "PRESS ARM BUTTON",
+                                _ => "FLIP ARM SWITCH",
+                            }
                         }
+                    } else if quad.on_ground && quad.inverted {
+                        "PRESS [T] TURTLE + [Q] TO ARM"
+                    } else {
+                        "PRESS [Q] TO ARM"
                     };
                     self.draw_text(cx - (hint.len() as i32) * 3 * s, cy - 11 * s, hint, white, s, true);
                 }
@@ -4596,21 +4994,25 @@ impl Renderer {
                 } else if quad.arm_aux_connected {
                     "DISENGAGE CRASH FLIP + REARM"
                 } else if quad.turtle_aux_connected {
-                    "RELEASE CRASH FLIP"
+                    "DISARM + RELEASE CRASH FLIP"
                 } else {
-                    "PRESS [T] TO EXIT"
+                    "PRESS [Q] DISARM + [T] EXIT"
                 };
                 self.draw_text(cx - (sub.len() as i32) * 3 * s, cy - 11 * s, sub, if quad.inverted { white } else { green }, s, true);
+            } else if quad.is_overheated() {
+                let blink = ((quad.flight_time * 5.0) as u32 + (self.analog_frame / 8)) & 1 == 0;
+                if blink {
+                    let warn = "CORE OVERHEAT";
+                    self.draw_text(cx - (warn.len() as i32) * 3 * s, 32 * s, warn, red, s, true);
+                }
             } else if quad.combo_timer > 0.0 && !quad.combo_text.is_empty() {
                 let tw = (quad.combo_text.len() as i32) * 6 * s;
                 self.draw_text(cx - tw / 2, 32 * s, quad.combo_text, yellow, s, true);
             } else if quad.on_ground && quad.inverted {
-                let prompt = if quad.turtle_aux_connected && quad.arm_aux_connected {
+                let prompt = if quad.arm_aux_connected {
                     "DISARM FOR CRASH FLIP"
-                } else if quad.turtle_aux_connected {
-                    "TURTLE: PRESS CRASH FLIP"
                 } else {
-                    "TURTLE: ROLL TO FLIP"
+                    "PRESS [Q] DISARM FOR TURTLE"
                 };
                 self.draw_text(cx - (prompt.len() as i32) * 3 * s, 32 * s, prompt, red, s, true);
             } else if cfg.analog_filter && vtx_lq <= 40 {
@@ -4668,12 +5070,14 @@ impl Renderer {
         self.ui_fill_rect(mx, my, mw, mh, ui.header_bg);
         self.ui_draw_rect(mx, my, mw, mh, ui.sel_border);
 
-        let title = if quad.battery_empty {
-            "BATTERY EMPTY"
+        let low_batt_stats = quad.disarmed_on_low_battery || quad.is_low_battery(cfg);
+        let (title, tcol) = if quad.battery_empty {
+            ("BATTERY EMPTY", rgb565(255, 80, 80))
+        } else if low_batt_stats {
+            ("LOW BATTERY - STATS", ui.warn)
         } else {
-            "DISARMED - STATS"
+            ("DISARMED - STATS", ui.sel_label)
         };
-        let tcol = if quad.battery_empty { rgb565(255, 80, 80) } else { ui.sel_label };
         self.ui_draw_text(UI_W / 2 - (title.len() as i32) * 3, my + 7, title, tcol, 1, false);
         self.ui_draw_hline(mx + 8, mx + mw - 9, my + 17, ui.header_line);
 
@@ -4717,12 +5121,12 @@ impl Renderer {
             false,
         );
 
-        let footer = if quad.battery_empty {
+        let footer = if quad.battery_empty || low_batt_stats {
             "[R] FRESH PACK | [ESC] MENU"
         } else if quad.arm_aux_connected {
             "[ARM] FLY | [R] PACK | [ESC] MENU"
         } else {
-            "[R] FRESH PACK | [ESC] MENU"
+            "[Q] ARM | [R] PACK | [ESC] MENU"
         };
         self.ui_draw_text(UI_W / 2 - (footer.len() as i32) * 3, my + mh - 14, footer, ui.tag, 1, false);
     }
@@ -5252,7 +5656,22 @@ impl Renderer {
     /// Live side-view quad camera tilt & FOV cone diagram.
     fn draw_camera_preview(&mut self, x: i32, y: i32, w: i32, h: i32, cfg: &Config, ui: UiColors) {
         self.ui_draw_panel(x, y, w, h, ui.header_bg, ui.muted, 7);
-        self.ui_draw_text(x + 5, y + 4, "CAMERA CONE", ui.tag, 1, false);
+        let cam_hw = cfg.camera_profile.resolve(cfg.quad);
+        let cam_short = cam_hw.short_name();
+        self.ui_draw_text(x + 5, y + 4, "CAM", ui.tag, 1, false);
+        let cam_col = if cam_hw == CameraProfile::HdZero {
+            rgb565(85, 235, 255)
+        } else {
+            ui.sel_label
+        };
+        self.ui_draw_text(
+            x + w - (cam_short.len() as i32) * 6 - 5,
+            y + 4,
+            cam_short,
+            cam_col,
+            1,
+            false,
+        );
 
         let bx = x + 6;
         let by = y + 16;
@@ -5382,6 +5801,11 @@ impl Renderer {
                 self.ui_draw_text(cx + cw - (g_tag.len() as i32) * 6 - 5, cy + 5, &g_tag, ui.sel_border, 1, false);
 
                 self.ui_draw_text(cx + 6, cy + 21, track.name, ui.title, 1, false);
+                let top = cfg.top_score(cfg.track_index, cfg.game_mode);
+                if top > 0 {
+                    let top_s = format!("BEST {top}");
+                    self.ui_draw_text(cx + cw - (top_s.len() as i32) * 6 - 5, cy + 21, &top_s, ui.ok, 1, false);
+                }
                 self.draw_track_minimap(cx + 6, cy + 32, 86, 68, track, ui);
 
                 let sx = cx + 98;
@@ -5429,7 +5853,7 @@ impl Renderer {
 
                 self.ui_draw_text(cx + 6, cy + 21, cfg.quad.name(), ui.title, 1, false);
                 self.ui_draw_text(cx + 6, cy + 32, cfg.battery_pack.name(), ui.val, 1, false);
-                if cfg.quad.is_hdzero() {
+                if cfg.camera_profile.is_hdzero_feed(cfg.quad) {
                     self.ui_draw_text(cx + cw - 42, cy + 32, "HDZERO", rgb565(85, 235, 255), 1, false);
                 }
 
@@ -5827,7 +6251,7 @@ impl Renderer {
             ("F / X (Up/Dn)", "Climb / Descend (Release=Hover)", ui.val),
             ("Z / C (Lt/Rt)", "Manual Yaw Left / Right", ui.val),
             ("Space", "Zero / Recenter IMU Level", ui.tag),
-            ("Tab / R / T", "Arm/Disarm | Respawn | Turtle", ui.val),
+            ("Q / Tab / R / T", "Arm | Bench | Pack | Turtle", ui.val),
             ("Esc (Short)", "Pause Menu (Hold 0.7s = Exit)", ui.muted),
         ];
         for (i, &(k, v, vcol)) in rows.iter().enumerate() {
@@ -5836,7 +6260,8 @@ impl Renderer {
                 self.ui_fill_rect(card_x + 2, ry - 1, card_w - 4, 10, blend_rgb565(ui.header_bg, imu_accent, 1));
             }
             self.ui_draw_text(card_x + 6, ry, k, ui.label, 1, false);
-            self.ui_draw_text(card_x + 88, ry, v, vcol, 1, false);
+            let vx = (card_x + 88).max(card_x + 10 + (k.len() as i32) * 6);
+            self.ui_draw_text(vx, ry, v, vcol, 1, false);
         }
 
         // Optional keyboard-only flight toggle tip
@@ -5856,10 +6281,11 @@ impl Renderer {
         let badge = format!("{} | {}g", cfg.quad.craft_name(), cfg.weight_g);
         self.draw_topbar("WORKBENCH", &badge, Some(ui.ok), ui);
 
-        let rows: [(&str, String, Option<f32>); 11] = [
+        let rows: [(&str, String, Option<f32>); 12] = [
             ("Quad", cfg.quad.craft_name().to_string(), None),
             ("Battery", cfg.battery_pack.short_name().to_string(), None),
             ("Prop Wash", cfg.prop_wash.name().to_string(), None),
+            ("VTX Power", cfg.vtx_power.name().to_string(), None),
             ("Weight", format!("{}g", cfg.weight_g), Some(((cfg.weight_g as f32 - 15.0) / 1485.0).clamp(0.0, 1.0).sqrt())),
             ("Thrust", format!("{}g", cfg.thrust_g), Some(((cfg.thrust_g as f32 - 40.0) / 7960.0).clamp(0.0, 1.0).sqrt())),
             ("Air Drag", format!("{:.2}", cfg.air_drag as f32 / 100.0), Some(((cfg.air_drag as f32 - 5.0) / 95.0).clamp(0.0, 1.0))),
@@ -5900,7 +6326,7 @@ impl Renderer {
                 self.draw_slider_bar(lx + 78, ry + 2, 54, 7, f, if is_sel { ui.ok } else { ui.tag }, ui, is_sel);
                 self.ui_draw_text(lx + 137, ry + 2, v, vcol, 1, false);
             } else {
-                let disp = if is_sel && i < 10 { format!("< {v} >") } else { v.clone() };
+                let disp = if is_sel && i < 11 { format!("< {v} >") } else { v.clone() };
                 self.ui_draw_text(lx + 78, ry + 2, &disp, vcol, 1, false);
             }
         }
@@ -5919,7 +6345,7 @@ impl Renderer {
         let rh = 128;
         self.ui_draw_panel(rx, ry, rw, rh, ui.header_bg, ui.muted, 7);
         self.ui_draw_text(rx + 6, ry + 5, "TELEMETRY", ui.tag, 1, false);
-        if cfg.quad.is_hdzero() {
+        if cfg.camera_profile.is_hdzero_feed(cfg.quad) {
             self.ui_draw_text(rx + rw - 41, ry + 5, "HDZERO", rgb565(85, 235, 255), 1, false);
         }
 
@@ -5927,17 +6353,21 @@ impl Renderer {
         let hover_pct = ((1.0 / twr.max(1.0)) * 100.0).round().clamp(10.0, 95.0) as u8;
         let twr_s = format!("TWR  {:.2}:1", twr);
         let twr_col = if twr >= 5.0 { ui.ok } else if twr >= 2.8 { ui.tag } else { ui.warn };
-        self.ui_draw_text(rx + 6, ry + 18, &twr_s, ui.title, 1, false);
-        self.draw_slider_bar(rx + 6, ry + 28, rw - 12, 6, (twr / 9.0).clamp(0.0, 1.0), twr_col, ui, false);
+        self.ui_draw_text(rx + 6, ry + 16, &twr_s, ui.title, 1, false);
+        self.draw_slider_bar(rx + 6, ry + 26, rw - 12, 5, (twr / 9.0).clamp(0.0, 1.0), twr_col, ui, false);
 
         let auw_s = format!("AUW {}g", cfg.weight_g);
         let hov_s = format!("HOV {}%", hover_pct);
-        self.ui_draw_text(rx + 6, ry + 40, &auw_s, ui.label, 1, false);
-        self.ui_draw_text(rx + 62, ry + 40, &hov_s, ui.val, 1, false);
+        self.ui_draw_text(rx + 6, ry + 35, &auw_s, ui.label, 1, false);
+        self.ui_draw_text(rx + 62, ry + 35, &hov_s, ui.val, 1, false);
 
-        self.ui_draw_hline(rx + 4, rx + rw - 5, ry + 52, ui.muted);
-        self.ui_draw_text(rx + 6, ry + 57, "THR CURVE", ui.tag, 1, false);
-        self.draw_throttle_curve(rx + 6, ry + 68, rw - 12, 54, cfg, ui);
+        let vtx_raw = format!("VTX {}", cfg.vtx_power.name());
+        let vtx_s: String = vtx_raw.chars().take(16).collect();
+        self.ui_draw_text(rx + 6, ry + 46, &vtx_s, ui.sel_border, 1, false);
+
+        self.ui_draw_hline(rx + 4, rx + rw - 5, ry + 56, ui.muted);
+        self.ui_draw_text(rx + 6, ry + 60, "THR CURVE", ui.tag, 1, false);
+        self.draw_throttle_curve(rx + 6, ry + 70, rw - 12, 52, cfg, ui);
 
         self.draw_footer("[Tab] Next | [Ent] Change | [Esc] Save", None, ui);
     }
@@ -6259,10 +6689,14 @@ impl Renderer {
                 let lw = 190;
                 self.ui_draw_panel(lx, 42, lw, 110, ui.bg, ui.muted, 7);
 
-                let fx_label = if cfg.quad.is_hdzero() { "HDZero FX" } else { "Analog FX" };
-                let labels = ["Cam Tilt", "FOV", fx_label];
+                let fx_label = if cfg.camera_profile.is_hdzero_feed(cfg.quad) {
+                    "HDZero FX"
+                } else {
+                    "Analog FX"
+                };
+                let labels = ["Cam Tilt", "FOV", "Cam Lens", fx_label];
                 for (i, k) in labels.iter().enumerate() {
-                    let y = 52 + (i as i32) * 26;
+                    let y = 48 + (i as i32) * 23;
                     let is_sel = !focus_tabs && i == row;
                     if is_sel {
                         self.ui_fill_rect(lx + 4, y - 2, lw - 8, 17, ui.sel_bg);
@@ -6285,6 +6719,11 @@ impl Renderer {
                             let disp = if is_sel { format!("<{s}>") } else { s.to_string() };
                             self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 8, y + 3, &disp, vcol, 1, false);
                         }
+                        2 => {
+                            let s = cfg.camera_profile.name();
+                            let disp = if is_sel { format!("<{s}>") } else { s.to_string() };
+                            self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 8, y + 3, &disp, vcol, 1, false);
+                        }
                         _ => {
                             self.draw_toggle_pill(lx + 146, y + 1, cfg.analog_filter, ui, is_sel);
                         }
@@ -6295,16 +6734,22 @@ impl Renderer {
             }
             SettingsTab::Osd => {
                 self.ui_draw_panel(6, 42, UI_W - 12, 110, ui.bg, ui.muted, 7);
-                let master_hint = if cfg.quad.is_hdzero() { "HDZero + BF HUD" } else { "Master HUD" };
-                let items: [(&str, &str); 10] = [
+                let master_hint = if cfg.camera_profile.is_hdzero_feed(cfg.quad) {
+                    "HDZero + BF HUD"
+                } else {
+                    "Master HUD"
+                };
+                let items: [(&str, &str); 12] = [
                     ("OSD", master_hint),
                     ("Crosshair", "Center aim"),
                     ("Flight Mode", "Mode & score"),
                     ("Timer", "Flight / lap"),
                     ("Throttle %", "Top-right %"),
                     ("Battery", "Volts & mAh"),
+                    ("Temperature", "Core/VTX degC"),
                     ("Craft/Speed", "Name, KPH, M"),
                     ("Warnings", "Alerts/popups"),
+                    ("Bot Names", "Rival B1/B2"),
                     ("Stick OSD", "Bottom corners"),
                     ("Debug OSD", "FPS & ms"),
                 ];
@@ -6336,9 +6781,11 @@ impl Renderer {
                         3 => self.draw_toggle_pill(116, y, cfg.osd_timer, ui, is_sel),
                         4 => self.draw_toggle_pill(116, y, cfg.osd_throttle, ui, is_sel),
                         5 => self.draw_toggle_pill(116, y, cfg.osd_battery, ui, is_sel),
-                        6 => self.draw_toggle_pill(116, y, cfg.osd_craft_speed, ui, is_sel),
-                        7 => self.draw_toggle_pill(116, y, cfg.osd_warnings, ui, is_sel),
-                        8 => {
+                        6 => self.draw_toggle_pill(116, y, cfg.osd_temp, ui, is_sel),
+                        7 => self.draw_toggle_pill(116, y, cfg.osd_craft_speed, ui, is_sel),
+                        8 => self.draw_toggle_pill(116, y, cfg.osd_warnings, ui, is_sel),
+                        9 => self.draw_toggle_pill(116, y, cfg.osd_bot_names, ui, is_sel),
+                        10 => {
                             let s = cfg.stick_overlay.name();
                             let d = if is_sel { format!("<{s}>") } else { s.to_string() };
                             self.ui_draw_text(116, y + 2, &d, vcol, 1, false);
@@ -6374,6 +6821,7 @@ impl Renderer {
                     "Sky Detail",
                     "Sound",
                     "Display",
+                    "HDMI Mode",
                     "HDMI Res",
                     "LCD on HDMI",
                     "Wi-Fi",
@@ -6430,16 +6878,21 @@ impl Renderer {
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
                         }
                         6 => {
-                            let s = cfg.hdmi_resolution.name();
+                            let s = cfg.hdmi_output_mode.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
                         }
                         7 => {
-                            let s = cfg.hdmi_lcd_backlight.name();
+                            let s = cfg.hdmi_resolution.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
                         }
                         8 => {
+                            let s = cfg.hdmi_lcd_backlight.name();
+                            let d = if is_sel { format!("< {s} >") } else { s.to_string() };
+                            self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                        }
+                        9 => {
                             let w = self.wifi_ui;
                             match w.state {
                                 None => self.ui_draw_text(120, y + 2, "N/A", ui.muted, 1, false),
@@ -6454,7 +6907,7 @@ impl Renderer {
                             };
                             self.ui_draw_text(162, y + 2, hint, hcol, 1, false);
                         }
-                        9 => {
+                        10 => {
                             self.draw_toggle_pill(120, y, cfg.bt_wifi_autopause, ui, is_sel);
                             self.ui_draw_text(162, y + 2, "Off in BT flight", ui.muted, 1, false);
                         }
@@ -7191,9 +7644,9 @@ mod tests {
         }
         assert_eq!(SettingsTab::Flight.row_count(), 6);
         assert_eq!(SettingsTab::Rates.row_count(), 5);
-        assert_eq!(SettingsTab::Camera.row_count(), 3);
-        assert_eq!(SettingsTab::Osd.row_count(), 10);
-        assert_eq!(SettingsTab::System.row_count(), 11);
+        assert_eq!(SettingsTab::Camera.row_count(), 4);
+        assert_eq!(SettingsTab::Osd.row_count(), 12);
+        assert_eq!(SettingsTab::System.row_count(), 12);
     }
 
     #[test]
@@ -7327,7 +7780,7 @@ mod tests {
                     r.render_settings_menu(&cfg, SettingsTab::Rates, 0, false, ax, None, false, None, 0.5);
                     r.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, ax, Some("720"), false, None, 0.0);
                 }
-                for row in 0..11 {
+                for row in 0..12 {
                     r.render_drone_tuning_menu(&cfg, row, 0.5);
                 }
                 r.render_pause_menu(&cfg, &quad, 0);
@@ -7345,8 +7798,8 @@ mod tests {
                     for sel in 0..8 {
                         r.render_controller_screen(&cfg, &demo_bt, sel, false, None, 0.5);
                     }
-                    r.render_settings_menu(&cfg, SettingsTab::System, 8, false, RateAxisTab::All, None, false, None, 0.5);
                     r.render_settings_menu(&cfg, SettingsTab::System, 9, false, RateAxisTab::All, None, false, None, 0.5);
+                    r.render_settings_menu(&cfg, SettingsTab::System, 10, false, RateAxisTab::All, None, false, None, 0.5);
                 }
                 r.render_bt_briefing(&cfg, &demo_bt, false, Some("720p"), 0.5);
                 r.render_bt_briefing(&cfg, &demo_bt, true, None, 0.5);
@@ -7763,5 +8216,164 @@ mod tests {
             r_no_osd.render_flight(&q, &cfg_no_osd, track, StickInput::default(), 60, 1.0);
             assert_ne!(r_mob.fb, r_no_osd.fb);
         }
+    }
+
+    #[test]
+    fn test_vtx_power_rf_interference_ordering() {
+        let dive = &TRACKS[2];
+        let cfg = Config::default();
+        let mut q = QuadState::spawn(dive, &cfg);
+        q.on_ground = false;
+
+        // 1. Mid-range occluded position behind Dive Tower (z=68m): strict Pit > 25mW > 100mW > 200mW > 400mW
+        q.pos = Vec3::new(0.0, 4.0, 68.0);
+        let n_pit = Renderer::compute_analog_interference_with_vtx(&q, dive, VtxPower::Pit);
+        let n_25 = Renderer::compute_analog_interference_with_vtx(&q, dive, VtxPower::Mw25);
+        let n_100 = Renderer::compute_analog_interference_with_vtx(&q, dive, VtxPower::Mw100);
+        let n_200 = Renderer::compute_analog_interference_with_vtx(&q, dive, VtxPower::Mw200);
+        let n_400 = Renderer::compute_analog_interference_with_vtx(&q, dive, VtxPower::Mw400);
+        assert!(
+            n_pit > n_25 && n_25 > n_100 && n_100 > n_200 && n_200 > n_400,
+            "VTX RF interference must strictly follow Pit({n_pit:.3}) > 25mW({n_25:.3}) > 100mW({n_100:.3}) > 200mW({n_200:.3}) > 400mW({n_400:.3})"
+        );
+        assert!(
+            (n_200 - Renderer::compute_analog_interference(&q, dive)).abs() < 1e-6,
+            "default compute_analog_interference must match 200mW baseline"
+        );
+
+        // 2. Near-field Pit mode breakup past ~15-25m even in clear LOS
+        q.pos = Vec3::new(26.0, 4.0, 0.0);
+        let pit_near = Renderer::compute_analog_interference_with_vtx(&q, dive, VtxPower::Pit);
+        let mw200_near = Renderer::compute_analog_interference_with_vtx(&q, dive, VtxPower::Mw200);
+        assert!(
+            pit_near > 0.40 && mw200_near < 0.02,
+            "Pit mode should break up past ~15-25m (got {pit_near:.3}) while 200mW stays crystal-clear ({mw200_near:.3})"
+        );
+
+        // 3. Stateful step_analog_interference_with_vtx preserves strict ordering
+        q.pos = Vec3::new(0.0, 4.0, 68.0);
+        let mut prev = 2.0_f32;
+        for pwr in [
+            VtxPower::Pit,
+            VtxPower::Mw25,
+            VtxPower::Mw100,
+            VtxPower::Mw200,
+            VtxPower::Mw400,
+        ] {
+            let mut r = Renderer::with_size(320, 170);
+            let mut val = 0.0_f32;
+            for _ in 0..60 {
+                val = r.step_analog_interference_with_vtx(&q, dive, 1.0 / 60.0, pwr);
+            }
+            assert!(
+                val < prev,
+                "stepped interference for {pwr:?} ({val:.3}) must be strictly lower than lower VTX power ({prev:.3})"
+            );
+            prev = val;
+        }
+    }
+
+    #[test]
+    fn test_camera_hardware_profiles_render_distinctly() {
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.camera_tilt_deg = 30;
+        cfg.osd_enabled = false;
+        cfg.analog_filter = false;
+
+        let mut quad = QuadState::spawn(track, &cfg);
+        quad.armed = true;
+        quad.on_ground = false;
+        quad.pos = Vec3::new(-1.2, 2.6, 8.0);
+        let sticks = StickInput { throttle: 0.5, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+
+        let profiles = [
+            CameraProfile::C03,
+            CameraProfile::Pinchy,
+            CameraProfile::AirCam,
+            CameraProfile::HdZero,
+        ];
+        let mut frames: Vec<(CameraProfile, Vec<u16>)> = Vec::new();
+        for &prof in &profiles {
+            cfg.camera_profile = prof;
+            let mut r = Renderer::with_size(320, 170);
+            r.render_flight(&quad, &cfg, track, sticks, 60, 1.0);
+            frames.push((prof, r.fb.clone()));
+        }
+
+        for i in 0..frames.len() {
+            for j in (i + 1)..frames.len() {
+                assert_ne!(
+                    frames[i].1, frames[j].1,
+                    "CameraProfile {:?} and {:?} must render distinct color/optics",
+                    frames[i].0, frames[j].0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_low_angle_prop_visibility_zero_vs_high_tilt() {
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.osd_enabled = false;
+        cfg.analog_filter = false;
+
+        let mut quad = QuadState::spawn(track, &cfg);
+        quad.on_ground = false;
+        quad.pos = Vec3::new(0.0, 3.5, 8.0);
+
+        // Verify direct low-angle prop overlay modifies bottom corners at 0 deg tilt (both stopped and spinning)
+        // and leaves framebuffer completely untouched at 45 deg tilt.
+        let backdrop = rgb565(70, 130, 90);
+        cfg.camera_tilt_deg = 45;
+        let mut r_high = Renderer::with_size(320, 170);
+        r_high.fb.fill(backdrop);
+        quad.armed = true;
+        quad.motor_thr = 0.55;
+        r_high.draw_low_angle_props(&quad, &cfg);
+        assert!(
+            r_high.fb.iter().all(|&px| px == backdrop),
+            "45 deg camera tilt must have zero prop intrusion in frame"
+        );
+
+        cfg.camera_tilt_deg = 0;
+        // Stationary disarmed blades
+        let mut r_stopped = Renderer::with_size(320, 170);
+        r_stopped.fb.fill(backdrop);
+        quad.armed = false;
+        quad.motor_thr = 0.0;
+        r_stopped.draw_low_angle_props(&quad, &cfg);
+
+        // Spinning armed blur disc + rolling-shutter streaks
+        let mut r_spin = Renderer::with_size(320, 170);
+        r_spin.fb.fill(backdrop);
+        quad.armed = true;
+        quad.motor_thr = 0.60;
+        quad.flight_time = 1.25;
+        r_spin.draw_low_angle_props(&quad, &cfg);
+
+        let mut left_corner_px = 0usize;
+        let mut right_corner_px = 0usize;
+        for y in 125..170 {
+            for x in 0..115 {
+                if r_spin.fb[y * 320 + x] != backdrop {
+                    left_corner_px += 1;
+                }
+            }
+            for x in 205..320 {
+                if r_spin.fb[y * 320 + x] != backdrop {
+                    right_corner_px += 1;
+                }
+            }
+        }
+        assert!(
+            left_corner_px > 120 && right_corner_px > 120,
+            "0 deg camera tilt must render front-left ({left_corner_px}) and front-right ({right_corner_px}) props in bottom corners"
+        );
+        assert_ne!(
+            r_stopped.fb, r_spin.fb,
+            "stationary 3-blade silhouette must differ from spinning prop blur disc"
+        );
     }
 }

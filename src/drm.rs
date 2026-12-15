@@ -2,10 +2,12 @@
 //!
 //! Used automatically when HDMI is connected and no Wayland compositor owns DRM master
 //! (e.g., CardputerZero with `lightdm` disabled, Raspberry Pi OS Lite, or console mode).
-//! Prefers 1280x720@60Hz (exact 4x integer scale of 320x170 -> 1280x680) and native
-//! 16-bit `DRM_FORMAT_RGB565` (with automatic 32-bit `XRGB8888` fallback), and cleanly
-//! restores the previous CRTC state on exit or unplug.
+//! Defaults to 1920x1080@60Hz (`HdmiOutputMode::Fhd1080p`) with a selectable 1280x720@60Hz
+//! (`HdmiOutputMode::Hd720p`) performance option, prefers native 16-bit `DRM_FORMAT_RGB565`
+//! (with automatic 32-bit `XRGB8888` fallback), and cleanly restores the previous CRTC state
+//! on exit, mode switch, or unplug.
 
+use crate::config::HdmiOutputMode;
 use crate::display::{Blitter, PixelLayout};
 use crate::linux_sys::{
     close, ioctl, mmap, munmap, open, DrmModeCardRes, DrmModeCreateDumb, DrmModeCrtc,
@@ -169,11 +171,11 @@ pub struct DrmDisplay {
 impl DrmDisplay {
     /// Probe `/dev/dri/card0..3` for a connected HDMI-A / HDMI-B connector and initialize
     /// double-buffered dumb scanout. Fails cleanly if another compositor holds DRM master.
-    pub fn open_hdmi() -> Result<Self, String> {
+    pub fn open_hdmi(hdmi_mode: HdmiOutputMode) -> Result<Self, String> {
         let mut last_err = "no connected HDMI DRM connector found".to_string();
         for idx in 0..4 {
             let path = format!("/dev/dri/card{idx}");
-            match Self::try_open_card(&path) {
+            match Self::try_open_card(&path, hdmi_mode) {
                 Ok(disp) => return Ok(disp),
                 Err(e) => last_err = e,
             }
@@ -181,21 +183,21 @@ impl DrmDisplay {
         Err(last_err)
     }
 
-    fn try_open_card(path: &str) -> Result<Self, String> {
+    fn try_open_card(path: &str, hdmi_mode: HdmiOutputMode) -> Result<Self, String> {
         let cpath = CString::new(path).map_err(|_| "invalid drm path".to_string())?;
         let fd = unsafe { open(cpath.as_ptr(), O_RDWR | O_CLOEXEC) };
         if fd < 0 {
             return Err(format!("cannot open {path}"));
         }
 
-        let init = Self::init_on_fd(fd);
+        let init = Self::init_on_fd(fd, hdmi_mode);
         if init.is_err() {
             unsafe { close(fd) };
         }
         init
     }
 
-    fn init_on_fd(fd: i32) -> Result<Self, String> {
+    fn init_on_fd(fd: i32, hdmi_mode: HdmiOutputMode) -> Result<Self, String> {
         let mut res = DrmModeCardRes::default();
         if unsafe { ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res) } < 0 {
             return Err("DRM_IOCTL_MODE_GETRESOURCES failed".to_string());
@@ -261,7 +263,7 @@ impl DrmDisplay {
                 None
             };
 
-            let mode = select_best_mode(&modes);
+            let mode = select_best_mode(&modes, hdmi_mode);
             let width = mode.hdisplay as u32;
             let height = mode.vdisplay as u32;
 
@@ -430,21 +432,46 @@ fn find_crtc_for_connector(
 
 /// Select the ideal HDMI display mode for 60 FPS FPV flight on CardputerZero (Pi CM0).
 ///
-/// Prefers 1280x720@>=50Hz (exact 4x integer scale of 320x170 -> 1280x680 with 2.25x less
-/// memory bandwidth than 1080p), then any >=50Hz preferred mode, then preferred mode,
-/// then highest-refresh mode <=1080p.
-pub fn select_best_mode(modes: &[DrmModeModeInfo]) -> DrmModeModeInfo {
-    if let Some(m) = modes
-        .iter()
-        .find(|m| m.hdisplay == 1280 && m.vdisplay == 720 && m.vrefresh >= 50)
-    {
-        return *m;
-    }
-    if let Some(m) = modes
-        .iter()
-        .find(|m| (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0 && m.vrefresh >= 50)
-    {
-        return *m;
+/// - `HdmiOutputMode::Fhd1080p` (Default): prefers `1920x1080@>=50Hz`, then `PREFERRED@>=50Hz`,
+///   then `1280x720@>=50Hz`, then `PREFERRED`, then highest-refresh `<=1920x1080`.
+/// - `HdmiOutputMode::Hd720p` (Performance): prefers `1280x720@>=50Hz` (2.25x lower scanout
+///   memory bandwidth), then `PREFERRED@>=50Hz`, then `PREFERRED`, then highest-refresh `<=1920x1080`.
+pub fn select_best_mode(modes: &[DrmModeModeInfo], hdmi_mode: HdmiOutputMode) -> DrmModeModeInfo {
+    match hdmi_mode {
+        HdmiOutputMode::Fhd1080p => {
+            if let Some(m) = modes
+                .iter()
+                .find(|m| m.hdisplay == 1920 && m.vdisplay == 1080 && m.vrefresh >= 50)
+            {
+                return *m;
+            }
+            if let Some(m) = modes
+                .iter()
+                .find(|m| (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0 && m.vrefresh >= 50)
+            {
+                return *m;
+            }
+            if let Some(m) = modes
+                .iter()
+                .find(|m| m.hdisplay == 1280 && m.vdisplay == 720 && m.vrefresh >= 50)
+            {
+                return *m;
+            }
+        }
+        HdmiOutputMode::Hd720p => {
+            if let Some(m) = modes
+                .iter()
+                .find(|m| m.hdisplay == 1280 && m.vdisplay == 720 && m.vrefresh >= 50)
+            {
+                return *m;
+            }
+            if let Some(m) = modes
+                .iter()
+                .find(|m| (m.type_ & DRM_MODE_TYPE_PREFERRED) != 0 && m.vrefresh >= 50)
+            {
+                return *m;
+            }
+        }
     }
     if let Some(m) = modes
         .iter()
@@ -477,14 +504,33 @@ mod tests {
     }
 
     #[test]
+    fn test_drm_mode_selection_default_1080p_and_perf_720p() {
+        let modes = [
+            make_mode(3840, 2160, 30, false),
+            make_mode(1920, 1080, 60, true),
+            make_mode(1280, 720, 60, false),
+            make_mode(640, 480, 60, false),
+        ];
+        // Default 1080p selects 1920x1080@60
+        let fhd = select_best_mode(&modes, HdmiOutputMode::Fhd1080p);
+        assert_eq!((fhd.hdisplay, fhd.vdisplay, fhd.vrefresh), (1920, 1080, 60));
+
+        // Performance 720p selects 1280x720@60 even when 1080p@60 is EDID preferred
+        let hd = select_best_mode(&modes, HdmiOutputMode::Hd720p);
+        assert_eq!((hd.hdisplay, hd.vdisplay, hd.vrefresh), (1280, 720, 60));
+    }
+
+    #[test]
     fn test_drm_mode_selection_prefers_720p60_over_1080p30() {
         let modes = [
             make_mode(1920, 1080, 30, true),
             make_mode(1280, 720, 60, false),
             make_mode(640, 480, 60, false),
         ];
-        let chosen = select_best_mode(&modes);
-        assert_eq!((chosen.hdisplay, chosen.vdisplay, chosen.vrefresh), (1280, 720, 60));
+        for pref in [HdmiOutputMode::Fhd1080p, HdmiOutputMode::Hd720p] {
+            let chosen = select_best_mode(&modes, pref);
+            assert_eq!((chosen.hdisplay, chosen.vdisplay, chosen.vrefresh), (1280, 720, 60));
+        }
     }
 
     #[test]
@@ -493,7 +539,7 @@ mod tests {
             make_mode(1920, 1080, 60, true),
             make_mode(800, 600, 60, false),
         ];
-        let chosen = select_best_mode(&modes);
+        let chosen = select_best_mode(&modes, HdmiOutputMode::Hd720p);
         assert_eq!((chosen.hdisplay, chosen.vdisplay, chosen.vrefresh), (1920, 1080, 60));
     }
 

@@ -10,7 +10,7 @@
 //! Also supports live HDMI hotplug/unplug detection and explicit `STICKZERO_FBDEV` /
 //! `STICKZERO_HDMI_BACKEND` overrides.
 
-use crate::config::{DisplayOutput, HdmiLcdBacklight, HdmiResolution};
+use crate::config::{DisplayOutput, HdmiLcdBacklight, HdmiOutputMode, HdmiResolution};
 use crate::drm::DrmDisplay;
 use crate::linux_sys::{
     close, ioctl, mmap, munmap, open, FbFixScreenInfo, FbVarScreenInfo, FBIOGET_FSCREENINFO,
@@ -766,6 +766,7 @@ pub struct DisplayManager {
     backlight: Option<LcdBacklight>,
     explicit_fbdev: bool,
     lcd_showing_hdmi_notice: bool,
+    last_hdmi_output_mode: HdmiOutputMode,
     last_lcd_backlight_mode: HdmiLcdBacklight,
     last_hotplug_check: Instant,
     last_hdmi_connected: bool,
@@ -774,6 +775,7 @@ pub struct DisplayManager {
 impl DisplayManager {
     pub fn open(
         output_mode: DisplayOutput,
+        hdmi_output_mode: HdmiOutputMode,
         lcd_backlight_mode: HdmiLcdBacklight,
     ) -> Result<Self, String> {
         // Explicit STICKZERO_FBDEV override retains exact legacy single-display behavior.
@@ -789,6 +791,7 @@ impl DisplayManager {
                     backlight: None,
                     explicit_fbdev: true,
                     lcd_showing_hdmi_notice: false,
+                    last_hdmi_output_mode: hdmi_output_mode,
                     last_lcd_backlight_mode: lcd_backlight_mode,
                     last_hotplug_check: Instant::now(),
                     last_hdmi_connected: false,
@@ -802,7 +805,7 @@ impl DisplayManager {
 
         let connected = is_hdmi_connected(lcd_canonical.as_deref());
         let hdmi = if output_mode != DisplayOutput::LcdOnly && connected {
-            open_hdmi_backend(lcd_canonical.as_deref()).ok()
+            open_hdmi_backend(lcd_canonical.as_deref(), hdmi_output_mode).ok()
         } else {
             None
         };
@@ -817,6 +820,7 @@ impl DisplayManager {
                     backlight: None,
                     explicit_fbdev: false,
                     lcd_showing_hdmi_notice: false,
+                    last_hdmi_output_mode: hdmi_output_mode,
                     last_lcd_backlight_mode: lcd_backlight_mode,
                     last_hotplug_check: Instant::now(),
                     last_hdmi_connected: false,
@@ -841,6 +845,7 @@ impl DisplayManager {
             backlight,
             explicit_fbdev: false,
             lcd_showing_hdmi_notice: false,
+            last_hdmi_output_mode: hdmi_output_mode,
             last_lcd_backlight_mode: lcd_backlight_mode,
             last_hotplug_check: Instant::now(),
             last_hdmi_connected: connected,
@@ -893,22 +898,32 @@ impl DisplayManager {
     }
 
     /// Immediately apply new display/backlight settings or check for HDMI hotplug/unplug.
-    /// Returns `true` if HDMI active state changed.
+    /// Returns `true` if HDMI active state or physical scanout mode changed.
     pub fn sync_hotplug(
         &mut self,
         output_mode: DisplayOutput,
+        hdmi_output_mode: HdmiOutputMode,
         lcd_backlight_mode: HdmiLcdBacklight,
         force: bool,
     ) -> bool {
         if self.explicit_fbdev {
             return false;
         }
+        let mut mode_changed = false;
+        if hdmi_output_mode != self.last_hdmi_output_mode {
+            self.last_hdmi_output_mode = hdmi_output_mode;
+            mode_changed = true;
+            if matches!(self.hdmi, Some(HdmiOutput::Drm(_))) {
+                self.hdmi = None;
+                self.lcd_showing_hdmi_notice = false;
+            }
+        }
         if lcd_backlight_mode != self.last_lcd_backlight_mode {
             self.last_lcd_backlight_mode = lcd_backlight_mode;
             self.lcd_showing_hdmi_notice = false;
             self.sync_backlight(lcd_backlight_mode);
         }
-        if !force && self.last_hotplug_check.elapsed() < HOTPLUG_INTERVAL {
+        if !force && !mode_changed && self.last_hotplug_check.elapsed() < HOTPLUG_INTERVAL {
             return false;
         }
         self.last_hotplug_check = Instant::now();
@@ -946,7 +961,7 @@ impl DisplayManager {
         }
 
         if self.hdmi.is_none() {
-            if let Ok(h) = open_hdmi_backend(self.lcd_canonical.as_deref()) {
+            if let Ok(h) = open_hdmi_backend(self.lcd_canonical.as_deref(), hdmi_output_mode) {
                 self.hdmi = Some(h);
                 self.lcd_showing_hdmi_notice = false;
             }
@@ -957,7 +972,7 @@ impl DisplayManager {
         }
 
         self.sync_backlight(lcd_backlight_mode);
-        was_active != self.hdmi.is_some()
+        (was_active != self.hdmi.is_some()) || (mode_changed && self.hdmi.is_some())
     }
 
     /// Returns true when the built-in LCD needs a one-shot static HDMI status screen drawn.
@@ -1024,11 +1039,14 @@ fn canonicalize_path(p: &str) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))
 }
 
-fn open_hdmi_backend(lcd_canonical: Option<&Path>) -> Result<HdmiOutput, String> {
+fn open_hdmi_backend(
+    lcd_canonical: Option<&Path>,
+    hdmi_output_mode: HdmiOutputMode,
+) -> Result<HdmiOutput, String> {
     if let Ok(forced) = std::env::var("STICKZERO_HDMI_BACKEND") {
         match forced.trim().to_ascii_lowercase().as_str() {
             "wayland" | "wl" => return WaylandDisplay::open_hdmi().map(HdmiOutput::Wayland),
-            "drm" | "kms" => return DrmDisplay::open_hdmi().map(HdmiOutput::Drm),
+            "drm" | "kms" => return DrmDisplay::open_hdmi(hdmi_output_mode).map(HdmiOutput::Drm),
             "fb" | "fbdev" => {
                 let path = detect_hdmi_fb(lcd_canonical)
                     .ok_or_else(|| "no HDMI framebuffer found".to_string())?;
@@ -1050,7 +1068,7 @@ fn open_hdmi_backend(lcd_canonical: Option<&Path>) -> Result<HdmiOutput, String>
     }
 
     // 2. Direct DRM/KMS (headless / Pi OS Lite / `lightdm` disabled / hotplugged after boot)
-    if let Ok(drm) = DrmDisplay::open_hdmi() {
+    if let Ok(drm) = DrmDisplay::open_hdmi(hdmi_output_mode) {
         return Ok(HdmiOutput::Drm(drm));
     }
 

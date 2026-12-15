@@ -25,6 +25,10 @@ pub enum FreestyleTrick {
     Orbit,
 }
 
+const BOT_GRAVITY: f32 = 9.81;
+/// Quadratic drag coefficient (1/m): ~0.012 gives ~7 m/s² drag at 24 m/s.
+const BOT_DRAG: f32 = 0.012;
+
 #[derive(Copy, Clone, Debug)]
 pub struct BotDrone {
     pub active: bool,
@@ -50,6 +54,10 @@ pub struct BotDrone {
     fs_orbit_dir: f32,
     fs_rng: u32,
     wobble_phase: f32,
+    /// Unit thrust axis (body up) — slews at a finite attitude rate, giving bots real momentum.
+    thrust_dir: Vec3,
+    /// Collective thrust acceleration (m/s²) with first-order motor lag.
+    thrust_mag: f32,
 }
 
 impl BotDrone {
@@ -89,6 +97,8 @@ impl BotDrone {
             fs_orbit_dir: if idx == 0 { 1.0 } else { -1.0 },
             fs_rng: seed.max(1),
             wobble_phase: idx as f32 * 2.4,
+            thrust_dir: Vec3::UP,
+            thrust_mag: BOT_GRAVITY,
         };
         bot.pick_freestyle_target(track);
         bot
@@ -180,6 +190,49 @@ impl BotDrone {
         }
     }
 
+
+    /// Thrust-vector flight model shared by Race and Freestyle bots.
+    ///
+    /// Instead of steering velocity directly ("on rails"), the autopilot only chooses a
+    /// desired acceleration. The quad must tilt its thrust axis toward it at a limited
+    /// attitude rate, collective thrust is capped by thrust-to-weight and lags like real
+    /// motors, and gravity + quadratic drag act on the airframe. Bots therefore carry
+    /// momentum, swing wide in fast corners, and bank before they can change direction.
+    /// Returns the real resulting acceleration (used for banked attitude).
+    fn fly_physics(&mut self, desired_vel: Vec3, gain: f32, is_hard: bool, dt: f32) -> Vec3 {
+        let g = Vec3::new(0.0, BOT_GRAVITY, 0.0);
+        let spd = self.vel.len();
+        let drag = self.vel.scale(-BOT_DRAG * spd);
+        let want_acc = desired_vel.sub(self.vel).scale(gain);
+        // Thrust needed = desired accel + gravity compensation - drag
+        let mut t_req = want_acc.add(g).sub(drag);
+        let max_t = BOT_GRAVITY * if is_hard { 4.6 } else { 3.6 };
+        let min_up = BOT_GRAVITY * 0.20;
+        if t_req.y < min_up {
+            t_req.y = min_up;
+        }
+        let req_mag = t_req.len().max(1e-4);
+        let req_dir = t_req.scale(1.0 / req_mag);
+        // Finite attitude slew rate (rad/s)
+        let max_rate = if is_hard { 9.5 } else { 6.5 };
+        let cos_a = self.thrust_dir.dot(req_dir).clamp(-1.0, 1.0);
+        let ang = cos_a.acos();
+        let max_step = max_rate * dt;
+        if ang <= max_step || ang < 1e-4 {
+            self.thrust_dir = req_dir;
+        } else {
+            let t = max_step / ang;
+            self.thrust_dir = self.thrust_dir.scale(1.0 - t).add(req_dir.scale(t)).normalized();
+        }
+        // Motor lag (~45 ms) toward the magnitude, projected on the current axis
+        let target_mag = (t_req.dot(self.thrust_dir)).clamp(0.0, max_t);
+        let k = dt / (0.045 + dt);
+        self.thrust_mag += (target_mag - self.thrust_mag) * k;
+        let accel = self.thrust_dir.scale(self.thrust_mag).sub(g).add(drag);
+        self.vel = self.vel.add(accel.scale(dt));
+        accel
+    }
+
     fn step_race(&mut self, dt: f32, track: &Track, cfg: &Config, prev_pos: Vec3) {
         if track.gates.is_empty() {
             self.step_freestyle(dt, track, cfg);
@@ -228,7 +281,12 @@ impl BotDrone {
                 self.gate_stage = 1;
                 // Aim slightly past the gate center along travel direction so we pass cleanly through
                 let pass_dir = if side_dot >= 0.0 { g_fwd } else { g_fwd.scale(-1.0) };
-                g_center.add(pass_dir.scale(1.2)).add(lat_offset)
+                // Racing-line lookahead: start carving toward the following gate on exit
+                let nxt = track.gates[(g_idx + 1) % track.gates.len()].center();
+                let to_nxt = nxt.sub(g_center);
+                let nl = to_nxt.len().max(1e-3);
+                let bias = to_nxt.scale(0.6 / nl);
+                g_center.add(pass_dir.scale(1.2)).add(bias).add(lat_offset)
             }
         };
 
@@ -258,15 +316,13 @@ impl BotDrone {
         let avoid = obstacle_avoidance(self.pos, desired_vel, track.structures);
         desired_vel = desired_vel.add(avoid);
 
-        let accel_gain = if is_hard { 6.2 } else { 3.6 };
-        let dv = desired_vel.sub(self.vel);
-        let accel = dv.scale(accel_gain);
-        self.vel = self.vel.add(accel.scale(dt));
+        let accel_gain = if is_hard { 5.2 } else { 3.2 };
+        let accel = self.fly_physics(desired_vel, accel_gain, is_hard, dt);
 
-        // Speed clamp
+        // Soft safety cap only (momentum is otherwise preserved by the thrust model)
         let spd = self.vel.len();
-        if spd > max_spd * 1.15 {
-            self.vel = self.vel.scale((max_spd * 1.15) / spd);
+        if spd > max_spd * 1.3 {
+            self.vel = self.vel.scale((max_spd * 1.3) / spd);
         }
 
         self.pos = self.pos.add(self.vel.scale(dt));
@@ -375,13 +431,12 @@ impl BotDrone {
         let avoid = obstacle_avoidance(self.pos, desired_vel, track.structures);
         desired_vel = desired_vel.add(avoid);
 
-        let accel_gain = if is_hard { 4.8 } else { 3.0 };
-        let accel = desired_vel.sub(self.vel).scale(accel_gain);
-        self.vel = self.vel.add(accel.scale(dt));
+        let accel_gain = if is_hard { 4.4 } else { 2.8 };
+        let accel = self.fly_physics(desired_vel, accel_gain, is_hard, dt);
 
         let spd = self.vel.len();
-        if spd > max_spd * 1.2 {
-            self.vel = self.vel.scale((max_spd * 1.2) / spd);
+        if spd > max_spd * 1.3 {
+            self.vel = self.vel.scale((max_spd * 1.3) / spd);
         }
 
         self.pos = self.pos.add(self.vel.scale(dt));
@@ -612,6 +667,33 @@ mod tests {
         assert!(swarm.bots[0].pos.sub(start0).len() > 5.0, "Bot 0 should fly around in freestyle");
         assert!(swarm.bots[1].pos.sub(start1).len() > 5.0, "Bot 1 should fly around in freestyle");
         assert!(swarm.bots[0].pos.y >= 1.0 && swarm.bots[1].pos.y >= 1.0);
+    }
+
+    #[test]
+    fn test_bot_thrust_model_carries_momentum_through_reversal() {
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.game_mode = GameMode::Freestyle;
+        cfg.bot_difficulty = BotDifficulty::Hard;
+        let mut swarm = BotSwarm::spawn(track, &cfg);
+        let b = &mut swarm.bots[0];
+        b.pos = Vec3::new(0.0, 10.0, 0.0);
+        b.vel = Vec3::new(0.0, 0.0, 20.0);
+        b.thrust_dir = Vec3::UP;
+        b.thrust_mag = BOT_GRAVITY;
+        // Command an instant full reversal: physics must not snap velocity
+        let target = Vec3::new(0.0, 0.0, -20.0);
+        b.fly_physics(target, 5.0, true, 1.0 / 60.0);
+        assert!(b.vel.z > 19.0, "Bot must keep momentum on the first frame, vz={}", b.vel.z);
+        for _ in 0..15 {
+            b.fly_physics(target, 5.0, true, 1.0 / 60.0);
+        }
+        assert!(b.vel.z > 0.0, "0.25s is not enough to fully reverse 20 m/s, vz={}", b.vel.z);
+        assert!(b.thrust_dir.z < -0.3, "Bot must bank its thrust axis into the reversal");
+        for _ in 0..240 {
+            b.fly_physics(target, 5.0, true, 1.0 / 60.0);
+        }
+        assert!(b.vel.z < -10.0, "Bot should eventually complete the reversal, vz={}", b.vel.z);
     }
 
     #[test]

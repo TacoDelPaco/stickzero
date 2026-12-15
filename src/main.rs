@@ -11,6 +11,7 @@ mod drm;
 mod dvr;
 mod dvr_export;
 mod font;
+mod gate_style;
 mod hidraw;
 mod imu;
 mod input;
@@ -19,6 +20,7 @@ mod math;
 mod physics;
 mod png;
 mod renderer;
+mod scoring;
 mod tracks;
 mod wayland;
 mod wifi;
@@ -26,9 +28,9 @@ mod wifi;
 use audio::AudioEngine;
 use bots::BotSwarm;
 use config::{
-    next_race_laps, prev_race_laps, AuxBinding, BatteryPack, Config, FlightMode, FovPreset,
-    HdmiResolution, RateAxisTab, RateField, RenderStyle, StickOverlay, ThrottleMode, UiTheme,
-    VisualTheme,
+    next_race_laps, prev_race_laps, AuxBinding, BatteryPack, CameraProfile, Config, FlightMode,
+    FovPreset, HdmiOutputMode, HdmiResolution, RateAxisTab, RateField, RenderStyle, StickOverlay,
+    ThrottleMode, UiTheme, VisualTheme, VtxPower,
 };
 use display::{DisplayManager, SCREEN_H, SCREEN_W};
 use dvr::{DvrRecorder, ReplayClip, ReplayEntry};
@@ -265,10 +267,10 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
 
     // 10a2. Settings — System Tab scrolled to Wi-Fi + BT Auto-WiFi rows
     renderer.set_wifi_ui(WifiUi { state: Some(true), auto_paused: false, busy: false });
-    renderer.render_settings_menu(&cfg, SettingsTab::System, 8, false, RateAxisTab::All, None, false, None, 0.8);
+    renderer.render_settings_menu(&cfg, SettingsTab::System, 9, false, RateAxisTab::All, None, false, None, 0.8);
     png::save_rgb565_png(&dir.join("monokai-settings-system-wifi.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
     renderer.set_wifi_ui(WifiUi { state: Some(false), auto_paused: true, busy: false });
-    renderer.render_settings_menu(&cfg, SettingsTab::System, 9, false, RateAxisTab::All, None, false, None, 0.8);
+    renderer.render_settings_menu(&cfg, SettingsTab::System, 10, false, RateAxisTab::All, None, false, None, 0.8);
     png::save_rgb565_png(&dir.join("monokai-settings-system-autowifi.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
 
     // 10b. First-time ExpressLRS Bluetooth Setup Briefing modal (320x170 LCD & 640x360 HDMI)
@@ -537,7 +539,11 @@ fn main() {
     }
 
     let mut cfg = Config::load();
-    let mut display = match DisplayManager::open(cfg.display_output, cfg.hdmi_lcd_backlight) {
+    let mut display = match DisplayManager::open(
+        cfg.display_output,
+        cfg.hdmi_output_mode,
+        cfg.hdmi_lcd_backlight,
+    ) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("StickZero display init failed: {e}");
@@ -604,7 +610,12 @@ fn main() {
         let dt = (frame_start - last_frame).as_secs_f32().min(0.05);
         last_frame = frame_start;
 
-        display.sync_hotplug(cfg.display_output, cfg.hdmi_lcd_backlight, false);
+        display.sync_hotplug(
+            cfg.display_output,
+            cfg.hdmi_output_mode,
+            cfg.hdmi_lcd_backlight,
+            false,
+        );
         let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
         renderer.set_size(rw, rh);
         let hdmi_tag = display.hdmi_compact_tag();
@@ -614,15 +625,20 @@ fn main() {
             menu_time += dt;
         }
         let motors_sounding = !in_menu && quad.armed && (!quad.turtle_active || quad.motor_thr > 0.03);
-        audio.set_flying(motors_sounding, cfg.analog_filter && !cfg.quad.is_hdzero());
+        audio.set_flying(
+            motors_sounding,
+            cfg.analog_filter && !cfg.camera_profile.is_hdzero_feed(cfg.quad),
+        );
         input.poll(dt, in_menu, &cfg);
         let act = input.take_menu_actions();
 
         // BT Auto-WiFi: keep the shared 2.4 GHz radio quiet for the whole Bluetooth flight session
-        // (Flying + Pause menu + Drone/Settings/DVR opened from Pause) and restore on Main Menu/exit.
+        // (Flying + Pause menu + Workbench/Settings/DVR opened from Flight/Pause) and restore on Main Menu/exit.
         let in_flight_session = matches!(screen, AppScreen::Flying | AppScreen::Paused)
-            || (matches!(screen, AppScreen::Settings | AppScreen::DroneTuning) && sub_return == AppScreen::Paused)
-            || (matches!(screen, AppScreen::DvrBrowser | AppScreen::DvrPlayer) && dvr_return == AppScreen::Paused);
+            || (matches!(screen, AppScreen::Settings | AppScreen::DroneTuning)
+                && matches!(sub_return, AppScreen::Paused | AppScreen::Flying))
+            || (matches!(screen, AppScreen::DvrBrowser | AppScreen::DvrPlayer)
+                && matches!(dvr_return, AppScreen::Paused | AppScreen::Flying));
         wifi.on_flight_state(in_flight_session, input.is_bluetooth_controller(), cfg.bt_wifi_autopause);
         if in_menu {
             wifi.refresh_cached();
@@ -954,7 +970,7 @@ fn main() {
                 }
             }
             AppScreen::DroneTuning => {
-                const NUM_DRONE: usize = 11;
+                const NUM_DRONE: usize = 12;
                 if act.back {
                     cfg.save();
                     screen = sub_return;
@@ -987,6 +1003,14 @@ fn main() {
                                 };
                             }
                             3 => {
+                                let next_vtx: VtxPower = if act.left {
+                                    cfg.vtx_power.prev()
+                                } else {
+                                    cfg.vtx_power.next()
+                                };
+                                cfg.vtx_power = next_vtx;
+                            }
+                            4 => {
                                 let step: u16 = if cfg.weight_g <= 100 { 1 } else if cfg.weight_g <= 250 { 5 } else { 10 };
                                 cfg.weight_g = if act.left {
                                     cfg.weight_g.saturating_sub(step).max(15)
@@ -994,7 +1018,7 @@ fn main() {
                                     (cfg.weight_g + step).min(1500)
                                 };
                             }
-                            4 => {
+                            5 => {
                                 let step: u16 = if cfg.thrust_g <= 300 { 5 } else if cfg.thrust_g <= 1000 { 20 } else { 100 };
                                 cfg.thrust_g = if act.left {
                                     cfg.thrust_g.saturating_sub(step).max(40)
@@ -1002,42 +1026,42 @@ fn main() {
                                     (cfg.thrust_g + step).min(8000)
                                 };
                             }
-                            5 => {
+                            6 => {
                                 cfg.air_drag = if act.left {
                                     cfg.air_drag.saturating_sub(2).max(5)
                                 } else {
                                     (cfg.air_drag + 2).min(100)
                                 };
                             }
-                            6 => {
+                            7 => {
                                 cfg.rotor_grip = if act.left {
                                     cfg.rotor_grip.saturating_sub(2)
                                 } else {
                                     (cfg.rotor_grip + 2).min(100)
                                 };
                             }
-                            7 => {
+                            8 => {
                                 cfg.motor_lag_ms = if act.left {
                                     cfg.motor_lag_ms.saturating_sub(1).max(5)
                                 } else {
                                     (cfg.motor_lag_ms + 1).min(45)
                                 };
                             }
-                            8 => {
+                            9 => {
                                 cfg.thr_mid = if act.left {
                                     cfg.thr_mid.saturating_sub(2).max(20)
                                 } else {
                                     (cfg.thr_mid + 2).min(70)
                                 };
                             }
-                            9 => {
+                            10 => {
                                 cfg.thr_expo = if act.left {
                                     cfg.thr_expo.saturating_sub(5)
                                 } else {
                                     (cfg.thr_expo + 5).min(80)
                                 };
                             }
-                            10 if act.select => {
+                            11 if act.select => {
                                 cfg.reset_drone_tuning();
                             }
                             _ => {}
@@ -1051,6 +1075,10 @@ fn main() {
                 if act.back {
                     pause_idx = 0;
                     screen = AppScreen::Paused;
+                } else if act.open_workbench {
+                    drone_idx = 0;
+                    sub_return = AppScreen::Flying;
+                    screen = AppScreen::DroneTuning;
                 } else if quad.show_post_flight_stats() && act.select {
                     // End-of-flight "REPLAY DVR FOOTAGE": jump straight into the just-finished
                     // flight's DVR clip, or open the DVR library if no frames were captured.
@@ -1382,7 +1410,15 @@ fn main() {
                                 let cur = FovPreset::nearest(cfg.fov_deg);
                                 cfg.fov_deg = if act.left { cur.prev() } else { cur.next() }.deg();
                             }
-                            (SettingsTab::Camera, 2) => cfg.analog_filter = !cfg.analog_filter,
+                            (SettingsTab::Camera, 2) => {
+                                let next_cam: CameraProfile = if act.left {
+                                    cfg.camera_profile.prev()
+                                } else {
+                                    cfg.camera_profile.next()
+                                };
+                                cfg.camera_profile = next_cam;
+                            }
+                            (SettingsTab::Camera, 3) => cfg.analog_filter = !cfg.analog_filter,
 
                             // OSD tab
                             (SettingsTab::Osd, 0) => cfg.osd_enabled = !cfg.osd_enabled,
@@ -1391,9 +1427,11 @@ fn main() {
                             (SettingsTab::Osd, 3) => cfg.osd_timer = !cfg.osd_timer,
                             (SettingsTab::Osd, 4) => cfg.osd_throttle = !cfg.osd_throttle,
                             (SettingsTab::Osd, 5) => cfg.osd_battery = !cfg.osd_battery,
-                            (SettingsTab::Osd, 6) => cfg.osd_craft_speed = !cfg.osd_craft_speed,
-                            (SettingsTab::Osd, 7) => cfg.osd_warnings = !cfg.osd_warnings,
-                            (SettingsTab::Osd, 8) => {
+                            (SettingsTab::Osd, 6) => cfg.osd_temp = !cfg.osd_temp,
+                            (SettingsTab::Osd, 7) => cfg.osd_craft_speed = !cfg.osd_craft_speed,
+                            (SettingsTab::Osd, 8) => cfg.osd_warnings = !cfg.osd_warnings,
+                            (SettingsTab::Osd, 9) => cfg.osd_bot_names = !cfg.osd_bot_names,
+                            (SettingsTab::Osd, 10) => {
                                 cfg.stick_overlay = if act.left {
                                     cfg.stick_overlay.prev()
                                 } else {
@@ -1401,7 +1439,7 @@ fn main() {
                                 };
                                 renderer.reset_stick_trail();
                             }
-                            (SettingsTab::Osd, 9) => cfg.debug_osd = !cfg.debug_osd,
+                            (SettingsTab::Osd, 11) => cfg.debug_osd = !cfg.debug_osd,
 
                             // SYSTEM tab
                             (SettingsTab::System, 0) => cfg.ui_theme = cfg.ui_theme.toggle(),
@@ -1424,11 +1462,28 @@ fn main() {
                                 } else {
                                     cfg.display_output.next()
                                 };
-                                display.sync_hotplug(cfg.display_output, cfg.hdmi_lcd_backlight, true);
+                                display.sync_hotplug(
+                                    cfg.display_output,
+                                    cfg.hdmi_output_mode,
+                                    cfg.hdmi_lcd_backlight,
+                                    true,
+                                );
                                 let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
                                 renderer.set_size(rw, rh);
                             }
                             (SettingsTab::System, 6) => {
+                                let next_mode: HdmiOutputMode = cfg.hdmi_output_mode.toggle();
+                                cfg.hdmi_output_mode = next_mode;
+                                display.sync_hotplug(
+                                    cfg.display_output,
+                                    cfg.hdmi_output_mode,
+                                    cfg.hdmi_lcd_backlight,
+                                    true,
+                                );
+                                let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
+                                renderer.set_size(rw, rh);
+                            }
+                            (SettingsTab::System, 7) => {
                                 cfg.hdmi_resolution = if act.left {
                                     cfg.hdmi_resolution.prev()
                                 } else {
@@ -1437,22 +1492,27 @@ fn main() {
                                 let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
                                 renderer.set_size(rw, rh);
                             }
-                            (SettingsTab::System, 7) => {
+                            (SettingsTab::System, 8) => {
                                 cfg.hdmi_lcd_backlight = if act.left {
                                     cfg.hdmi_lcd_backlight.prev()
                                 } else {
                                     cfg.hdmi_lcd_backlight.next()
                                 };
-                                display.sync_hotplug(cfg.display_output, cfg.hdmi_lcd_backlight, true);
+                                display.sync_hotplug(
+                                    cfg.display_output,
+                                    cfg.hdmi_output_mode,
+                                    cfg.hdmi_lcd_backlight,
+                                    true,
+                                );
                             }
-                            (SettingsTab::System, 8) => {
+                            (SettingsTab::System, 9) => {
                                 // Live radio state (not persisted): applied on a background thread
                                 wifi.toggle_manual();
                                 renderer.set_wifi_ui(wifi.ui());
                                 changed = false;
                             }
-                            (SettingsTab::System, 9) => cfg.bt_wifi_autopause = !cfg.bt_wifi_autopause,
-                            (SettingsTab::System, 10) => cfg.auto_dvr = !cfg.auto_dvr,
+                            (SettingsTab::System, 10) => cfg.bt_wifi_autopause = !cfg.bt_wifi_autopause,
+                            (SettingsTab::System, 11) => cfg.auto_dvr = !cfg.auto_dvr,
                             _ => {
                                 changed = false;
                             }
@@ -1707,6 +1767,9 @@ mod tests {
         }
 
         // Inside any tab, Tab cycles through that tab's rows and loops without leaving the tab
+        assert_eq!(SettingsTab::Camera.row_count(), 4);
+        assert_eq!(SettingsTab::Osd.row_count(), 12);
+        assert_eq!(SettingsTab::System.row_count(), 12);
         for tab in SettingsTab::ALL {
             let rows = tab.row_count();
             let mut r = (tab, 0usize, false);

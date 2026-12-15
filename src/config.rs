@@ -1139,6 +1139,323 @@ impl HdmiResolution {
     }
 }
 
+/// Physical Mini-HDMI display scanout mode (defaults to 1080p Full HD with 720p selectable for performance).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HdmiOutputMode {
+    /// 1920x1080 Full HD output (Default).
+    Fhd1080p,
+    /// 1280x720 HD output (Performance option — 2.25x lower scanout memory bandwidth).
+    Hd720p,
+}
+
+impl HdmiOutputMode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Fhd1080p => "1080p (Default)",
+            Self::Hd720p => "720p (Perf)",
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Fhd1080p => "1080p",
+            Self::Hd720p => "720p",
+        }
+    }
+
+    pub const fn target_dimensions(self) -> (u16, u16) {
+        match self {
+            Self::Fhd1080p => (1920, 1080),
+            Self::Hd720p => (1280, 720),
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Fhd1080p => Self::Hd720p,
+            Self::Hd720p => Self::Fhd1080p,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        self.toggle()
+    }
+
+    pub const fn prev(self) -> Self {
+        self.toggle()
+    }
+
+    pub const fn serialize(self) -> &'static str {
+        match self {
+            Self::Fhd1080p => "1080p",
+            Self::Hd720p => "720p",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "720" | "720p" | "1280x720" | "perf" => Self::Hd720p,
+            _ => Self::Fhd1080p,
+        }
+    }
+}
+
+/// Selectable 5.8 GHz VTX RF output power in the Drone Workbench.
+/// Directly impacts effective RF range, obstacle NLOS penetration, VTX thermal output, and idle battery draw.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VtxPower {
+    Pit,
+    Mw25,
+    Mw100,
+    Mw200,
+    Mw400,
+}
+
+impl VtxPower {
+    pub const ALL: [Self; 5] = [
+        Self::Pit,
+        Self::Mw25,
+        Self::Mw100,
+        Self::Mw200,
+        Self::Mw400,
+    ];
+
+    pub const fn mw(self) -> u16 {
+        match self {
+            Self::Pit => 0,
+            Self::Mw25 => 25,
+            Self::Mw100 => 100,
+            Self::Mw200 => 200,
+            Self::Mw400 => 400,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pit => "Pit (0mW)",
+            Self::Mw25 => "25 mW",
+            Self::Mw100 => "100 mW",
+            Self::Mw200 => "200 mW",
+            Self::Mw400 => "400 mW",
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Pit => "PIT",
+            Self::Mw25 => "25mW",
+            Self::Mw100 => "100mW",
+            Self::Mw200 => "200mW",
+            Self::Mw400 => "400mW",
+        }
+    }
+
+    /// Fixed 5-character top-right OSD badge matching the Mobula7 HDZero layout (`"200MW"`, `" 25MW"`, `"  PIT"`).
+    pub const fn osd_tag(self) -> &'static str {
+        match self {
+            Self::Pit => "  PIT",
+            Self::Mw25 => " 25MW",
+            Self::Mw100 => "100MW",
+            Self::Mw200 => "200MW",
+            Self::Mw400 => "400MW",
+        }
+    }
+
+    /// Effective 5.8 GHz line-of-sight range multiplier (`200mW` = `1.00` baseline).
+    #[inline]
+    pub const fn rf_range_scale(self) -> f32 {
+        match self {
+            Self::Pit => 0.16,
+            Self::Mw25 => 0.62,
+            Self::Mw100 => 0.84,
+            Self::Mw200 => 1.00,
+            Self::Mw400 => 1.30,
+        }
+    }
+
+    /// Effective NLOS obstacle attenuation multiplier (`< 1.0` = stronger penetration, `> 1.0` = more breakup).
+    #[inline]
+    pub const fn rf_occlusion_scale(self) -> f32 {
+        match self {
+            Self::Pit => 2.65,
+            Self::Mw25 => 1.42,
+            Self::Mw100 => 1.15,
+            Self::Mw200 => 1.00,
+            Self::Mw400 => 0.78,
+        }
+    }
+
+    /// Baseline VTX + FC electronics current draw (in Amps, 1S-equivalent) even while disarmed.
+    #[inline]
+    pub const fn idle_amps(self) -> f32 {
+        match self {
+            Self::Pit => 0.18,
+            Self::Mw25 => 0.34,
+            Self::Mw100 => 0.48,
+            Self::Mw200 => 0.64,
+            Self::Mw400 => 0.88,
+        }
+    }
+
+    /// Steady-state VTX self-heating contribution (in °C above ambient with zero airflow).
+    #[inline]
+    pub const fn idle_heat_c(self) -> f32 {
+        match self {
+            Self::Pit => 10.0,
+            Self::Mw25 => 20.0,
+            Self::Mw100 => 30.0,
+            Self::Mw200 => 38.0,
+            Self::Mw400 => 49.0,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Pit => Self::Mw25,
+            Self::Mw25 => Self::Mw100,
+            Self::Mw100 => Self::Mw200,
+            Self::Mw200 => Self::Mw400,
+            Self::Mw400 => Self::Pit,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Pit => Self::Mw400,
+            Self::Mw25 => Self::Pit,
+            Self::Mw100 => Self::Mw25,
+            Self::Mw200 => Self::Mw100,
+            Self::Mw400 => Self::Mw200,
+        }
+    }
+
+    pub const fn serialize(self) -> &'static str {
+        match self {
+            Self::Pit => "pit",
+            Self::Mw25 => "25mw",
+            Self::Mw100 => "100mw",
+            Self::Mw200 => "200mw",
+            Self::Mw400 => "400mw",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "pit" | "0mw" => Self::Pit,
+            "25" | "25mw" => Self::Mw25,
+            "100" | "100mw" => Self::Mw100,
+            "400" | "400mw" => Self::Mw400,
+            _ => Self::Mw200,
+        }
+    }
+}
+
+/// FPV camera & lens hardware visual profiles selectable in Settings -> Camera.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CameraProfile {
+    /// Automatically matches the active quadcopter's stock camera hardware.
+    Auto,
+    /// BetaFPV C03 1200TVL 1/3" micro CMOS + 2.1mm 160° M7 lens (warm punchy micro-CMOS, moderate vignette).
+    C03,
+    /// TinyWhoop Pinchy Cam 1.8mm fisheye nano CMOS (strong barrel fisheye warp, rounded dark vignette, vivid contrast).
+    Pinchy,
+    /// BetaFPV Air Cam / ultralight race CMOS (neutral-cool daylight WDR, lifted shadow detail, crisp edges).
+    AirCam,
+    /// HDZero Nano Lite / Lux 720p60 digital progressive CMOS (scanline-free digital feed + RGB chroma packet breakup).
+    HdZero,
+}
+
+impl CameraProfile {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::C03,
+        Self::Pinchy,
+        Self::AirCam,
+        Self::HdZero,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Quad)",
+            Self::C03 => "BetaFPV C03",
+            Self::Pinchy => "Pinchy Fisheye",
+            Self::AirCam => "Air Cam WDR",
+            Self::HdZero => "HDZero 720p",
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::C03 => "C03",
+            Self::Pinchy => "Pinchy",
+            Self::AirCam => "AirCam",
+            Self::HdZero => "HDZero",
+        }
+    }
+
+    /// Resolve `Auto` to the authentic stock camera mounted on `quad`.
+    #[inline]
+    pub const fn resolve(self, quad: QuadClass) -> Self {
+        match self {
+            Self::Auto => match quad {
+                QuadClass::Mobula7FreestyleHD => Self::HdZero,
+                QuadClass::Whoop65 => Self::Pinchy,
+                QuadClass::Air75II => Self::AirCam,
+                QuadClass::Meteor75ProII => Self::C03,
+                QuadClass::Toothpick3 | QuadClass::Freestyle5 | QuadClass::Racer5 => Self::AirCam,
+            },
+            explicit => explicit,
+        }
+    }
+
+    /// True when the active camera/VTX chain outputs an HDZero progressive digital feed.
+    #[inline]
+    pub const fn is_hdzero_feed(self, quad: QuadClass) -> bool {
+        matches!(self.resolve(quad), Self::HdZero)
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::C03,
+            Self::C03 => Self::Pinchy,
+            Self::Pinchy => Self::AirCam,
+            Self::AirCam => Self::HdZero,
+            Self::HdZero => Self::Auto,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Auto => Self::HdZero,
+            Self::C03 => Self::Auto,
+            Self::Pinchy => Self::C03,
+            Self::AirCam => Self::Pinchy,
+            Self::HdZero => Self::AirCam,
+        }
+    }
+
+    pub const fn serialize(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::C03 => "c03",
+            Self::Pinchy => "pinchy",
+            Self::AirCam => "aircam",
+            Self::HdZero => "hdzero",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "c03" => Self::C03,
+            "pinchy" => Self::Pinchy,
+            "air" | "aircam" | "air_cam" => Self::AirCam,
+            "hdz" | "hdzero" => Self::HdZero,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Built-in 1.9" LCD backlight policy while Mini-HDMI output is active.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HdmiLcdBacklight {
@@ -1244,6 +1561,7 @@ pub struct Config {
     pub quad: QuadClass,
     pub battery_pack: BatteryPack,
     pub prop_wash: PropWashLevel,
+    pub vtx_power: VtxPower,
     // "The Zone"-style real physical Drone Tuning parameters (no abstract percentages!)
     pub weight_g: u16,     // Total AUW in grams (15..=1500 g)
     pub thrust_g: u16,     // Max static thrust in grams (40..=8000 g)
@@ -1259,6 +1577,7 @@ pub struct Config {
     pub pitch_rates: AxisRates,
     pub yaw_rates: AxisRates,
     pub camera_tilt_deg: u8,
+    pub camera_profile: CameraProfile,
     pub theme: VisualTheme,
     pub render_style: RenderStyle,
     pub ui_theme: UiTheme,
@@ -1272,8 +1591,10 @@ pub struct Config {
     pub osd_timer: bool,
     pub osd_throttle: bool,
     pub osd_battery: bool,
+    pub osd_temp: bool,
     pub osd_craft_speed: bool,
     pub osd_warnings: bool,
+    pub osd_bot_names: bool,
     pub debug_osd: bool,
     pub fov_deg: u8,
     pub game_mode: GameMode,
@@ -1297,6 +1618,7 @@ pub struct Config {
     pub aux_turtle: AuxBinding,
     pub stick_overlay: StickOverlay,
     pub display_output: DisplayOutput,
+    pub hdmi_output_mode: HdmiOutputMode,
     pub hdmi_resolution: HdmiResolution,
     pub hdmi_lcd_backlight: HdmiLcdBacklight,
     pub bt_briefing_seen: bool,
@@ -1317,6 +1639,7 @@ impl Default for Config {
             quad: QuadClass::Air75II,
             battery_pack: BatteryPack::LavaII580,
             prop_wash: PropWashLevel::Stock,
+            vtx_power: VtxPower::Mw200,
             weight_g: 35,
             thrust_g: 155,
             air_drag: 46,
@@ -1330,6 +1653,7 @@ impl Default for Config {
             pitch_rates,
             yaw_rates,
             camera_tilt_deg: 25,
+            camera_profile: CameraProfile::Auto,
             theme: VisualTheme::Summer,
             render_style: RenderStyle::CelShaded,
             ui_theme: UiTheme::Monokai,
@@ -1343,8 +1667,10 @@ impl Default for Config {
             osd_timer: true,
             osd_throttle: true,
             osd_battery: true,
+            osd_temp: true,
             osd_craft_speed: true,
             osd_warnings: true,
+            osd_bot_names: true,
             debug_osd: false,
             fov_deg: 90,
             game_mode: GameMode::Freestyle,
@@ -1366,6 +1692,7 @@ impl Default for Config {
             aux_turtle: AuxBinding::None,
             stick_overlay: StickOverlay::Trails,
             display_output: DisplayOutput::Auto,
+            hdmi_output_mode: HdmiOutputMode::Fhd1080p,
             hdmi_resolution: HdmiResolution::Hd640,
             hdmi_lcd_backlight: HdmiLcdBacklight::Dim,
             bt_briefing_seen: false,
@@ -1388,6 +1715,13 @@ impl Config {
             GameMode::Freestyle => self.best_freestyle_scores[idx],
             GameMode::Race => self.best_race_scores[idx],
         }
+    }
+
+    /// Returns the highest score achieved on the given map across all game modes.
+    #[inline]
+    pub fn max_map_score(&self, track_index: usize) -> u32 {
+        let idx = track_index.min(NUM_TRACKS - 1);
+        self.best_freestyle_scores[idx].max(self.best_race_scores[idx])
     }
 
     /// Records a score for the given map index and game mode. Returns `true` if a new top score was set.
@@ -1441,6 +1775,7 @@ impl Config {
         self.motor_lag_ms = p.motor_lag_ms;
         self.thr_mid = p.thr_mid;
         self.thr_expo = 25;
+        self.vtx_power = VtxPower::Mw200;
     }
 
     /// Thrust-to-weight ratio computed directly from `thrust_g / weight_g`.
@@ -1572,8 +1907,11 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        let Ok(text) = fs::read_to_string(&path) else {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
         Self::parse_from_str(&text)
@@ -1588,6 +1926,7 @@ impl Config {
         let mut custom_grip: Option<u8> = None;
         let mut custom_lag: Option<u8> = None;
         let mut custom_mid: Option<u8> = None;
+        let mut custom_vtx: Option<VtxPower> = None;
 
         let mut legacy_center: Option<u16> = None;
         let mut legacy_max: Option<u16> = None;
@@ -1632,6 +1971,7 @@ impl Config {
                     "2" | "max" => PropWashLevel::Max,
                     _ => PropWashLevel::Stock,
                 },
+                "vtx_power" => custom_vtx = Some(VtxPower::parse(v)),
                 "weight_g" => if let Ok(n) = v.parse::<u16>() { custom_weight = Some(n.clamp(15, 1500)); },
                 "thrust_g" => if let Ok(n) = v.parse::<u16>() { custom_thrust = Some(n.clamp(40, 8000)); },
                 "air_drag" => if let Ok(n) = v.parse::<u8>() { custom_drag = Some(n.clamp(5, 100)); },
@@ -1670,6 +2010,7 @@ impl Config {
                 "yaw_max" => if let Ok(n) = v.parse::<u16>() { yaw_m = Some(n.clamp(AxisRates::MAX_MIN, AxisRates::MAX_MAX)); },
                 "yaw_expo" => if let Ok(n) = v.parse::<u8>() { yaw_e = Some(n.clamp(AxisRates::EXPO_MIN, AxisRates::EXPO_MAX)); },
                 "camera_tilt" => if let Ok(d) = v.parse::<u8>() { cfg.camera_tilt_deg = d.clamp(0, 55); },
+                "camera_profile" => cfg.camera_profile = CameraProfile::parse(v),
                 "theme" => cfg.theme = match v {
                     "evening" => VisualTheme::Evening,
                     "night" => VisualTheme::Night,
@@ -1691,8 +2032,10 @@ impl Config {
                 "osd_timer" => cfg.osd_timer = v != "0",
                 "osd_throttle" => cfg.osd_throttle = v != "0",
                 "osd_battery" => cfg.osd_battery = v != "0",
+                "osd_temp" => cfg.osd_temp = v != "0",
                 "osd_craft_speed" => cfg.osd_craft_speed = v != "0",
                 "osd_warnings" => cfg.osd_warnings = v != "0",
+                "osd_bot_names" => cfg.osd_bot_names = v != "0",
                 "debug_osd" => cfg.debug_osd = v == "1",
                 "fov_deg" => if let Ok(f) = v.parse::<u8>() { cfg.fov_deg = FovPreset::nearest(f).deg(); },
                 "game_mode" => cfg.game_mode = if v == "race" { GameMode::Race } else { GameMode::Freestyle },
@@ -1719,6 +2062,7 @@ impl Config {
                 },
                 "show_sticks" => cfg.stick_overlay = if v == "0" { StickOverlay::Off } else { StickOverlay::Trails },
                 "display_output" => cfg.display_output = DisplayOutput::parse(v),
+                "hdmi_output_mode" => cfg.hdmi_output_mode = HdmiOutputMode::parse(v),
                 "hdmi_resolution" => cfg.hdmi_resolution = HdmiResolution::parse(v),
                 "hdmi_lcd_backlight" => cfg.hdmi_lcd_backlight = HdmiLcdBacklight::parse(v),
                 "bt_briefing_seen" => cfg.bt_briefing_seen = v == "1",
@@ -1793,6 +2137,9 @@ impl Config {
         let saved_expo = cfg.thr_expo;
         cfg.reset_drone_tuning();
         cfg.thr_expo = saved_expo;
+        if let Some(vtx) = custom_vtx {
+            cfg.vtx_power = vtx;
+        }
         let is_legacy_stock_whoop = tuning_ver < 2
             && match cfg.quad {
                 QuadClass::Air75II => {
@@ -1839,6 +2186,7 @@ impl Config {
             PropWashLevel::Stock => "stock",
             PropWashLevel::Max => "max",
         };
+        let vtx = self.vtx_power.serialize();
         let fm = match self.flight_mode {
             FlightMode::Acro => "acro",
             FlightMode::Horizon => "horizon",
@@ -1850,6 +2198,7 @@ impl Config {
             RatesPreset::Fast => "fast",
             RatesPreset::Custom => "custom",
         };
+        let cam_prof = self.camera_profile.serialize();
         let theme = match self.theme {
             VisualTheme::Summer => "summer",
             VisualTheme::Evening => "evening",
@@ -1867,6 +2216,7 @@ impl Config {
             StickOverlay::Trails => "trails",
         };
         let disp = self.display_output.serialize();
+        let hdmi_out = self.hdmi_output_mode.serialize();
         let hdmi_res = self.hdmi_resolution.serialize();
         let hdmi_bl = self.hdmi_lcd_backlight.serialize();
         let gm = match self.game_mode {
@@ -1884,7 +2234,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_craft_speed={}\nosd_warnings={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\nbest_fs0={}\nbest_fs1={}\nbest_fs2={}\nbest_fs3={}\nbest_fs4={}\nbest_fs5={}\nbest_race0={}\nbest_race1={}\nbest_race2={}\nbest_race3={}\nbest_race4={}\nbest_race5={}\n",
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nvtx_power={vtx}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ncamera_profile={cam_prof}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_temp={}\nosd_craft_speed={}\nosd_warnings={}\nosd_bot_names={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_output_mode={hdmi_out}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\nbest_fs0={}\nbest_fs1={}\nbest_fs2={}\nbest_fs3={}\nbest_fs4={}\nbest_fs5={}\nbest_race0={}\nbest_race1={}\nbest_race2={}\nbest_race3={}\nbest_race4={}\nbest_race5={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -1915,8 +2265,10 @@ impl Config {
             self.osd_timer as u8,
             self.osd_throttle as u8,
             self.osd_battery as u8,
+            self.osd_temp as u8,
             self.osd_craft_speed as u8,
             self.osd_warnings as u8,
+            self.osd_bot_names as u8,
             self.debug_osd as u8,
             self.fov_deg,
             self.race_laps,
@@ -1957,12 +2309,16 @@ impl Config {
         )
     }
 
-    pub fn save(&self) {
-        let path = Self::config_path();
+    pub fn save_to_path(&self, path: &std::path::Path) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::write(path, self.serialize_to_string());
+    }
+
+    pub fn save(&self) {
+        #[cfg(not(test))]
+        self.save_to_path(&Self::config_path());
     }
 }
 
@@ -2287,4 +2643,57 @@ mod tests {
         cfg.set_quad(QuadClass::Freestyle5);
         assert_eq!(cfg.battery_pack, BatteryPack::Stock);
     }
+
+    #[test]
+    fn test_vtx_camera_hdmi1080p_and_osd_toggles_roundtrip() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.hdmi_output_mode, HdmiOutputMode::Fhd1080p, "HDMI output must default to 1080p");
+        assert_eq!(cfg.vtx_power, VtxPower::Mw200);
+        assert_eq!(cfg.camera_profile, CameraProfile::Auto);
+        assert!(cfg.osd_temp);
+        assert!(cfg.osd_bot_names);
+
+        // Cycle VtxPower & verify monotonic RF range / occlusion / thermal scaling
+        let mut prev_range = 0.0f32;
+        let mut prev_heat = 0.0f32;
+        for &p in &VtxPower::ALL {
+            assert_eq!(p.osd_tag().len(), 5);
+            assert_eq!(VtxPower::parse(p.serialize()), p);
+            assert_eq!(p.next().prev(), p);
+            assert!(p.rf_range_scale() > prev_range);
+            assert!(p.idle_heat_c() > prev_heat);
+            prev_range = p.rf_range_scale();
+            prev_heat = p.idle_heat_c();
+        }
+
+        // Cycle CameraProfile & verify Auto resolution per quad
+        for &cp in &CameraProfile::ALL {
+            assert_eq!(CameraProfile::parse(cp.serialize()), cp);
+            assert_eq!(cp.next().prev(), cp);
+        }
+        assert_eq!(CameraProfile::Auto.resolve(QuadClass::Mobula7FreestyleHD), CameraProfile::HdZero);
+        assert_eq!(CameraProfile::Auto.resolve(QuadClass::Whoop65), CameraProfile::Pinchy);
+        assert_eq!(CameraProfile::Auto.resolve(QuadClass::Meteor75ProII), CameraProfile::C03);
+        assert_eq!(CameraProfile::Auto.resolve(QuadClass::Air75II), CameraProfile::AirCam);
+
+        // Toggle HdmiOutputMode & new OSD fields and persist via save_to_path / load_from_path
+        cfg.hdmi_output_mode = cfg.hdmi_output_mode.toggle();
+        assert_eq!(cfg.hdmi_output_mode, HdmiOutputMode::Hd720p);
+        cfg.vtx_power = VtxPower::Mw400;
+        cfg.camera_profile = CameraProfile::Pinchy;
+        cfg.osd_temp = false;
+        cfg.osd_bot_names = false;
+
+        let tmp = std::env::temp_dir().join(format!("stickzero_cfg_test_{}.txt", std::process::id()));
+        cfg.save_to_path(&tmp);
+        let loaded = Config::load_from_path(&tmp);
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded.hdmi_output_mode, HdmiOutputMode::Hd720p);
+        assert_eq!(loaded.vtx_power, VtxPower::Mw400);
+        assert_eq!(loaded.camera_profile, CameraProfile::Pinchy);
+        assert!(!loaded.osd_temp);
+        assert!(!loaded.osd_bot_names);
+    }
 }
+

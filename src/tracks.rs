@@ -380,7 +380,7 @@ static FIG8_STRUCTURES: [Structure; 40] = [
 static DIVE_GATES: [Gate; 7] = [
     Gate::box_gate(0.0, 0.0, 20.0, 0.0, 4.8, 3.8),
     Gate::box_gate(0.0, 12.0, 38.0, 0.0, 5.2, 4.2),
-    Gate::dive_gate(0.0, 16.0, 56.0, 0.0, 6.5),
+    Gate::dive_gate(0.0, 15.0, 63.5, 0.0, 6.5),
     Gate::box_gate(32.0, 0.0, 60.0, 82.0, 4.8, 3.6),
     Gate::box_gate(58.0, 1.8, 12.0, 175.0, 4.8, 3.6),
     Gate::box_gate(24.0, 0.0, -38.0, 240.0, 4.8, 3.6),
@@ -405,9 +405,9 @@ static DIVE_STRUCTURES: [Structure; 43] = [
     Structure::aabb(-13.5, 0.0, 34.0, -10.7, 1.4, 36.2, StructureColor::Hay),
     Structure::aabb(-13.5, 1.4, 34.1, -10.9, 2.7, 36.1, StructureColor::Hay),
 
-    // Dive pullout hay stacks & fence along Gate 2 -> Gate 3 -> Gate 4
-    Structure::aabb(14.0, 0.0, 64.0, 16.8, 1.4, 66.2, StructureColor::Hay),
-    Structure::aabb(17.0, 0.0, 64.0, 19.8, 1.4, 66.2, StructureColor::Hay),
+    // Dive pullout hay stacks (shifted north so z=63.5 -> Gate 3 pullout is wide open) & fence
+    Structure::aabb(14.0, 0.0, 69.0, 16.8, 1.4, 71.2, StructureColor::Hay),
+    Structure::aabb(17.0, 0.0, 69.0, 19.8, 1.4, 71.2, StructureColor::Hay),
     Structure::aabb(42.0, 0.0, 44.0, 42.5, 1.35, 60.0, StructureColor::DarkWood),
 
     // East forest grove (4 trees between Gate 3 -> Gate 4 -> Gate 5 for awesome slalom!)
@@ -480,8 +480,8 @@ static BANDO_STRUCTURES: [Structure; 44] = [
     Structure::aabb(7.2, 0.0, 48.0, 9.5, 2.0, 50.5, StructureColor::Wood),
     Structure::aabb(7.4, 2.0, 48.2, 9.3, 3.5, 50.3, StructureColor::Wood),
 
-    // Tall concrete smokestack beside the dive gate (30m)
-    Structure::aabb(40.0, 0.0, 49.0, 44.5, 30.0, 53.5, StructureColor::Concrete),
+    // Tall concrete smokestack beside the dive gate (30m, 7.75m east of dive gate edge)
+    Structure::aabb(43.0, 0.0, 49.0, 47.5, 30.0, 53.5, StructureColor::Concrete),
 
     // Steel powerloop gantry in the east yard (between dive gate & Gate 3)
     Structure::aabb(24.0, 0.0, 20.0, 26.2, 9.0, 22.2, StructureColor::Steel),
@@ -548,101 +548,105 @@ static WHOOP_PVC_GATES: [Gate; 10] = [
     Gate::box_gate(-8.0, 0.0, -2.0, 28.0, 3.6, 2.8),
 ];
 
-static WHOOP_PVC_STRUCTURES: [Structure; 78] = [
-    // Start/Finish PVC Arch Gantry (z = 7.0, wide opening x = -5.4..+5.4, y = 0..4.8)
-    Structure::aabb(-5.8, 0.0, 6.8, -5.4, 4.8, 7.2, StructureColor::PvcWhite),
-    Structure::aabb(5.4, 0.0, 6.8, 5.8, 4.8, 7.2, StructureColor::PvcWhite),
-    Structure::aabb(-6.35, 0.0, 6.3, -5.8, 0.36, 7.7, StructureColor::PlasticBlue),
-    Structure::aabb(5.8, 0.0, 6.3, 6.35, 0.36, 7.7, StructureColor::PlasticBlue),
-    Structure::aabb(-5.8, 4.8, 6.8, 5.8, 5.2, 7.2, StructureColor::PvcWhite),
-    Structure::aabb(-5.4, 5.2, 6.85, 5.4, 5.95, 7.15, StructureColor::PlasticYellow),
+static WHOOP_PVC_STRUCTURES: [Structure; 82] = [
+    // Start/Finish PVC Arch Gantry (z = 7.0, wide opening x = -5.40..+5.40, y = 0..4.80)
+    Structure::aabb(-5.50, 0.0, 6.95, -5.40, 4.80, 7.05, StructureColor::PvcWhite),
+    Structure::aabb(5.40, 0.0, 6.95, 5.50, 4.80, 7.05, StructureColor::PvcWhite),
+    Structure::aabb(-5.66, 0.0, 6.60, -5.50, 0.14, 7.40, StructureColor::PlasticBlue),
+    Structure::aabb(5.50, 0.0, 6.60, 5.66, 0.14, 7.40, StructureColor::PlasticBlue),
+    Structure::aabb(-5.50, 4.80, 6.95, 5.50, 4.90, 7.05, StructureColor::PvcWhite),
+    Structure::aabb(-5.40, 4.90, 6.96, 5.40, 5.55, 7.04, StructureColor::PlasticYellow),
 
-    // 3-Rib PVC Speed Tunnel along north straight (z = 20.0, 24.5, 29.0; inner x = -3.1..3.1, y = 0..3.4)
-    Structure::aabb(-3.46, 0.0, 19.82, -3.10, 3.4, 20.18, StructureColor::PvcWhite),
-    Structure::aabb(3.10, 0.0, 19.82, 3.46, 3.4, 20.18, StructureColor::PvcWhite),
-    Structure::aabb(-3.46, 3.4, 19.82, 3.46, 3.76, 20.18, StructureColor::PvcWhite),
-    Structure::aabb(-2.9, 3.76, 19.80, 2.9, 4.14, 20.20, StructureColor::PlasticBlue),
+    // 3-Rib PVC Speed Tunnel along north straight (z = 20.0, 24.5, 29.0; inner x = -3.10..3.10, y = 0..3.40)
+    Structure::aabb(-3.19, 0.0, 19.95, -3.10, 3.40, 20.04, StructureColor::PvcWhite),
+    Structure::aabb(3.10, 0.0, 19.95, 3.19, 3.40, 20.04, StructureColor::PvcWhite),
+    Structure::aabb(-3.19, 3.40, 19.95, 3.19, 3.49, 20.04, StructureColor::PvcWhite),
+    Structure::aabb(-2.90, 3.49, 19.93, 2.90, 3.62, 20.06, StructureColor::PlasticBlue),
 
-    Structure::aabb(-3.46, 0.0, 24.32, -3.10, 3.4, 24.68, StructureColor::PvcWhite),
-    Structure::aabb(3.10, 0.0, 24.32, 3.46, 3.4, 24.68, StructureColor::PvcWhite),
-    Structure::aabb(-3.46, 3.4, 24.32, 3.46, 3.76, 24.68, StructureColor::PvcWhite),
-    Structure::aabb(-2.9, 3.76, 24.30, 2.9, 4.14, 24.70, StructureColor::PlasticYellow),
+    Structure::aabb(-3.19, 0.0, 24.45, -3.10, 3.40, 24.54, StructureColor::PvcWhite),
+    Structure::aabb(3.10, 0.0, 24.45, 3.19, 3.40, 24.54, StructureColor::PvcWhite),
+    Structure::aabb(-3.19, 3.40, 24.45, 3.19, 3.49, 24.54, StructureColor::PvcWhite),
+    Structure::aabb(-2.90, 3.49, 24.43, 2.90, 3.62, 24.56, StructureColor::PlasticYellow),
 
-    Structure::aabb(-3.46, 0.0, 28.82, -3.10, 3.4, 29.18, StructureColor::PvcWhite),
-    Structure::aabb(3.10, 0.0, 28.82, 3.46, 3.4, 29.18, StructureColor::PvcWhite),
-    Structure::aabb(-3.46, 3.4, 28.82, 3.46, 3.76, 29.18, StructureColor::PvcWhite),
-    Structure::aabb(-2.9, 3.76, 28.80, 2.9, 4.14, 29.20, StructureColor::PlasticBlue),
+    Structure::aabb(-3.19, 0.0, 28.95, -3.10, 3.40, 29.04, StructureColor::PvcWhite),
+    Structure::aabb(3.10, 0.0, 28.95, 3.19, 3.40, 29.04, StructureColor::PvcWhite),
+    Structure::aabb(-3.19, 3.40, 28.95, 3.19, 3.49, 29.04, StructureColor::PvcWhite),
+    Structure::aabb(-2.90, 3.49, 28.93, 2.90, 3.62, 29.06, StructureColor::PlasticBlue),
 
-    // Ground PVC tunnel base runners joining ribs cleanly
-    Structure::aabb(-3.44, 0.0, 20.18, -3.12, 0.32, 24.32, StructureColor::PvcWhite),
-    Structure::aabb(-3.44, 0.0, 24.68, -3.12, 0.32, 28.82, StructureColor::PvcWhite),
-    Structure::aabb(3.12, 0.0, 20.18, 3.44, 0.32, 24.32, StructureColor::PvcWhite),
-    Structure::aabb(3.12, 0.0, 24.68, 3.44, 0.32, 28.82, StructureColor::PvcWhite),
+    // Ground PVC tunnel base runners joining ribs cleanly (0.08m x 0.08m schedule-40 runners)
+    Structure::aabb(-3.185, 0.0, 20.04, -3.105, 0.08, 24.45, StructureColor::PvcWhite),
+    Structure::aabb(-3.185, 0.0, 24.54, -3.105, 0.08, 28.95, StructureColor::PvcWhite),
+    Structure::aabb(3.105, 0.0, 20.04, 3.185, 0.08, 24.45, StructureColor::PvcWhite),
+    Structure::aabb(3.105, 0.0, 24.54, 3.185, 0.08, 28.95, StructureColor::PvcWhite),
 
-    // Infield Center PVC Split-S Double-Decker Frame (lower bay y=0..3.3, upper bay y=3.66..7.2)
-    Structure::aabb(10.0, 0.0, 14.0, 10.36, 7.2, 14.36, StructureColor::PvcWhite),
-    Structure::aabb(16.64, 0.0, 14.0, 17.0, 7.2, 14.36, StructureColor::PvcWhite),
-    Structure::aabb(10.36, 3.3, 14.0, 16.64, 3.66, 14.36, StructureColor::PlasticYellow),
-    Structure::aabb(10.0, 7.2, 14.0, 17.0, 7.56, 14.36, StructureColor::PvcWhite),
-    Structure::aabb(10.4, 7.56, 13.98, 16.6, 7.96, 14.38, StructureColor::RedWhite),
+    // Infield Center PVC Split-S Double-Decker Frame (lower bay y=0..3.35, upper bay y=3.48..7.20)
+    Structure::aabb(10.00, 0.0, 14.13, 10.10, 7.20, 14.23, StructureColor::PvcWhite),
+    Structure::aabb(16.90, 0.0, 14.13, 17.00, 7.20, 14.23, StructureColor::PvcWhite),
+    Structure::aabb(10.10, 3.35, 14.115, 16.90, 3.48, 14.245, StructureColor::PlasticYellow),
+    Structure::aabb(10.00, 7.20, 14.13, 17.00, 7.30, 14.23, StructureColor::PvcWhite),
+    Structure::aabb(10.30, 7.30, 14.14, 16.70, 7.65, 14.22, StructureColor::RedWhite),
 
-    // Northeast PVC corner apex pole, perimeter rail & flag tower
-    Structure::aabb(17.8, 0.0, 29.8, 18.2, 4.4, 30.2, StructureColor::PvcWhite),
-    Structure::aabb(17.75, 4.4, 29.75, 18.25, 6.0, 30.25, StructureColor::PlasticYellow),
-    Structure::aabb(12.0, 0.0, 45.5, 34.0, 0.9, 45.86, StructureColor::PvcWhite),
-    Structure::aabb(14.0, 0.9, 45.5, 32.0, 1.3, 45.86, StructureColor::PlasticBlue),
-    Structure::aabb(34.5, 0.0, 36.0, 35.0, 8.0, 36.5, StructureColor::PvcWhite),
-    Structure::aabb(34.45, 8.0, 35.95, 35.05, 10.2, 36.55, StructureColor::RedWhite),
+    // Northeast PVC corner apex pole, raised PVC perimeter hurdle rail & flag tower
+    Structure::aabb(17.955, 0.0, 29.955, 18.045, 4.40, 30.045, StructureColor::PvcWhite),
+    Structure::aabb(17.93, 4.40, 29.93, 18.07, 6.00, 30.07, StructureColor::PlasticYellow),
+    Structure::aabb(12.00, 0.0, 45.64, 12.09, 0.85, 45.73, StructureColor::PvcWhite),
+    Structure::aabb(33.91, 0.0, 45.64, 34.00, 0.85, 45.73, StructureColor::PvcWhite),
+    Structure::aabb(12.00, 0.85, 45.64, 34.00, 0.94, 45.73, StructureColor::PvcWhite),
+    Structure::aabb(14.00, 0.94, 45.62, 32.00, 1.10, 45.75, StructureColor::PlasticBlue),
+    Structure::aabb(34.70, 0.0, 36.20, 34.81, 8.00, 36.31, StructureColor::PvcWhite),
+    Structure::aabb(34.68, 8.00, 36.18, 34.83, 10.20, 36.33, StructureColor::RedWhite),
 
     // East PVC Slalom Arch & staggered pool-noodle slalom poles (between Gate 3 -> Gate 4)
-    Structure::aabb(24.14, 0.0, 7.32, 24.5, 5.2, 7.68, StructureColor::PvcWhite),
-    Structure::aabb(33.5, 0.0, 7.32, 33.86, 5.2, 7.68, StructureColor::PvcWhite),
-    Structure::aabb(24.14, 5.2, 7.32, 33.86, 5.56, 7.68, StructureColor::PvcWhite),
-    Structure::aabb(24.8, 5.56, 7.30, 33.2, 5.96, 7.70, StructureColor::PlasticYellow),
-    Structure::aabb(21.82, 0.0, 12.82, 22.18, 3.8, 13.18, StructureColor::PvcWhite),
-    Structure::aabb(21.78, 3.8, 12.78, 22.22, 5.2, 13.22, StructureColor::PlasticBlue),
-    Structure::aabb(35.82, 0.0, 0.82, 36.18, 4.0, 1.18, StructureColor::PvcWhite),
-    Structure::aabb(35.78, 4.0, 0.78, 36.22, 5.4, 1.22, StructureColor::PlasticYellow),
+    Structure::aabb(24.30, 0.0, 7.45, 24.40, 5.20, 7.55, StructureColor::PvcWhite),
+    Structure::aabb(33.60, 0.0, 7.45, 33.70, 5.20, 7.55, StructureColor::PvcWhite),
+    Structure::aabb(24.30, 5.20, 7.45, 33.70, 5.30, 7.55, StructureColor::PvcWhite),
+    Structure::aabb(24.80, 5.30, 7.46, 33.20, 5.62, 7.54, StructureColor::PlasticYellow),
+    Structure::aabb(21.955, 0.0, 12.955, 22.045, 3.80, 13.045, StructureColor::PvcWhite),
+    Structure::aabb(21.93, 3.80, 12.93, 22.07, 5.20, 13.07, StructureColor::PlasticBlue),
+    Structure::aabb(35.955, 0.0, 0.955, 36.045, 4.00, 1.045, StructureColor::PvcWhite),
+    Structure::aabb(35.93, 4.00, 0.93, 36.07, 5.40, 1.07, StructureColor::PlasticYellow),
 
     // Southeast Open-Frame PVC Dive Cage Tower beside Dive Gate 5 (hollow inside!)
-    Structure::aabb(22.5, 0.0, -25.0, 22.9, 10.8, -24.6, StructureColor::PvcWhite),
-    Structure::aabb(27.1, 0.0, -25.0, 27.5, 10.8, -24.6, StructureColor::PvcWhite),
-    Structure::aabb(22.5, 0.0, -20.4, 22.9, 10.8, -20.0, StructureColor::PvcWhite),
-    Structure::aabb(27.1, 0.0, -20.4, 27.5, 10.8, -20.0, StructureColor::PvcWhite),
-    Structure::aabb(22.9, 5.0, -25.0, 27.1, 5.36, -24.6, StructureColor::PlasticBlue),
-    Structure::aabb(22.9, 5.0, -20.4, 27.1, 5.36, -20.0, StructureColor::PlasticBlue),
-    Structure::aabb(22.5, 5.0, -24.6, 22.9, 5.36, -20.4, StructureColor::PlasticBlue),
-    Structure::aabb(27.1, 5.0, -24.6, 27.5, 5.36, -20.4, StructureColor::PlasticBlue),
-    Structure::aabb(22.5, 10.8, -25.0, 27.5, 11.2, -24.6, StructureColor::PlasticYellow),
-    Structure::aabb(22.5, 10.8, -20.4, 27.5, 11.2, -20.0, StructureColor::PlasticYellow),
-    Structure::aabb(22.5, 10.8, -24.6, 22.9, 11.2, -20.4, StructureColor::PlasticYellow),
-    Structure::aabb(27.1, 10.8, -24.6, 27.5, 11.2, -20.4, StructureColor::PlasticYellow),
+    Structure::aabb(22.50, 0.0, -25.00, 22.60, 10.80, -24.90, StructureColor::PvcWhite),
+    Structure::aabb(27.40, 0.0, -25.00, 27.50, 10.80, -24.90, StructureColor::PvcWhite),
+    Structure::aabb(22.50, 0.0, -20.10, 22.60, 10.80, -20.00, StructureColor::PvcWhite),
+    Structure::aabb(27.40, 0.0, -20.10, 27.50, 10.80, -20.00, StructureColor::PvcWhite),
+    Structure::aabb(22.60, 5.00, -25.01, 27.40, 5.12, -24.89, StructureColor::PlasticBlue),
+    Structure::aabb(22.60, 5.00, -20.11, 27.40, 5.12, -19.99, StructureColor::PlasticBlue),
+    Structure::aabb(22.49, 5.00, -24.90, 22.60, 5.12, -20.10, StructureColor::PlasticBlue),
+    Structure::aabb(27.40, 5.00, -24.90, 27.51, 5.12, -20.10, StructureColor::PlasticBlue),
+    Structure::aabb(22.49, 10.80, -25.01, 27.51, 10.94, -24.89, StructureColor::PlasticYellow),
+    Structure::aabb(22.49, 10.80, -20.11, 27.51, 10.94, -19.99, StructureColor::PlasticYellow),
+    Structure::aabb(22.49, 10.80, -24.89, 22.61, 10.94, -20.11, StructureColor::PlasticYellow),
+    Structure::aabb(27.39, 10.80, -24.89, 27.51, 10.94, -20.11, StructureColor::PlasticYellow),
 
-    // South PVC Over-Under Hurdle Arch & perimeter barrier rail (Gate 5 -> Gate 6)
-    Structure::aabb(5.82, 0.0, -31.86, 6.18, 4.4, -31.5, StructureColor::PvcWhite),
-    Structure::aabb(5.82, 0.0, -24.5, 6.18, 4.4, -24.14, StructureColor::PvcWhite),
-    Structure::aabb(5.82, 4.4, -31.86, 6.18, 4.76, -24.14, StructureColor::PvcWhite),
-    Structure::aabb(5.80, 4.76, -31.2, 6.20, 5.16, -24.8, StructureColor::PlasticBlue),
-    Structure::aabb(-20.0, 0.0, -37.2, 12.0, 0.9, -36.84, StructureColor::PvcWhite),
-    Structure::aabb(-18.0, 0.9, -37.2, 10.0, 1.28, -36.84, StructureColor::RedWhite),
+    // South PVC Over-Under Hurdle Arch & raised PVC perimeter barrier rail (Gate 5 -> Gate 6)
+    Structure::aabb(5.95, 0.0, -31.80, 6.05, 4.40, -31.70, StructureColor::PvcWhite),
+    Structure::aabb(5.95, 0.0, -24.30, 6.05, 4.40, -24.20, StructureColor::PvcWhite),
+    Structure::aabb(5.95, 4.40, -31.80, 6.05, 4.50, -24.20, StructureColor::PvcWhite),
+    Structure::aabb(5.96, 4.50, -31.20, 6.04, 4.82, -24.80, StructureColor::PlasticBlue),
+    Structure::aabb(-20.00, 0.0, -37.06, -19.91, 0.85, -36.97, StructureColor::PvcWhite),
+    Structure::aabb(11.91, 0.0, -37.06, 12.00, 0.85, -36.97, StructureColor::PvcWhite),
+    Structure::aabb(-20.00, 0.85, -37.06, 12.00, 0.94, -36.97, StructureColor::PvcWhite),
+    Structure::aabb(-18.00, 0.94, -37.08, 10.00, 1.10, -36.95, StructureColor::RedWhite),
 
     // West 3-Tier PVC Powerloop Ladder & Sweeper Arch (Gate 7 -> Gate 8)
-    Structure::aabb(-32.0, 0.0, -12.0, -31.64, 8.2, -11.64, StructureColor::PvcWhite),
-    Structure::aabb(-32.0, 0.0, -4.36, -31.64, 8.2, -4.0, StructureColor::PvcWhite),
-    Structure::aabb(-32.0, 2.6, -11.64, -31.64, 2.94, -4.36, StructureColor::PlasticBlue),
-    Structure::aabb(-32.0, 5.4, -11.64, -31.64, 5.74, -4.36, StructureColor::PlasticYellow),
-    Structure::aabb(-32.0, 8.2, -12.0, -31.64, 8.56, -4.0, StructureColor::PvcWhite),
-    Structure::aabb(-27.56, 0.0, -20.18, -27.2, 5.2, -19.82, StructureColor::PvcWhite),
-    Structure::aabb(-19.2, 0.0, -20.18, -18.84, 5.2, -19.82, StructureColor::PvcWhite),
-    Structure::aabb(-27.56, 5.2, -20.18, -18.84, 5.56, -19.82, StructureColor::PvcWhite),
-    Structure::aabb(-26.8, 5.56, -20.20, -19.6, 5.96, -19.80, StructureColor::RedWhite),
+    Structure::aabb(-31.87, 0.0, -12.00, -31.77, 8.20, -11.90, StructureColor::PvcWhite),
+    Structure::aabb(-31.87, 0.0, -4.10, -31.77, 8.20, -4.00, StructureColor::PvcWhite),
+    Structure::aabb(-31.88, 2.60, -11.90, -31.76, 2.72, -4.10, StructureColor::PlasticBlue),
+    Structure::aabb(-31.88, 5.40, -11.90, -31.76, 5.52, -4.10, StructureColor::PlasticYellow),
+    Structure::aabb(-31.87, 8.20, -12.00, -31.77, 8.30, -4.00, StructureColor::PvcWhite),
+    Structure::aabb(-27.30, 0.0, -20.05, -27.20, 5.20, -19.95, StructureColor::PvcWhite),
+    Structure::aabb(-19.20, 0.0, -20.05, -19.10, 5.20, -19.95, StructureColor::PvcWhite),
+    Structure::aabb(-27.30, 5.20, -20.05, -19.10, 5.30, -19.95, StructureColor::PvcWhite),
+    Structure::aabb(-26.80, 5.30, -20.04, -19.60, 5.62, -19.96, StructureColor::RedWhite),
 
-    // Pilot Pit Canopy (PVC legs + Red/White awning + Lipo bench) & 4 Corner Arena Truss Masts
-    Structure::aabb(-17.0, 0.0, 12.0, -16.68, 3.2, 12.32, StructureColor::PvcWhite),
-    Structure::aabb(-11.32, 0.0, 12.0, -11.0, 3.2, 12.32, StructureColor::PvcWhite),
-    Structure::aabb(-17.0, 0.0, 17.68, -16.68, 3.2, 18.0, StructureColor::PvcWhite),
-    Structure::aabb(-11.32, 0.0, 17.68, -11.0, 3.2, 18.0, StructureColor::PvcWhite),
-    Structure::aabb(-17.2, 3.2, 11.8, -10.8, 3.65, 18.2, StructureColor::RedWhite),
+    // Pilot Pit Canopy (slim 0.08m PVC legs + Red/White awning + Lipo bench) & 4 Corner Arena Truss Masts
+    Structure::aabb(-17.00, 0.0, 12.00, -16.92, 3.20, 12.08, StructureColor::PvcWhite),
+    Structure::aabb(-11.08, 0.0, 12.00, -11.00, 3.20, 12.08, StructureColor::PvcWhite),
+    Structure::aabb(-17.00, 0.0, 17.92, -16.92, 3.20, 18.00, StructureColor::PvcWhite),
+    Structure::aabb(-11.08, 0.0, 17.92, -11.00, 3.20, 18.00, StructureColor::PvcWhite),
+    Structure::aabb(-17.12, 3.20, 11.88, -10.88, 3.36, 18.12, StructureColor::RedWhite),
     Structure::aabb(-15.5, 0.0, 14.0, -12.5, 1.05, 16.0, StructureColor::Wood),
     Structure::aabb(-36.0, 0.0, 40.0, -34.4, 15.0, 41.6, StructureColor::Steel),
     Structure::aabb(38.0, 0.0, 46.0, 39.6, 15.0, 47.6, StructureColor::Steel),
@@ -664,7 +668,7 @@ static PLAYGROUND_GATES: [Gate; 8] = [
     Gate::box_gate(-14.0, 0.0, -2.0, 38.0, 4.8, 3.6),
 ];
 
-static PLAYGROUND_STRUCTURES: [Structure; 95] = [
+static PLAYGROUND_STRUCTURES: [Structure; 126] = [
     // Centerpiece Timber Play Fort — West Tower (open ground bay y=0..3.2 + upper window y=3.65..6.4)
     Structure::aabb(-10.0, 0.0, 26.0, -9.5, 3.2, 26.5, StructureColor::DarkWood),
     Structure::aabb(-4.5, 0.0, 26.0, -4.0, 3.2, 26.5, StructureColor::DarkWood),
@@ -708,14 +712,17 @@ static PLAYGROUND_STRUCTURES: [Structure; 95] = [
     Structure::aabb(15.0, 0.35, 28.1, 17.4, 1.8, 29.9, StructureColor::PlasticYellow),
     Structure::aabb(13.6, 0.0, 28.8, 14.0, 1.8, 29.2, StructureColor::Steel),
 
-    // Giant Swing Set (3 hanging swing bays + 6.5m tall powerloop crossbar!)
+    // Giant Swing Set (2 outer swings + center hollow 1.56m x 1.56m fly-through Tire Swing!)
     Structure::aabb(-34.0, 0.0, 15.75, -33.5, 6.2, 16.25, StructureColor::RedWhite),
     Structure::aabb(-18.5, 0.0, 15.75, -18.0, 6.2, 16.25, StructureColor::RedWhite),
     Structure::aabb(-34.2, 6.2, 15.7, -17.8, 6.65, 16.3, StructureColor::Steel),
     Structure::aabb(-29.85, 1.85, 15.9, -29.65, 6.2, 16.1, StructureColor::Steel),
     Structure::aabb(-30.6, 1.5, 15.5, -28.9, 1.85, 16.5, StructureColor::PlasticYellow),
-    Structure::aabb(-26.1, 1.85, 15.9, -25.9, 6.2, 16.1, StructureColor::Steel),
-    Structure::aabb(-26.8, 1.5, 15.5, -25.2, 1.85, 16.5, StructureColor::PlasticBlue),
+    Structure::aabb(-26.08, 3.40, 15.92, -25.92, 6.20, 16.08, StructureColor::Steel),
+    Structure::aabb(-27.00, 3.18, 15.82, -25.00, 3.40, 16.18, StructureColor::PlasticBlue),
+    Structure::aabb(-27.00, 1.40, 15.82, -25.00, 1.62, 16.18, StructureColor::PlasticBlue),
+    Structure::aabb(-27.00, 1.62, 15.82, -26.78, 3.18, 16.18, StructureColor::PlasticBlue),
+    Structure::aabb(-25.22, 1.62, 15.82, -25.00, 3.18, 16.18, StructureColor::PlasticBlue),
     Structure::aabb(-22.3, 1.85, 15.9, -22.1, 6.2, 16.1, StructureColor::Steel),
     Structure::aabb(-23.0, 1.5, 15.5, -21.4, 1.85, 16.5, StructureColor::PlasticYellow),
 
@@ -741,10 +748,13 @@ static PLAYGROUND_STRUCTURES: [Structure; 95] = [
     Structure::aabb(18.0, 5.4, 36.4, 18.4, 5.8, 40.6, StructureColor::PlasticYellow),
     Structure::aabb(23.6, 5.4, 36.4, 24.0, 5.8, 40.6, StructureColor::PlasticYellow),
 
-    // Basketball Half-Court Stanchion, White Backboard, Rim & Court Curb
-    Structure::aabb(28.8, 0.0, -15.3, 29.35, 6.5, -14.75, StructureColor::Steel),
-    Structure::aabb(28.35, 4.8, -17.0, 28.8, 7.2, -13.0, StructureColor::PvcWhite),
-    Structure::aabb(27.1, 5.1, -15.6, 28.35, 5.38, -14.4, StructureColor::RedWhite),
+    // Basketball Half-Court Stanchion, White Backboard, Diveable Hollow 4-Bar Rim & Court Curb
+    Structure::aabb(28.80, 0.0, -15.30, 29.35, 6.50, -14.75, StructureColor::Steel),
+    Structure::aabb(28.35, 4.75, -17.10, 28.80, 7.30, -12.90, StructureColor::PvcWhite),
+    Structure::aabb(28.23, 5.10, -15.87, 28.35, 5.24, -14.13, StructureColor::RedWhite),
+    Structure::aabb(26.61, 5.10, -15.87, 26.73, 5.24, -14.13, StructureColor::RedWhite),
+    Structure::aabb(26.73, 5.10, -15.87, 28.23, 5.24, -15.75, StructureColor::RedWhite),
+    Structure::aabb(26.73, 5.10, -14.25, 28.23, 5.24, -14.13, StructureColor::RedWhite),
     Structure::aabb(31.0, 0.0, -23.0, 32.0, 0.45, -7.0, StructureColor::Concrete),
 
     // Giant Seesaw (Teeter-Totter)
@@ -773,6 +783,37 @@ static PLAYGROUND_STRUCTURES: [Structure; 95] = [
     // Tall Steel Park Flagpole (classic trippy-spin / orbit obstacle!)
     Structure::aabb(-19.25, 0.0, 1.75, -18.75, 15.0, 2.25, StructureColor::Steel),
     Structure::aabb(-18.75, 13.0, 1.85, -16.0, 14.8, 2.15, StructureColor::RedWhite),
+
+    // 3-Arch Rainbow Tunnel Slalom in East-Infield Lawn (2.88m x 2.55m portals at z = -2.0, -5.5, -9.0)
+    Structure::aabb(9.64, 0.0, -2.22, 9.96, 2.55, -1.78, StructureColor::RedWhite),
+    Structure::aabb(12.84, 0.0, -2.22, 13.16, 2.55, -1.78, StructureColor::RedWhite),
+    Structure::aabb(9.64, 2.55, -2.22, 13.16, 2.87, -1.78, StructureColor::RedWhite),
+    Structure::aabb(9.64, 0.0, -5.72, 9.96, 2.55, -5.28, StructureColor::PlasticYellow),
+    Structure::aabb(12.84, 0.0, -5.72, 13.16, 2.55, -5.28, StructureColor::PlasticYellow),
+    Structure::aabb(9.64, 2.55, -5.72, 13.16, 2.87, -5.28, StructureColor::PlasticYellow),
+    Structure::aabb(9.64, 0.0, -9.22, 9.96, 2.55, -8.78, StructureColor::PlasticBlue),
+    Structure::aabb(12.84, 0.0, -9.22, 13.16, 2.55, -8.78, StructureColor::PlasticBlue),
+    Structure::aabb(9.64, 2.55, -9.22, 13.16, 2.87, -8.78, StructureColor::PlasticBlue),
+
+    // Double-Deck Timber & Plastic Lookout Climbing Arch on West Lawn (aligned with Tire Swing!)
+    Structure::aabb(-29.20, 0.0, 3.80, -28.75, 2.55, 4.25, StructureColor::DarkWood),
+    Structure::aabb(-23.25, 0.0, 3.80, -22.80, 2.55, 4.25, StructureColor::DarkWood),
+    Structure::aabb(-29.20, 0.0, 5.75, -28.75, 2.55, 6.20, StructureColor::DarkWood),
+    Structure::aabb(-23.25, 0.0, 5.75, -22.80, 2.55, 6.20, StructureColor::DarkWood),
+    Structure::aabb(-29.35, 2.55, 3.65, -22.65, 2.90, 6.35, StructureColor::Wood),
+    Structure::aabb(-29.15, 2.90, 3.80, -28.75, 5.20, 4.20, StructureColor::PlasticBlue),
+    Structure::aabb(-23.25, 2.90, 3.80, -22.85, 5.20, 4.20, StructureColor::PlasticBlue),
+    Structure::aabb(-29.15, 2.90, 5.80, -28.75, 5.20, 6.20, StructureColor::PlasticBlue),
+    Structure::aabb(-23.25, 2.90, 5.80, -22.85, 5.20, 6.20, StructureColor::PlasticBlue),
+    Structure::aabb(-29.45, 5.20, 3.55, -22.55, 5.65, 6.45, StructureColor::PlasticYellow),
+
+    // North-Lawn Opposing Streetball Hoop (diveable 1.50m x 1.50m hollow 4-bar rim!)
+    Structure::aabb(-8.80, 0.0, 54.45, -8.25, 6.50, 55.00, StructureColor::Steel),
+    Structure::aabb(-10.60, 4.75, 54.00, -6.40, 7.30, 54.45, StructureColor::PvcWhite),
+    Structure::aabb(-9.37, 5.10, 53.88, -7.63, 5.24, 54.00, StructureColor::RedWhite),
+    Structure::aabb(-9.37, 5.10, 52.26, -7.63, 5.24, 52.38, StructureColor::RedWhite),
+    Structure::aabb(-9.37, 5.10, 52.38, -9.25, 5.24, 53.88, StructureColor::RedWhite),
+    Structure::aabb(-7.75, 5.10, 52.38, -7.63, 5.24, 53.88, StructureColor::RedWhite),
 
     // 5 Lush Park Shade Trees (trunks + elevated canopies to dive & weave under!)
     Structure::aabb(-18.0, 0.0, 50.0, -17.0, 4.6, 51.0, StructureColor::DarkWood),
@@ -963,6 +1004,168 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_dive_gates_have_generous_tower_and_smokestack_clearance() {
+        let dive_gate = &DIVE_GATES[2];
+        assert_eq!(dive_gate.kind, GateKind::Dive);
+
+        // Dive Tower core & crown are the tall central structures (>20m high) on Track 2.
+        let tower_max_z = DIVE_STRUCTURES
+            .iter()
+            .filter(|s| s.max.y >= 20.0 && s.min.x < 0.0 && s.max.x > 0.0)
+            .map(|s| s.max.z)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            tower_max_z <= 51.5 + 1e-4,
+            "Expected Dive Tower & crown z <= 51.5, got {tower_max_z}"
+        );
+
+        let inner_half = (dive_gate.height * 0.5 - 0.14).max(0.4);
+        let dive_inner_south_z = dive_gate.pos.z - inner_half;
+        let dive_outer_south_z = dive_gate.pos.z - dive_gate.height * 0.5 - GATE_DIVE_HW;
+        assert!(
+            dive_inner_south_z - tower_max_z >= 7.5,
+            "DIVE_GATES[2] inner edge ({dive_inner_south_z}) must be >= 7.5m clear of Dive Tower crown ({tower_max_z})"
+        );
+        assert!(
+            dive_outer_south_z - tower_max_z >= 7.5,
+            "DIVE_GATES[2] outer frame ({dive_outer_south_z}) must be >= 7.5m clear of Dive Tower crown ({tower_max_z})"
+        );
+
+        // Also verify Bando's 30m smokestack sits well clear of BANDO_GATES[2].
+        let bando_dive = &BANDO_GATES[2];
+        assert_eq!(bando_dive.kind, GateKind::Dive);
+        let smokestack = BANDO_STRUCTURES
+            .iter()
+            .find(|s| s.max.y >= 25.0)
+            .expect("Bando should contain its 30m smokestack");
+        let bando_outer_east_x = bando_dive.pos.x + bando_dive.width * 0.5;
+        assert!(
+            smokestack.min.x - bando_outer_east_x >= 7.5,
+            "Bando smokestack ({}) should sit >= 7.5m clear of BANDO_GATES[2] ({bando_outer_east_x})",
+            smokestack.min.x
+        );
+    }
+
+    #[test]
+    fn test_whoop_pvc_pipes_have_realistic_slim_cross_sections() {
+        let mut pvc_count = 0usize;
+        for (idx, s) in WHOOP_PVC_STRUCTURES.iter().enumerate() {
+            if s.color == StructureColor::PvcWhite {
+                pvc_count += 1;
+                let mut dims = [s.max.x - s.min.x, s.max.y - s.min.y, s.max.z - s.min.z];
+                dims.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                assert!(
+                    dims[0] >= 0.07 && dims[0] <= 0.14,
+                    "Whoop PVC pipe #{idx} {:?} thinnest axis {:.3}m outside realistic PVC range (0.07..=0.14m)",
+                    s,
+                    dims[0]
+                );
+                assert!(
+                    dims[1] <= 0.14,
+                    "Whoop PVC pipe #{idx} {:?} second cross-sectional axis {:.3}m exceeds 0.14m (not a slim pipe!)",
+                    s,
+                    dims[1]
+                );
+            }
+        }
+        assert!(pvc_count >= 35, "Expected >= 35 PvcWhite pipes, got {pvc_count}");
+    }
+
+    #[test]
+    fn test_playground_hollow_hoops_tire_swing_and_freestyle_portals() {
+        let contains_pt = |p: Vec3| -> Option<&'static Structure> {
+            PLAYGROUND_STRUCTURES
+                .iter()
+                .find(|s| point_inside_expanded(p, s, 0.0))
+        };
+
+        // 1. East Basketball Hoop interior center (27.48, 5.17, -15.0) is hollow with >= 0.60m 3D clearance
+        let hoop_center = Vec3::new(27.48, 5.17, -15.0);
+        for s in &PLAYGROUND_STRUCTURES {
+            assert!(
+                !point_inside_expanded(hoop_center, s, 0.60),
+                "Basketball hoop center {:?} obstructed by {:?}",
+                hoop_center,
+                s
+            );
+        }
+        // Surrounded on all 4 horizontal sides (+X, -X, -Z, +Z) by RedWhite rim bars
+        for probe in [
+            Vec3::new(28.29, 5.17, -15.0),
+            Vec3::new(26.67, 5.17, -15.0),
+            Vec3::new(27.48, 5.17, -15.81),
+            Vec3::new(27.48, 5.17, -14.19),
+        ] {
+            let hit = contains_pt(probe).unwrap_or_else(|| {
+                panic!("Expected basketball rim bar at probe {:?}, found empty space", probe)
+            });
+            assert_eq!(hit.color, StructureColor::RedWhite);
+        }
+
+        // 2. North Streetball Hoop interior center (-8.50, 5.17, 53.13) is also hollow and surrounded by 4 rim bars
+        let north_hoop = Vec3::new(-8.50, 5.17, 53.13);
+        for s in &PLAYGROUND_STRUCTURES {
+            assert!(
+                !point_inside_expanded(north_hoop, s, 0.60),
+                "North streetball hoop center {:?} obstructed by {:?}",
+                north_hoop,
+                s
+            );
+        }
+        for probe in [
+            Vec3::new(-8.50, 5.17, 53.94),
+            Vec3::new(-8.50, 5.17, 52.32),
+            Vec3::new(-9.31, 5.17, 53.13),
+            Vec3::new(-7.69, 5.17, 53.13),
+        ] {
+            let hit = contains_pt(probe).unwrap_or_else(|| {
+                panic!("Expected north basketball rim bar at probe {:?}, found empty space", probe)
+            });
+            assert_eq!(hit.color, StructureColor::RedWhite);
+        }
+
+        // 3. Hanging Tire-Swing center (-26.0, 2.40, 16.0) is hollow and surrounded on all 4 X/Y sides
+        let tire_center = Vec3::new(-26.0, 2.40, 16.0);
+        for s in &PLAYGROUND_STRUCTURES {
+            assert!(
+                !point_inside_expanded(tire_center, s, 0.65),
+                "Hanging tire-swing center {:?} obstructed by {:?}",
+                tire_center,
+                s
+            );
+        }
+        for probe in [
+            Vec3::new(-26.0, 3.29, 16.0),
+            Vec3::new(-26.0, 1.51, 16.0),
+            Vec3::new(-26.89, 2.40, 16.0),
+            Vec3::new(-25.11, 2.40, 16.0),
+        ] {
+            let hit = contains_pt(probe).unwrap_or_else(|| {
+                panic!("Expected tire-swing ring bar at probe {:?}, found empty space", probe)
+            });
+            assert_eq!(hit.color, StructureColor::PlasticBlue);
+        }
+
+        // 4. Rainbow Tunnel Slalom portals and Double-Deck Lookout Climbing Arch bays are open & flyable
+        for fly_pt in [
+            Vec3::new(11.40, 1.25, -2.0),
+            Vec3::new(11.40, 1.25, -5.5),
+            Vec3::new(11.40, 1.25, -9.0),
+            Vec3::new(-26.0, 1.25, 5.0),
+            Vec3::new(-26.0, 4.05, 5.0),
+        ] {
+            for s in &PLAYGROUND_STRUCTURES {
+                assert!(
+                    !point_inside_expanded(fly_pt, s, 0.90),
+                    "Playground freestyle gap point {:?} obstructed by {:?}",
+                    fly_pt,
+                    s
+                );
             }
         }
     }
