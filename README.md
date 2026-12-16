@@ -78,4 +78,4 @@ curl -fLO https://raw.githubusercontent.com/TacoDelPaco/stickzero/main/dist/stic
 # or from a PC:  ./deploy.sh pi@cardputerzero.local   |   ./deploy.sh adb
 ```
 
-The `.deb` installs udev rules for non-root `hidraw` and `evdev` access, and sets BlueZ to a 7.5 ms BLE connection interval. For an ELRS BLE Joystick, use 50 Hz, 8 ch and telemetry off.
+The `.deb` installs udev rules for non-root `hidraw` and `evdev` access, and sets BlueZ to a 7.5 ms BLE connection interval. For an ELRS BLE Joystick, set `Packet Rate` to `50Hz` (`Wide`/`Hybrid`) or `100Hz Full` (`8ch`), then select `BLE Joystick`.

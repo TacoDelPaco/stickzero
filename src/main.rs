@@ -5,6 +5,7 @@
 
 mod audio;
 mod bots;
+mod bt;
 mod config;
 mod display;
 mod drm;
@@ -27,6 +28,7 @@ mod wifi;
 
 use audio::AudioEngine;
 use bots::BotSwarm;
+use bt::{BtScanUi, BtScanner};
 use config::{
     next_race_laps, prev_race_laps, AuxBinding, BatteryPack, CameraProfile, Config, FlightMode,
     FovPreset, HdmiOutputMode, HdmiResolution, RateAxisTab, RateField, RenderStyle, StickOverlay,
@@ -556,6 +558,8 @@ fn main() {
     let mut input = InputManager::new();
     // Restores Wi-Fi left paused by a killed previous session; sysfs-only, never blocks.
     let mut wifi = WifiManager::new();
+    let mut bt_scan = BtScanner::new();
+    let mut bt_evdev_poll = Instant::now();
     // Pre-allocates the 5-min Blackbox replay ring buffer once (~1.15 MB); zero allocs in flight.
     let mut dvr = DvrRecorder::new();
     let mut dvr_entries: Vec<ReplayEntry> = dvr.list_entries(false);
@@ -644,6 +648,10 @@ fn main() {
             wifi.refresh_cached();
         }
         renderer.set_wifi_ui(wifi.ui());
+        if screen != AppScreen::Controller && bt_scan.is_active() {
+            bt_scan.stop_and_close();
+            renderer.set_bt_scan_ui(BtScanUi::default());
+        }
         renderer.set_dvr_status(screen == AppScreen::Flying && dvr.is_recording(), dvr_entries.len());
 
         // Poll background DVR video export job (if active)
@@ -1547,7 +1555,38 @@ fn main() {
                     ctrl_debug = false;
                 }
 
-                if input.calib.is_some() {
+                if bt_scan.is_active() {
+                    if bt_evdev_poll.elapsed() >= Duration::from_millis(300) {
+                        bt_evdev_poll = Instant::now();
+                        input.scan_devices();
+                    }
+                    if input.has_controller() {
+                        bt_scan.stop_and_close();
+                        ctrl_note = Some(("Controller connected!", Instant::now()));
+                    } else if act.back {
+                        bt_scan.stop_and_close();
+                        ctrl_note = Some(("Scan stopped", Instant::now()));
+                    } else {
+                        let snap = bt_scan.ui();
+                        if act.up || act.tab_prev {
+                            bt_scan.move_selection(-1);
+                        }
+                        if act.down || act.tab_next {
+                            bt_scan.move_selection(1);
+                        }
+                        if act.select {
+                            if !snap.devices.is_empty() && !snap.connecting {
+                                bt_scan.connect_selected();
+                            } else if snap.devices.is_empty() && !snap.scanning && !snap.connecting {
+                                bt_scan.start_scan();
+                                bt_evdev_poll = Instant::now();
+                            }
+                        } else if (act.left || act.right) && !snap.scanning && !snap.connecting {
+                            bt_scan.start_scan();
+                            bt_evdev_poll = Instant::now();
+                        }
+                    }
+                } else if input.calib.is_some() {
                     if act.back {
                         input.calib = None;
                         ctrl_note = Some(("Calibration canceled", Instant::now()));
@@ -1646,11 +1685,13 @@ fn main() {
                             }
                             ControllerAction::ScanDevices => {
                                 input.scan_devices();
-                                ctrl_note = if input.has_controller() {
-                                    Some(("Controller detected!", Instant::now()))
+                                if input.has_controller() {
+                                    ctrl_note = Some(("Controller detected!", Instant::now()));
                                 } else {
-                                    Some(("Scan done: no USB/BT", Instant::now()))
-                                };
+                                    bt_scan.start_scan();
+                                    bt_evdev_poll = Instant::now();
+                                    ctrl_note = None;
+                                }
                             }
                             ControllerAction::Back => {
                                 cfg.save();
@@ -1670,6 +1711,7 @@ fn main() {
                 if active_note.is_none() {
                     ctrl_note = None;
                 }
+                renderer.set_bt_scan_ui(bt_scan.ui());
                 renderer.render_controller_screen(
                     &cfg,
                     &input,
@@ -1712,6 +1754,7 @@ fn main() {
     }
 
     // Hold-Esc exit, SIGINT and SIGTERM all land here: save any unsaved DVR run & restore Wi-Fi.
+    bt_scan.stop_and_close();
     dvr.flush_if_needed();
     wifi.restore_sync_on_exit();
     cfg.save();

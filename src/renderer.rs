@@ -2,8 +2,9 @@
 //! per-pixel 16-bit perspective-correct Z-buffer, solid 3D racing gates,
 //! authentic Betaflight OSD + post-flight statistics, and CardputerZero 1.9" menus.
 
-use crate::config::{CameraProfile, VtxPower};
 use crate::bots::{BotDrone, BotSwarm};
+use crate::bt::{BtDeviceState, BtScanUi};
+use crate::config::{CameraProfile, VtxPower};
 use crate::config::{
     race_laps_label, AuxBinding, AxisRates, BatteryPack, Config, DisplayOutput, FovPreset,
     GameMode, HdmiLcdBacklight, QuadClass, RateAxisTab, RateField, StickOverlay, UiTheme,
@@ -678,6 +679,8 @@ pub struct Renderer {
     trail_len: usize,
     /// Latest Wi-Fi radio snapshot for Controller / Settings -> System menus.
     wifi_ui: WifiUi,
+    /// Latest Bluetooth scan panel snapshot for the Controller screen.
+    bt_scan_ui: BtScanUi,
     /// True while background Blackbox DVR is recording the active flight (for OSD REC dot).
     dvr_rec_active: bool,
     /// Number of saved `.szr` replay clips shown on the Main Menu DVR briefing card.
@@ -721,6 +724,7 @@ impl Renderer {
             trail_head: 0,
             trail_len: 0,
             wifi_ui: WifiUi::default(),
+            bt_scan_ui: BtScanUi::default(),
             dvr_rec_active: false,
             dvr_clip_count: 0,
             analog_noise: 0.0,
@@ -738,6 +742,11 @@ impl Renderer {
     /// Updates the Wi-Fi radio snapshot shown in menus (cheap copy, no allocation).
     pub fn set_wifi_ui(&mut self, wifi: WifiUi) {
         self.wifi_ui = wifi;
+    }
+
+    /// Updates the live Bluetooth scanner snapshot shown on the Controller screen.
+    pub fn set_bt_scan_ui(&mut self, bt: BtScanUi) {
+        self.bt_scan_ui = bt;
     }
 
     /// Updates background DVR indicator & saved clip count (zero allocation).
@@ -6150,16 +6159,16 @@ impl Renderer {
         self.ui_draw_text(
             card_x + 6,
             card_y + 3,
-            "RADIO: SYS -> ExpressLRS (use SIM model)",
+            "RADIO: SYS -> Tools -> ExpressLRS",
             bt_cyan,
             1,
             false,
         );
 
         let rows: [(&str, &str, u16); 4] = [
-            ("Packet Rate", "50Hz (zero CM0 lag; 100Hz OK)", ui.ok),
-            ("Switch Mode", "8ch (Full 16-bit even @ 50Hz)", ui.val),
-            ("Telem Ratio", "Off (no RF link over BLE)", ui.val),
+            ("Packet Rate", "50Hz or 100Hz Full (no 250+Hz)", ui.ok),
+            ("Switch Mode", "Wide/Hybrid @50 | 8ch @100HzF", ui.val),
+            ("BLE Joystick", "Scroll down -> Enter to start", ui.val),
             ("Cardputer", if cfg.bt_wifi_autopause { "Auto Wi-Fi OFF in flight (ON)" } else { "Wi-Fi OFF (shared 2.4GHz chip)" }, ui.tag),
         ];
         for (i, &(k, v, vcol)) in rows.iter().enumerate() {
@@ -6168,7 +6177,7 @@ impl Renderer {
                 self.ui_fill_rect(card_x + 2, ry - 1, card_w - 4, 10, blend_rgb565(ui.header_bg, ui.ok, 1));
             }
             self.ui_draw_text(card_x + 6, ry, k, ui.label, 1, false);
-            self.ui_draw_text(card_x + 82, ry, v, vcol, 1, false);
+            self.ui_draw_text(card_x + 84, ry, v, vcol, 1, false);
         }
 
         // Honest CM0 BLE hardware floor & USB-C zero-lag option
@@ -7001,7 +7010,7 @@ impl Renderer {
         let is_bt = input.is_bluetooth_controller();
         let actions = controller_actions(ctrl_src, multi_dev, is_bt);
         let sel = selected.min(actions.len().saturating_sub(1));
-        let wizard_active = input.calib.is_some() || input.aux_wiz.is_some();
+        let wizard_active = input.calib.is_some() || input.aux_wiz.is_some() || self.bt_scan_ui.active;
 
         // --- Left Action Rail ---
         let nav_x = 6;
@@ -7179,6 +7188,147 @@ impl Renderer {
             }
             self.ui_draw_text(cx + 7, cy + 106, "Flip radio switch or button", ui.title, 1, false);
             self.ui_draw_text(cx + 7, cy + 117, "[Ent] Skip | [Esc] Cancel", ui.muted, 1, false);
+        } else if self.bt_scan_ui.active {
+            let bt = self.bt_scan_ui.clone();
+            let bt_cyan = rgb565(90, 205, 255);
+            self.ui_draw_text(cx + 6, cy + 5, "BT / USB SCANNER", bt_cyan, 1, false);
+            let (tag_txt, tag_col) = if bt.connecting {
+                ("LINK...".to_string(), ui.warn)
+            } else if bt.scanning {
+                (format!("SCAN {}s", bt.remaining_secs), bt_cyan)
+            } else if !bt.devices.is_empty() {
+                (format!("{} FOUND", bt.devices.len()), ui.ok)
+            } else {
+                ("DONE".to_string(), ui.muted)
+            };
+            self.ui_draw_text(
+                cx + cw - (tag_txt.len() as i32) * 6 - 6,
+                cy + 5,
+                &tag_txt,
+                tag_col,
+                1,
+                false,
+            );
+
+            // Live scan / connecting progress bar
+            let bar_x = cx + 6;
+            let bar_y = cy + 20;
+            let bar_w = cw - 12;
+            self.ui_fill_rect(bar_x, bar_y, bar_w, 4, ui.header_bg);
+            self.ui_draw_rect(bar_x, bar_y, bar_w, 4, ui.muted);
+            let inner_w = bar_w - 2;
+            if bt.connecting {
+                let seg_w = (inner_w / 3).max(16);
+                let sweep = ((menu_time * 1.4) % 1.0) * (inner_w - seg_w) as f32;
+                self.ui_fill_rect(bar_x + 1 + sweep as i32, bar_y + 1, seg_w, 2, ui.warn);
+            } else if bt.scanning {
+                let fill_w = ((bt.progress.clamp(0.0, 1.0) * inner_w as f32) as i32).max(4);
+                self.ui_fill_rect(bar_x + 1, bar_y + 1, fill_w.min(inner_w), 2, bt_cyan);
+            } else {
+                let col = if bt.devices.is_empty() { ui.muted } else { ui.ok };
+                self.ui_fill_rect(bar_x + 1, bar_y + 1, inner_w, 2, col);
+            }
+
+            if bt.devices.is_empty() {
+                if bt.scanning {
+                    let dots = match ((menu_time * 3.0) as u32) % 4 {
+                        0 => "Searching BT & USB",
+                        1 => "Searching BT & USB.",
+                        2 => "Searching BT & USB..",
+                        _ => "Searching BT & USB...",
+                    };
+                    self.ui_draw_text(cx + 12, cy + 40, dots, ui.title, 1, false);
+                    self.ui_draw_text(cx + 12, cy + 56, "Start ELRS BLE Joystick", ui.muted, 1, false);
+                    self.ui_draw_text(cx + 12, cy + 68, "or turn on BT gamepad.", ui.muted, 1, false);
+                    self.ui_draw_text(cx + 12, cy + 82, "USB-C also auto-detects.", ui.tag, 1, false);
+                } else if !bt.bt_available {
+                    self.ui_draw_text(cx + 12, cy + 44, "bluetoothctl unavailable", ui.warn, 1, false);
+                    self.ui_draw_text(cx + 12, cy + 58, "Plug USB-C or pair in OS", ui.muted, 1, false);
+                } else {
+                    self.ui_draw_text(cx + 12, cy + 44, "No BT/USB devices found", ui.warn, 1, false);
+                    self.ui_draw_text(cx + 12, cy + 58, "Enable radio BLE Joystick", ui.muted, 1, false);
+                    self.ui_draw_text(cx + 12, cy + 74, "Press [Ent] to scan again", ui.sel_label, 1, false);
+                }
+            } else {
+                const VIS_ROWS: usize = 4;
+                let total = bt.devices.len();
+                let sel_dev = bt.selected.min(total - 1);
+                let start = if total > VIS_ROWS && sel_dev >= VIS_ROWS {
+                    (sel_dev + 1 - VIS_ROWS).min(total - VIS_ROWS)
+                } else {
+                    0
+                };
+                let visible = total.min(VIS_ROWS);
+                let has_scroll = total > VIS_ROWS;
+                let row_w = if has_scroll { cw - 18 } else { cw - 12 };
+                let list_y = cy + 28;
+                let row_step = 18;
+                let row_h = 16;
+
+                for (slot, idx) in (start..start + visible).enumerate() {
+                    let dev = &bt.devices[idx];
+                    let ry = list_y + (slot as i32) * row_step;
+                    let is_sel = idx == sel_dev;
+                    let bg = if is_sel { ui.sel_bg } else { ui.header_bg };
+                    let bd = if is_sel { ui.sel_border } else { blend_rgb565(ui.bg, ui.muted, 4) };
+                    self.ui_fill_rect(cx + 6, ry, row_w, row_h, bg);
+                    self.ui_draw_rect(cx + 6, ry, row_w, row_h, bd);
+                    if is_sel {
+                        self.ui_fill_rect(cx + 6, ry, 3, row_h, bt_cyan);
+                    }
+
+                    let badge = dev.state.badge();
+                    let bcol = match dev.state {
+                        BtDeviceState::ConnectedWaitingHid => ui.ok,
+                        BtDeviceState::Connecting => ui.warn,
+                        BtDeviceState::Paired => bt_cyan,
+                        BtDeviceState::Discovered => if is_sel { ui.sel_val } else { ui.tag },
+                    };
+                    let bx = cx + 6 + row_w - (badge.len() as i32) * 6 - 4;
+                    let max_chars = ((bx - (cx + 12)) / 6).max(6) as usize;
+                    let trimmed_name: String = dev.name.chars().take(max_chars).collect();
+                    let ncol = if is_sel {
+                        ui.sel_label
+                    } else if dev.is_controller {
+                        ui.title
+                    } else {
+                        ui.label
+                    };
+                    self.ui_draw_text(cx + 12, ry + 4, &trimmed_name, ncol, 1, false);
+                    self.ui_draw_text(bx, ry + 4, badge, bcol, 1, false);
+                }
+
+                if has_scroll {
+                    let sb_x = cx + cw - 8;
+                    let sb_h = (VIS_ROWS as i32) * row_step - 2;
+                    self.ui_fill_rect(sb_x, list_y, 2, sb_h, ui.header_bg);
+                    let thumb_h = ((sb_h * VIS_ROWS as i32) / total as i32).max(12);
+                    let thumb_y = list_y
+                        + ((sb_h - thumb_h) * start as i32) / (total - VIS_ROWS).max(1) as i32;
+                    self.ui_fill_rect(sb_x, thumb_y, 2, thumb_h, bt_cyan);
+                }
+            }
+
+            self.ui_draw_hline(cx + 6, cx + cw - 7, cy + 101, ui.muted);
+            let st_trim: String = bt.status.chars().take(30).collect();
+            let st_col = if bt.connecting {
+                ui.warn
+            } else if bt.devices.iter().any(|d| d.state == BtDeviceState::ConnectedWaitingHid) {
+                ui.ok
+            } else {
+                bt_cyan
+            };
+            self.ui_draw_text(cx + 6, cy + 105, &st_trim, st_col, 1, false);
+            let hint = if bt.connecting {
+                "Waiting for BlueZ & HID..."
+            } else if !bt.devices.is_empty() {
+                "[Ent] Link | [C] Rescan"
+            } else if bt.scanning {
+                "Scanning... [Esc] Stop"
+            } else {
+                "[Ent] Rescan | [Esc] Close"
+            };
+            self.ui_draw_text(cx + 6, cy + 116, hint, ui.muted, 1, false);
         } else {
             match ctrl_src {
                 FlightControlSource::Controller if raw_debug => {
@@ -7375,7 +7525,13 @@ impl Renderer {
             }
         }
 
-        let footer = if wizard_active {
+        let footer = if self.bt_scan_ui.active {
+            if !self.bt_scan_ui.devices.is_empty() {
+                "[F/X] Pick | [Ent] Link | [Esc] Stop"
+            } else {
+                "[Ent] Rescan | [Esc] Stop Scan"
+            }
+        } else if wizard_active {
             "Follow prompt above | [Esc] Cancel Wizard"
         } else {
             "[Tab] Next | [Ent] Select | [Esc] Back"
@@ -7803,6 +7959,65 @@ mod tests {
                 }
                 r.render_bt_briefing(&cfg, &demo_bt, false, Some("720p"), 0.5);
                 r.render_bt_briefing(&cfg, &demo_bt, true, None, 0.5);
+                for bt_ui in [
+                    BtScanUi {
+                        active: true,
+                        scanning: true,
+                        connecting: false,
+                        remaining_secs: 6,
+                        progress: 0.25,
+                        devices: Vec::new(),
+                        selected: 0,
+                        status: "Scanning BT & USB...".to_string(),
+                        bt_available: true,
+                    },
+                    BtScanUi {
+                        active: true,
+                        scanning: false,
+                        connecting: true,
+                        remaining_secs: 0,
+                        progress: 1.0,
+                        devices: vec![
+                            crate::bt::BtDevice {
+                                mac: "AA:BB:CC:DD:EE:01".into(),
+                                name: "ELRS Joystick".into(),
+                                state: BtDeviceState::ConnectedWaitingHid,
+                                is_controller: true,
+                            },
+                            crate::bt::BtDevice {
+                                mac: "AA:BB:CC:DD:EE:02".into(),
+                                name: "ExpressLRS Joystick".into(),
+                                state: BtDeviceState::Connecting,
+                                is_controller: true,
+                            },
+                            crate::bt::BtDevice {
+                                mac: "AA:BB:CC:DD:EE:03".into(),
+                                name: "Xbox Wireless Controller".into(),
+                                state: BtDeviceState::Paired,
+                                is_controller: true,
+                            },
+                            crate::bt::BtDevice {
+                                mac: "AA:BB:CC:DD:EE:04".into(),
+                                name: "8BitDo Pro 2".into(),
+                                state: BtDeviceState::Discovered,
+                                is_controller: true,
+                            },
+                            crate::bt::BtDevice {
+                                mac: "AA:BB:CC:DD:EE:05".into(),
+                                name: "Desk Speaker".into(),
+                                state: BtDeviceState::Discovered,
+                                is_controller: false,
+                            },
+                        ],
+                        selected: 4,
+                        status: "Linking ExpressLRS Joystick...".to_string(),
+                        bt_available: true,
+                    },
+                ] {
+                    r.set_bt_scan_ui(bt_ui);
+                    r.render_controller_screen(&cfg, &input, 0, false, None, 0.5);
+                }
+                r.set_bt_scan_ui(BtScanUi::default());
             }
             assert!(r.fb.iter().any(|&px| px != r.fb[0]));
         }
