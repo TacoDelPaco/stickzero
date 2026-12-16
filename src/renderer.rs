@@ -25,9 +25,9 @@ use crate::wifi::WifiUi;
 
 const UI_W: i32 = SCREEN_W as i32;
 const UI_H: i32 = SCREEN_H as i32;
-const NEAR_Z: f32 = 0.06;
-/// Scale factor mapping 1/z (0 ..= 16.67) into u16 Z-buffer (0 ..= 65000). Larger = closer.
-const IZ_SCALE: f32 = 3900.0;
+const NEAR_Z: f32 = 0.025;
+/// Scale factor mapping 1/z (0 ..= 40.0) into u16 Z-buffer (0 ..= 65000). Larger = closer.
+const IZ_SCALE: f32 = 1625.0;
 const STICK_TRAIL_LEN: usize = 18;
 
 #[inline(always)]
@@ -1099,7 +1099,7 @@ impl Renderer {
                 let idx = (y0 as usize) * stride + (x0 as usize);
                 // Proportional ~0.5% depth tolerance (at least 2 u16 units, max 6) beats own-face quantization
                 // while rejecting any back wall behind the foreground surface!
-                let bias = (iz * 0.005).clamp(2.0, 6.0);
+                let bias = (iz * 0.005).clamp(1.0, 6.0);
                 let z_test = ((iz + bias) as i32).clamp(1, 65535) as u16;
                 if z_test >= self.zbuf[idx] {
                     if write_z {
@@ -1189,17 +1189,29 @@ impl Renderer {
 
             let dx = xb - xa;
             let diz_dx = if dx > 1e-4 { (izb - iza) / dx } else { 0.0 };
-            let mut iz = iza + diz_dx * (x_start as f32 - xa);
-            let row = (y as usize) * stride;
+            let span = (x_end - x_start) as usize;
+            let iz0 = (iza + diz_dx * (x_start as f32 - xa)).clamp(1.0, 65000.0);
+            let iz1 = (iz0 + diz_dx * span as f32).clamp(1.0, 65000.0);
+            let mut iz_fp = (iz0 * 32768.0) as i32;
+            let diz_fp = if span > 0 {
+                (((iz1 - iz0) * 32768.0) / span as f32) as i32
+            } else {
+                0
+            };
 
-            for x in x_start..=x_end {
-                let idx = row + (x as usize);
-                let zu = (iz as i32).clamp(1, 65535) as u16;
-                if zu > self.zbuf[idx] {
-                    self.zbuf[idx] = zu;
-                    self.fb[idx] = color;
+            let row = (y as usize) * stride;
+            let xs = row + (x_start as usize);
+            let xe = row + (x_end as usize);
+            let z_slice = &mut self.zbuf[xs..=xe];
+            let f_slice = &mut self.fb[xs..=xe];
+
+            for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                let zu = (iz_fp >> 15) as u16;
+                if zu > *zb {
+                    *zb = zu;
+                    *fb = color;
                 }
-                iz += diz_dx;
+                iz_fp += diz_fp;
             }
         }
     }
@@ -1260,7 +1272,7 @@ impl Renderer {
     }
 
     /// Z-buffered triangle rasterizer with comic pen hatching (`hatch_mode`: 1 = single `/`, 2 = cross `/` + `\`).
-    /// Strokes automatically drop out past ~63m (`zu < 165`) so distant geometry stays clean and shimmer-free.
+    /// Strokes automatically drop out past ~41m so distant geometry stays clean and shimmer-free.
     fn fill_tri_z_hatched(
         &mut self,
         v0: ScreenVert,
@@ -1270,6 +1282,7 @@ impl Renderer {
         hatch_color: u16,
         hatch_mode: u8,
     ) {
+        const HATCH_MIN_Z: u16 = (IZ_SCALE / 41.0) as u16;
         if hatch_mode == 0 {
             self.fill_tri_z(v0, v1, v2, color);
             return;
@@ -1335,30 +1348,55 @@ impl Renderer {
 
             let dx = xb - xa;
             let diz_dx = if dx > 1e-4 { (izb - iza) / dx } else { 0.0 };
-            let mut iz = iza + diz_dx * (x_start as f32 - xa);
-            let row = (y as usize) * stride;
+            let span = (x_end - x_start) as usize;
+            let iz0 = (iza + diz_dx * (x_start as f32 - xa)).clamp(1.0, 65000.0);
+            let iz1 = (iz0 + diz_dx * span as f32).clamp(1.0, 65000.0);
+            let mut iz_fp = (iz0 * 32768.0) as i32;
+            let diz_fp = if span > 0 {
+                (((iz1 - iz0) * 32768.0) / span as f32) as i32
+            } else {
+                0
+            };
 
-            if cross {
-                for x in x_start..=x_end {
-                    let idx = row + (x as usize);
-                    let zu = (iz as i32).clamp(1, 65535) as u16;
-                    if zu > self.zbuf[idx] {
-                        self.zbuf[idx] = zu;
-                        let is_stroke = zu >= 95 && (((x + y) & 3) == 0 || ((x - y) & 3) == 0);
-                        self.fb[idx] = if is_stroke { hatch_color } else { color };
+            let row = (y as usize) * stride;
+            let xs = row + (x_start as usize);
+            let xe = row + (x_end as usize);
+            let z_slice = &mut self.zbuf[xs..=xe];
+            let f_slice = &mut self.fb[xs..=xe];
+
+            if iz0 < HATCH_MIN_Z as f32 && iz1 < HATCH_MIN_Z as f32 {
+                // Entire span is beyond hatch distance: fast flat Z-fill path
+                for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                    let zu = (iz_fp >> 15) as u16;
+                    if zu > *zb {
+                        *zb = zu;
+                        *fb = color;
                     }
-                    iz += diz_dx;
+                    iz_fp += diz_fp;
+                }
+            } else if cross {
+                let mut x = x_start;
+                for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                    let zu = (iz_fp >> 15) as u16;
+                    if zu > *zb {
+                        *zb = zu;
+                        let is_stroke = zu >= HATCH_MIN_Z && (((x + y) & 3) == 0 || ((x - y) & 3) == 0);
+                        *fb = if is_stroke { hatch_color } else { color };
+                    }
+                    iz_fp += diz_fp;
+                    x += 1;
                 }
             } else {
-                for x in x_start..=x_end {
-                    let idx = row + (x as usize);
-                    let zu = (iz as i32).clamp(1, 65535) as u16;
-                    if zu > self.zbuf[idx] {
-                        self.zbuf[idx] = zu;
-                        let is_stroke = zu >= 95 && ((x + y) & 3) == 0;
-                        self.fb[idx] = if is_stroke { hatch_color } else { color };
+                let mut x = x_start;
+                for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                    let zu = (iz_fp >> 15) as u16;
+                    if zu > *zb {
+                        *zb = zu;
+                        let is_stroke = zu >= HATCH_MIN_Z && ((x + y) & 3) == 0;
+                        *fb = if is_stroke { hatch_color } else { color };
                     }
-                    iz += diz_dx;
+                    iz_fp += diz_fp;
+                    x += 1;
                 }
             }
         }
@@ -2347,90 +2385,89 @@ impl Renderer {
         let zbuf = &self.zbuf;
         let fb = &mut self.fb;
 
-        // Horizontal depth discontinuities
+        // Combined single-pass horizontal + vertical depth discontinuities (reads z0 once per pixel)
         for y in 0..h {
             let row = y * w;
-            for x in 0..(w - 1) {
-                let i = row + x;
-                let z0 = zbuf[i];
-                let z1 = zbuf[i + 1];
-                if (z0 | z1) == 0 {
-                    continue;
-                }
-                if z0 > z1 {
-                    let diff = z0 - z1;
-                    let thr = (z0 >> 2).max(min_thr);
-                    if z1 == 0 || diff > thr {
-                        fb[i + 1] = ink_col;
-                        if extra_px > 0 && z0 >= near_z {
-                            for k in 1..=extra_px {
-                                let nx = x + 1 + k;
-                                if nx < w && zbuf[row + nx] <= z1 {
-                                    fb[row + nx] = ink_col;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                } else if z1 > z0 {
-                    let diff = z1 - z0;
-                    let thr = (z1 >> 2).max(min_thr);
-                    if z0 == 0 || diff > thr {
-                        fb[i] = ink_col;
-                        if extra_px > 0 && z1 >= near_z {
-                            for k in 1..=extra_px {
-                                if x >= k && zbuf[i - k] <= z0 {
-                                    fb[i - k] = ink_col;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Vertical depth discontinuities
-        for y in 0..(h - 1) {
-            let row = y * w;
+            let has_next_row = y + 1 < h;
             let next_row = row + w;
+            let z_cur = &zbuf[row..row + w];
             for x in 0..w {
-                let i0 = row + x;
-                let i1 = next_row + x;
-                let z0 = zbuf[i0];
-                let z1 = zbuf[i1];
-                if (z0 | z1) == 0 {
-                    continue;
-                }
-                if z0 > z1 {
-                    let diff = z0 - z1;
-                    let thr = (z0 >> 2).max(min_thr);
-                    if z1 == 0 || diff > thr {
-                        fb[i1] = ink_col;
-                        if extra_px > 0 && z0 >= near_z {
-                            for k in 1..=extra_px {
-                                let ny = y + 1 + k;
-                                if ny < h && zbuf[ny * w + x] <= z1 {
-                                    fb[ny * w + x] = ink_col;
-                                } else {
-                                    break;
+                let z0 = z_cur[x];
+                let i = row + x;
+
+                // Horizontal neighbor (x, x+1)
+                if x + 1 < w {
+                    let z1 = z_cur[x + 1];
+                    if (z0 | z1) != 0 {
+                        if z0 > z1 {
+                            let diff = z0 - z1;
+                            let thr = (z0 >> 2).max(min_thr);
+                            if z1 == 0 || diff > thr {
+                                fb[i + 1] = ink_col;
+                                if extra_px > 0 && z0 >= near_z {
+                                    for k in 1..=extra_px {
+                                        let nx = x + 1 + k;
+                                        if nx < w && z_cur[nx] <= z1 {
+                                            fb[row + nx] = ink_col;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if z1 > z0 {
+                            let diff = z1 - z0;
+                            let thr = (z1 >> 2).max(min_thr);
+                            if z0 == 0 || diff > thr {
+                                fb[i] = ink_col;
+                                if extra_px > 0 && z1 >= near_z {
+                                    for k in 1..=extra_px {
+                                        if x >= k && z_cur[x - k] <= z0 {
+                                            fb[i - k] = ink_col;
+                                        } else {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                } else if z1 > z0 {
-                    let diff = z1 - z0;
-                    let thr = (z1 >> 2).max(min_thr);
-                    if z0 == 0 || diff > thr {
-                        fb[i0] = ink_col;
-                        if extra_px > 0 && z1 >= near_z {
-                            for k in 1..=extra_px {
-                                if y >= k && zbuf[(y - k) * w + x] <= z0 {
-                                    fb[(y - k) * w + x] = ink_col;
-                                } else {
-                                    break;
+                }
+
+                // Vertical neighbor (y, y+1)
+                if has_next_row {
+                    let i1 = next_row + x;
+                    let z1 = zbuf[i1];
+                    if (z0 | z1) != 0 {
+                        if z0 > z1 {
+                            let diff = z0 - z1;
+                            let thr = (z0 >> 2).max(min_thr);
+                            if z1 == 0 || diff > thr {
+                                fb[i1] = ink_col;
+                                if extra_px > 0 && z0 >= near_z {
+                                    for k in 1..=extra_px {
+                                        let ny = y + 1 + k;
+                                        if ny < h && zbuf[ny * w + x] <= z1 {
+                                            fb[ny * w + x] = ink_col;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if z1 > z0 {
+                            let diff = z1 - z0;
+                            let thr = (z1 >> 2).max(min_thr);
+                            if z0 == 0 || diff > thr {
+                                fb[i] = ink_col;
+                                if extra_px > 0 && z1 >= near_z {
+                                    for k in 1..=extra_px {
+                                        if y >= k && zbuf[(y - k) * w + x] <= z0 {
+                                            fb[(y - k) * w + x] = ink_col;
+                                        } else {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2664,7 +2701,45 @@ impl Renderer {
             true
         };
 
-        // Pass 3A: Rasterize all visible structure faces into framebuffer + Z-buffer
+        // Collect frustum-visible structures once into a zero-alloc stack buffer and sort
+        // front-to-back by nearest AABB distance so close objects write high Z values first,
+        // rejecting background overdraw when flying right next to walls/crates/buildings.
+        let mut vis_structs = [(0.0f32, 0usize); 256];
+        let mut vis_count = 0usize;
+        for (idx, s) in track.structures.iter().enumerate() {
+            if !struct_in_frustum(s) {
+                continue;
+            }
+            let dx = if cam_pos.x < s.min.x {
+                s.min.x - cam_pos.x
+            } else if cam_pos.x > s.max.x {
+                cam_pos.x - s.max.x
+            } else {
+                0.0
+            };
+            let dy = if cam_pos.y < s.min.y {
+                s.min.y - cam_pos.y
+            } else if cam_pos.y > s.max.y {
+                cam_pos.y - s.max.y
+            } else {
+                0.0
+            };
+            let dz = if cam_pos.z < s.min.z {
+                s.min.z - cam_pos.z
+            } else if cam_pos.z > s.max.z {
+                cam_pos.z - s.max.z
+            } else {
+                0.0
+            };
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if vis_count < vis_structs.len() {
+                vis_structs[vis_count] = (dist_sq, idx);
+                vis_count += 1;
+            }
+        }
+        vis_structs[..vis_count].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Pass 3A: Rasterize all visible structure faces front-to-back into framebuffer + Z-buffer
         if cel_on {
             // Directional 3-band toon shading using the theme's sun/moon light vector:
             //   band 2 = sunlit (clean), band 1 = mid-shade (single hatch), band 0 = deep shadow (cross hatch)
@@ -2683,10 +2758,8 @@ impl Renderer {
             let b_neg_x = side_band(-sun.x);
             let b_pos_x = side_band(sun.x);
 
-            for s in track.structures {
-                if !struct_in_frustum(s) {
-                    continue;
-                }
+            for &(_, idx) in &vis_structs[..vis_count] {
+                let s = &track.structures[idx];
                 let (c_top, c_lit, c_mid, c_shd) = cel_struct_ramp(s.color, cfg.theme);
                 let pick = |band: u8| -> (u16, u16, u8) {
                     let col = match band {
@@ -2751,10 +2824,8 @@ impl Renderer {
                 }
             }
         } else {
-            for s in track.structures {
-                if !struct_in_frustum(s) {
-                    continue;
-                }
+            for &(_, idx) in &vis_structs[..vis_count] {
+                let s = &track.structures[idx];
                 let (c_top, c_side_a, c_side_b, _) = struct_colors(s.color, pal.wireframe);
                 let (x0, y0, z0) = (s.min.x, s.min.y, s.min.z);
                 let (x1, y1, z1) = (s.max.x, s.max.y, s.max.z);
@@ -2798,10 +2869,8 @@ impl Renderer {
         }
 
         // Pass 3B: Draw all visible structure edges strictly occluded against the completed Z-buffer
-        for s in track.structures {
-            if !struct_in_frustum(s) {
-                continue;
-            }
+        for &(_, idx) in &vis_structs[..vis_count] {
+            let s = &track.structures[idx];
             let c_edge = if comic_ink {
                 cp.ink
             } else if cel_on {
@@ -3511,6 +3580,9 @@ impl Renderer {
         }
         let half_w = (sw as i32 / 2).max(1);
         let half_h = (sh as i32 / 2).max(1);
+        // 16.16 fixed-point step for normalized x in [-256, +256], avoiding per-pixel integer division
+        let nx_step_fp: i32 = (256 << 16) / half_w;
+        let nx_start_fp: i32 = -half_w * nx_step_fp;
 
         match profile {
             CameraProfile::C03 => {
@@ -3519,67 +3591,98 @@ impl Renderer {
                     let row = y * sw;
                     let ny = ((y as i32 - half_h) * 256) / half_h;
                     let ny2 = ny * ny;
-                    for x in 0..sw {
-                        let c = self.fb[row + x];
-                        let mut r = (c >> 11) & 31;
-                        let mut g = (c >> 5) & 63;
-                        let mut b = c & 31;
+                    let row_fb = &mut self.fb[row..row + sw];
+                    let mut nx_fp = nx_start_fp;
+                    if ny2 > 22_000 {
+                        for px in row_fb.iter_mut() {
+                            let c = *px;
+                            let mut r = (c >> 11) & 31;
+                            let mut g = (c >> 5) & 63;
+                            let mut b = c & 31;
 
-                        if r >= 7 {
-                            r = (r + 2).min(31);
-                        } else if r >= 2 {
-                            r += 1;
-                        }
-                        if g >= 14 {
-                            g = (g + 1).min(63);
-                        }
-                        if b > 0 && (r + b) < 14 {
-                            b -= 1;
-                        }
-                        let mut out = (r << 11) | (g << 5) | b;
+                            if r >= 7 {
+                                r = (r + 2).min(31);
+                            } else if r >= 2 {
+                                r += 1;
+                            }
+                            if g >= 14 {
+                                g = (g + 1).min(63);
+                            }
+                            if b > 0 && (r + b) < 14 {
+                                b -= 1;
+                            }
+                            let mut out = (r << 11) | (g << 5) | b;
 
-                        if ny2 > 22_000 {
-                            let nx = ((x as i32 - half_w) * 256) / half_w;
+                            let nx = nx_fp >> 16;
+                            nx_fp += nx_step_fp;
                             let r2 = nx * nx + ny2;
                             if r2 > 106_000 {
                                 out = ((out >> 1) & 0x7BEF) + ((out >> 3) & 0x18E3);
                             } else if r2 > 76_000 {
                                 out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
                             }
-                        } else {
-                            let nx = ((x as i32 - half_w) * 256) / half_w;
-                            let r2 = nx * nx + ny2;
-                            if r2 > 76_000 {
+                            *px = out;
+                        }
+                    } else {
+                        for px in row_fb.iter_mut() {
+                            let c = *px;
+                            let mut r = (c >> 11) & 31;
+                            let mut g = (c >> 5) & 63;
+                            let mut b = c & 31;
+
+                            if r >= 7 {
+                                r = (r + 2).min(31);
+                            } else if r >= 2 {
+                                r += 1;
+                            }
+                            if g >= 14 {
+                                g = (g + 1).min(63);
+                            }
+                            if b > 0 && (r + b) < 14 {
+                                b -= 1;
+                            }
+                            let mut out = (r << 11) | (g << 5) | b;
+
+                            let nx = nx_fp >> 16;
+                            nx_fp += nx_step_fp;
+                            if nx * nx + ny2 > 76_000 {
                                 out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
                             }
+                            *px = out;
                         }
-                        self.fb[row + x] = out;
                     }
                 }
             }
             CameraProfile::Pinchy => {
                 // Pinchy 1.8mm fisheye: zero-alloc scanline parabolic radial X-warp + circular fisheye corner mask + vivid pop
                 let hood_col = rgb565(8, 10, 14);
+                let sw_i = sw as i32;
                 for y in 0..sh {
                     let row = y * sw;
                     self.row_scratch[..sw].copy_from_slice(&self.fb[row..row + sw]);
                     let ny = ((y as i32 - half_h) * 256) / half_h;
                     let ny2 = ny * ny;
-                    for x in 0..sw {
-                        let dx = x as i32 - half_w;
-                        let nx = (dx * 256) / half_w;
+                    let row_fb = &mut self.fb[row..row + sw];
+                    let scratch = &self.row_scratch[..sw];
+                    let mut nx_fp = nx_start_fp;
+                    let mut dx = -half_w;
+                    for px in row_fb.iter_mut() {
+                        let nx = nx_fp >> 16;
+                        nx_fp += nx_step_fp;
                         let r2 = (nx * nx + ny2) >> 8; // 0..=512 (center=0, mid-edge=256, corner=512)
                         if r2 > 452 {
-                            self.fb[row + x] = hood_col;
+                            *px = hood_col;
+                            dx += 1;
                             continue;
                         }
                         let warp_scale = 1024 + ((r2 * 184) >> 9);
                         let src_x = half_w + ((dx * warp_scale) >> 10);
-                        if src_x < 0 || src_x >= sw as i32 {
-                            self.fb[row + x] = hood_col;
+                        dx += 1;
+                        if src_x < 0 || src_x >= sw_i {
+                            *px = hood_col;
                             continue;
                         }
-                        let c = self.row_scratch[src_x as usize];
+                        let c = scratch[src_x as usize];
                         let r = (c >> 11) & 31;
                         let g = (c >> 5) & 63;
                         let b = c & 31;
@@ -3594,7 +3697,7 @@ impl Renderer {
                         } else if r2 > 335 {
                             out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
                         }
-                        self.fb[row + x] = out;
+                        *px = out;
                     }
                 }
             }
@@ -3604,8 +3707,10 @@ impl Renderer {
                     let row = y * sw;
                     let ny = ((y as i32 - half_h) * 256) / half_h;
                     let ny2 = ny * ny;
-                    for x in 0..sw {
-                        let c = self.fb[row + x];
+                    let row_fb = &mut self.fb[row..row + sw];
+                    let mut nx_fp = nx_start_fp;
+                    for px in row_fb.iter_mut() {
+                        let c = *px;
                         let mut r = (c >> 11) & 31;
                         let mut g = (c >> 5) & 63;
                         let mut b = c & 31;
@@ -3626,39 +3731,37 @@ impl Renderer {
                         }
                         let mut out = (r << 11) | (g << 5) | b;
 
-                        let nx = ((x as i32 - half_w) * 256) / half_w;
+                        let nx = nx_fp >> 16;
+                        nx_fp += nx_step_fp;
                         if nx * nx + ny2 > 96_000 {
                             out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
                         }
-                        self.fb[row + x] = out;
+                        *px = out;
                     }
                 }
             }
             CameraProfile::HdZero => {
                 // HDZero Nano 720p60 digital sensor: crisp progressive micro-contrast clarity
-                for y in 0..sh {
-                    let row = y * sw;
-                    for x in 0..sw {
-                        let c = self.fb[row + x];
-                        let mut r = (c >> 11) & 31;
-                        let mut g = (c >> 5) & 63;
-                        let mut b = c & 31;
+                for px in self.fb[..sw * sh].iter_mut() {
+                    let c = *px;
+                    let mut r = (c >> 11) & 31;
+                    let mut g = (c >> 5) & 63;
+                    let mut b = c & 31;
 
-                        if r >= 18 && r < 31 {
-                            r += 1;
-                        } else if r <= 2 && r > 0 {
-                            r -= 1;
-                        }
-                        if g >= 34 && g < 63 {
-                            g += 1;
-                        } else if g <= 4 && g > 0 {
-                            g -= 1;
-                        }
-                        if b >= 14 && b < 31 {
-                            b += 1;
-                        }
-                        self.fb[row + x] = (r << 11) | (g << 5) | b;
+                    if r >= 18 && r < 31 {
+                        r += 1;
+                    } else if r <= 2 && r > 0 {
+                        r -= 1;
                     }
+                    if g >= 34 && g < 63 {
+                        g += 1;
+                    } else if g <= 4 && g > 0 {
+                        g -= 1;
+                    }
+                    if b >= 14 && b < 31 {
+                        b += 1;
+                    }
+                    *px = (r << 11) | (g << 5) | b;
                 }
             }
             _ => {}
@@ -4127,26 +4230,60 @@ impl Renderer {
                 let row = y * sw;
                 let scanline = (y & 1) == 1;
                 let y_edge = y < y_edge_px || y >= sh - y_edge_px;
-                for x in 0..sw {
-                    let mut c = self.fb[row + x];
-                    if scanline {
-                        c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                let row_fb = &mut self.fb[row..row + sw];
+                if !scanline && !y_edge {
+                    for px in row_fb.iter_mut() {
+                        s ^= s << 13;
+                        s ^= s >> 17;
+                        s ^= s << 5;
+                        if (s & 0x3F) == 0 {
+                            let luma = if (s & 0x100) != 0 {
+                                rgb565(200, 200, 200)
+                            } else {
+                                rgb565(40, 40, 40)
+                            };
+                            *px = ((*px >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                        }
                     }
-                    if y_edge && (x < x_edge_px || x >= sw - x_edge_px) {
-                        c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                } else if scanline && !y_edge {
+                    for px in row_fb.iter_mut() {
+                        let c = *px;
+                        let mut out = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                        s ^= s << 13;
+                        s ^= s >> 17;
+                        s ^= s << 5;
+                        if (s & 0x3F) == 0 {
+                            let luma = if (s & 0x100) != 0 {
+                                rgb565(200, 200, 200)
+                            } else {
+                                rgb565(40, 40, 40)
+                            };
+                            out = ((out >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                        }
+                        *px = out;
                     }
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
-                    if (s & 0x3F) == 0 {
-                        let luma = if (s & 0x100) != 0 {
-                            rgb565(200, 200, 200)
-                        } else {
-                            rgb565(40, 40, 40)
-                        };
-                        c = ((c >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                } else {
+                    for (x, px) in row_fb.iter_mut().enumerate() {
+                        let mut c = *px;
+                        if scanline {
+                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                        }
+                        if x < x_edge_px || x >= sw - x_edge_px {
+                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                        }
+                        s ^= s << 13;
+                        s ^= s >> 17;
+                        s ^= s << 5;
+                        if (s & 0x3F) == 0 {
+                            let luma = if (s & 0x100) != 0 {
+                                rgb565(200, 200, 200)
+                            } else {
+                                rgb565(40, 40, 40)
+                            };
+                            c = ((c >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                        }
+                        *px = c;
                     }
-                    self.fb[row + x] = c;
                 }
             }
             self.rng_state = s;
@@ -4233,13 +4370,14 @@ impl Renderer {
             };
             let bar_boost = if in_bar { (noise_lvl >> 1) + 10 } else { 0 };
             let streak_prob = (base_prob + bar_boost).min(800);
-            let max_streak = (2 + (noise_lvl as usize >> 5)) * scale;
+            let max_streak = ((2 + (noise_lvl as usize >> 5)) * scale).max(1);
             let mut streak_rem: usize = 0;
             let mut streak_col: u16 = 0;
             let mut streak_solid = false;
 
-            for x in 0..sw {
-                let mut c = self.fb[row + x];
+            let row_fb = &mut self.fb[row..row + sw];
+            for (x, px) in row_fb.iter_mut().enumerate() {
+                let mut c = *px;
                 if scanline {
                     c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
                 }
@@ -4282,7 +4420,7 @@ impl Renderer {
                             12 + ((s >> 11) & 31) as u8
                         };
                         streak_col = rgb565(shade, shade, shade);
-                        streak_rem = ((s >> 16) as usize % max_streak.max(1)) + 1;
+                        streak_rem = ((((s >> 16) as usize & 0xFF) * max_streak) >> 8) + 1;
                         // Keep snow 50% translucent below ~0.46 so scene geometry always shows through;
                         // solid white/black snow streaks appear only in heavy breakup.
                         streak_solid = noise_lvl > 158
@@ -4301,7 +4439,7 @@ impl Renderer {
                         c = ((c >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
                     }
                 }
-                self.fb[row + x] = c;
+                *px = c;
             }
         }
         self.rng_state = s;
@@ -4330,27 +4468,42 @@ impl Renderer {
                 let row = y * sw;
                 let yd = y.min(sh - 1 - y);
                 let in_cy = yd < corner_y;
-                for x in 0..sw {
-                    let mut c = self.fb[row + x];
-                    if in_cy {
+                let row_fb = &mut self.fb[row..row + sw];
+                if !in_cy {
+                    for px in row_fb.iter_mut() {
+                        s ^= s << 13;
+                        s ^= s >> 17;
+                        s ^= s << 5;
+                        if (s & 0xFF) == 0 {
+                            let dither = if (s & 0x100) != 0 {
+                                rgb565(225, 235, 245)
+                            } else {
+                                rgb565(24, 30, 38)
+                            };
+                            *px = blend_rgb565(*px, dither, 2);
+                        }
+                    }
+                } else {
+                    for (x, px) in row_fb.iter_mut().enumerate() {
+                        let mut c = *px;
                         let xd = x.min(sw - 1 - x);
                         if xd < corner_x && (yd * corner_x + xd * corner_y) < (corner_x * corner_y) {
                             // Subtle 7/8 optical corner darkening (cleaner than analog CRT border)
                             c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
                         }
+                        s ^= s << 13;
+                        s ^= s >> 17;
+                        s ^= s << 5;
+                        if (s & 0xFF) == 0 {
+                            let dither = if (s & 0x100) != 0 {
+                                rgb565(225, 235, 245)
+                            } else {
+                                rgb565(24, 30, 38)
+                            };
+                            c = blend_rgb565(c, dither, 2);
+                        }
+                        *px = c;
                     }
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
-                    if (s & 0xFF) == 0 {
-                        let dither = if (s & 0x100) != 0 {
-                            rgb565(225, 235, 245)
-                        } else {
-                            rgb565(24, 30, 38)
-                        };
-                        c = blend_rgb565(c, dither, 2);
-                    }
-                    self.fb[row + x] = c;
                 }
             }
             self.rng_state = s;
@@ -4383,7 +4536,7 @@ impl Renderer {
         } else {
             0
         };
-        let max_block_w = (4 + (noise_lvl as usize >> 5)) * scale;
+        let max_block_w = ((4 + (noise_lvl as usize >> 5)) * scale).max(2);
 
         let mut slice_rows_left: usize = 0;
         // 0 = clean progressive row, 1 = digital sparkle stripe, 2 = YUV chroma/macroblock glitch slice, 3 = dropout strip
@@ -4427,8 +4580,9 @@ impl Renderer {
             let mut hold_col: u16 = 0;
             let mut hold_chroma_blend = false;
 
-            for x in 0..sw {
-                let mut c = self.fb[row + x];
+            let row_fb = &mut self.fb[row..row + sw];
+            for (x, px) in row_fb.iter_mut().enumerate() {
+                let mut c = *px;
                 if in_cy {
                     let xd = x.min(sw - 1 - x);
                     if xd < corner_x && (yd * corner_x + xd * corner_y) < (corner_x * corner_y) {
@@ -4467,7 +4621,7 @@ impl Renderer {
                     } else if slice_mode > 0 {
                         if slice_mode == 2 && block_trig > 0 && r10 < block_trig {
                             // Corrupted HDZero FEC macroblock: horizontal sample-and-hold or YUV chroma shift
-                            hold_rem = (((s >> 10) as usize) % max_block_w.max(2)) + (2 * scale);
+                            hold_rem = ((((s >> 10) as usize & 0xFF) * max_block_w) >> 8) + (2 * scale);
                             if (s & 0x8000) != 0 && noise_lvl > 115 {
                                 // Frozen pixel-hold tile with subtle chroma corruption
                                 hold_col = blend_rgb565(c, slice_tint, 3);
@@ -4515,7 +4669,7 @@ impl Renderer {
                         };
                     }
                 }
-                self.fb[row + x] = c;
+                *px = c;
             }
         }
         self.rng_state = s;
@@ -8729,6 +8883,35 @@ mod tests {
         assert_ne!(
             r_stopped.fb, r_spin.fb,
             "stationary 3-blade silhouette must differ from spinning prop blur disc"
+        );
+    }
+
+    #[test]
+    fn test_close_object_no_near_plane_clipping() {
+        use crate::tracks::{Structure, StructureColor, Track};
+        static WALL: [Structure; 1] = [Structure::aabb(-2.0, 0.0, 2.0, 2.0, 4.0, 4.0, StructureColor::Concrete)];
+        let track = Track {
+            name: "Close Wall",
+            subtitle: "Near-plane clipping test",
+            start_pos: Vec3::ZERO,
+            start_yaw: 0.0,
+            gates: &[],
+            structures: &WALL,
+        };
+        let mut cfg = Config::default();
+        cfg.analog_filter = false;
+        cfg.camera_tilt_deg = 0;
+
+        let mut r = Renderer::with_size(960, 540);
+        // Camera at 0.045m in front of the wall (smallest tinywhoop collision half-height)
+        let cam_pos = Vec3::new(0.0, 2.0, 2.0 - 0.045);
+        r.render_world_scene(cam_pos, Quat::IDENTITY, &cfg, &track, None);
+
+        // Center of the screen must hit the wall face (high Z-buffer value, not clipped away!)
+        let center_z = r.zbuf[270 * 960 + 480];
+        assert!(
+            center_z > 10_000,
+            "Wall face at 0.045m must not clip behind NEAR_Z; got center zbuf={center_z}"
         );
     }
 }

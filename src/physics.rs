@@ -63,6 +63,9 @@ pub struct QuadState {
     pub prop_wash_level: f32,
     pub hover_drift_phase: f32,
     pub turtle_cooldown: f32,
+    /// Y-position of the last surface the quad rested on (floor or top of an object)
+    /// so Crash Flip stays active during the small pivot hop on elevated roofs/crates/tables.
+    pub support_y: f32,
 
     // Object-collision angled wall-slide state
     pub wall_slide: bool,
@@ -145,6 +148,7 @@ impl QuadState {
             prop_wash_level: 0.0,
             hover_drift_phase: seed_phase,
             turtle_cooldown: 0.0,
+            support_y: half_h,
             wall_slide: false,
             wall_normal: Vec3::ZERO,
             wall_slide_time: 0.0,
@@ -241,12 +245,9 @@ impl QuadState {
             || self.rot.basis().1.y < 0.35
     }
 
-    /// True when the post-flight stats card should be displayed (battery depleted, disarmed on
-    /// low battery, or disarmed after flying while upright and not mid-crash).
+    /// True when the end-of-flight stats card should be displayed (only when out of battery).
     pub fn show_post_flight_stats(&self) -> bool {
         self.battery_empty
-            || (!self.armed && self.disarmed_on_low_battery)
-            || (!self.armed && self.has_flown && !self.is_upside_down_or_crashed())
     }
 
     /// Apply radio AUX switches / buttons and keyboard flight toggles.
@@ -595,6 +596,7 @@ impl QuadState {
             self.apply_surface_slide_friction(weight_g, 0.0, PHYSICS_DT);
             if self.vel.y <= 0.1 {
                 self.on_ground = true;
+                self.support_y = self.pos.y;
                 self.wall_slide = false;
                 self.wall_slide_time = 0.0;
                 self.flip_accum = 0.0;
@@ -934,9 +936,12 @@ impl QuadState {
         }
 
         let (t_rc, t_pc, flip_mag) = Self::clamp_stick_circle(input.roll, input.pitch);
+        let near_support_surface = self.on_ground
+            || self.pos.y <= r_y + 0.35
+            || (self.pos.y >= self.support_y - 0.25 && self.pos.y <= self.support_y + 0.35);
         let turtle_flipping = self.turtle_active
             && flip_mag > 0.18
-            && (self.on_ground || self.pos.y <= r_y + 0.35)
+            && near_support_surface
             && up.y < 0.72;
         let turtle_strength = if turtle_flipping {
             ((flip_mag - 0.18) / 0.82).clamp(0.0, 1.0)
@@ -1430,15 +1435,18 @@ impl QuadState {
                 0.72 + 0.28 * (self.motor_thr / 0.38).clamp(0.0, 1.0)
             };
             let inertia_div = inertia_mult.powf(0.75) * if is_whoop { disc_loading.powf(0.30) } else { 1.0 };
+            if !self.armed {
+                target_omega = Vec3::ZERO;
+            }
             let rot_resp_rp = if self.armed {
                 (base_rot_resp * motor_resp_scale.sqrt() * thr_auth * sag_factor.sqrt()) / inertia_div
             } else {
-                1.0
+                0.65
             };
             let rot_resp_yaw = if self.armed {
                 rot_resp_rp * if is_whoop { WHOOP_YAW_RESP_SCALE } else { 0.85 }
             } else {
-                1.0
+                0.65
             };
             let decel_mult = if self.armed {
                 (0.82 / (inertia_mult.powf(0.55) * disc_loading.powf(0.25))).clamp(0.42, 0.88)
@@ -1644,6 +1652,7 @@ impl QuadState {
             }
             self.apply_surface_slide_friction(cfg.weight_g as f32, vertical_lift, dt);
             self.on_ground = true;
+            self.support_y = r_y;
             self.wall_slide = false;
             self.wall_slide_time = 0.0;
             self.flip_accum = 0.0;
@@ -3730,6 +3739,131 @@ mod tests {
         assert!(
             y_480 > y_680,
             "Lighter Lava II 480mAh (37g, y={y_480:.2}m) must out-climb heavier Lava II 680mAh (41g, y={y_680:.2}m)"
+        );
+    }
+
+    #[test]
+    fn test_crash_flip_works_on_top_of_elevated_object() {
+        use crate::tracks::{Structure, StructureColor};
+        let mut cfg = Config::default();
+        cfg.aux_arm = AuxBinding::Axis { code: 4, invert: false };
+        cfg.aux_turtle = AuxBinding::Button { code: 304 };
+        static ROOF: [Structure; 1] = [Structure::aabb(-4.0, 0.0, -4.0, 4.0, 2.5, 4.0, StructureColor::Concrete)];
+        let track = Track {
+            name: "Roof Test",
+            subtitle: "Elevated roof surface",
+            start_pos: Vec3::new(0.0, 0.0, 0.0),
+            start_yaw: 0.0,
+            gates: &[],
+            structures: &ROOF,
+        };
+        let mut quad = QuadState::spawn(&track, &cfg);
+        let r_y = cfg.quad.collision_half_height();
+        let idle = StickInput::default();
+
+        // Land / crash upside down on top of the 2.5m elevated concrete structure
+        quad.pos = Vec3::new(0.0, 2.5 + r_y + 0.02, 0.0);
+        quad.vel = Vec3::new(0.0, -1.0, 0.0);
+        quad.rot = Quat::from_axis_angle(Vec3::FORWARD, std::f32::consts::PI);
+        quad.on_ground = false;
+        quad.armed = true;
+        for _ in 0..40 {
+            quad.step(idle, &mut cfg, &track);
+        }
+        assert!(quad.on_ground, "Quad should settle on top of the elevated object");
+        assert!(quad.pos.y > 2.4, "Quad should remain on top of the 2.5m object, got y={:.2}", quad.pos.y);
+        assert!(quad.inverted, "Quad should be upside down on top of the object");
+
+        // Disarm -> engage Crash Flip -> re-arm -> push roll stick to flip upright
+        let disarm_turtle = AuxInputs {
+            arm_aux_connected: true,
+            arm_switch: Some(false),
+            turtle_switch: Some(true),
+            ..AuxInputs::default()
+        };
+        quad.apply_aux(disarm_turtle, idle, &mut cfg);
+        assert!(!quad.armed && quad.turtle_mode);
+
+        let arm_turtle = AuxInputs {
+            arm_aux_connected: true,
+            arm_switch: Some(true),
+            turtle_switch: Some(true),
+            ..AuxInputs::default()
+        };
+        quad.apply_aux(arm_turtle, idle, &mut cfg);
+        assert!(quad.armed && quad.turtle_active);
+
+        let flip_stick = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 0.95 };
+        for _ in 0..160 {
+            quad.step(flip_stick, &mut cfg, &track);
+        }
+        assert!(
+            quad.rot.basis().1.y > 0.75,
+            "Crash Flip on top of an elevated object must flip the quad upright, got up.y={:.2}",
+            quad.rot.basis().1.y
+        );
+        assert!(
+            quad.pos.y >= 2.5,
+            "Quad should still be on top of the elevated object after flipping, got y={:.2}",
+            quad.pos.y
+        );
+    }
+
+    #[test]
+    fn test_midair_disarm_and_battery_only_end_of_flight_screen() {
+        let mut cfg = Config::default();
+        cfg.aux_arm = AuxBinding::None;
+        let track = &TRACKS[0];
+        let mut quad = QuadState::spawn(track, &cfg);
+        let fly_stick = StickInput { throttle: 0.65, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+
+        // Fly up into mid-air
+        for _ in 0..120 {
+            quad.step(fly_stick, &mut cfg, track);
+        }
+        assert!(quad.armed && !quad.on_ground && quad.has_flown);
+        assert!(!quad.show_post_flight_stats());
+
+        // Disarm mid-air (even while holding throttle & roll stick)
+        let disarm_aux = AuxInputs { arm_toggle: true, ..AuxInputs::default() };
+        quad.apply_aux(disarm_aux, fly_stick, &mut cfg);
+        assert!(!quad.armed, "Pilot must be able to disarm while flying in mid-air");
+        assert!(
+            !quad.show_post_flight_stats(),
+            "Disarming while flying must NOT show the end-of-flight stats screen"
+        );
+
+        // Step while disarmed in mid-air with full roll stick -> motors off, no stick torque
+        quad.omega = Vec3::ZERO;
+        let roll_stick = StickInput { throttle: 0.80, yaw: 0.0, pitch: 0.0, roll: 1.0 };
+        for _ in 0..30 {
+            quad.step(roll_stick, &mut cfg, track);
+        }
+        assert!(
+            quad.omega.len() < 0.05,
+            "Disarmed quad in mid-air must not spin from stick inputs, got omega={:.3}",
+            quad.omega.len()
+        );
+
+        // Even on low (non-empty) battery, disarming must NOT show end-of-flight stats screen
+        quad.cell_voltage = 3.42;
+        quad.disarmed_on_low_battery = true;
+        assert!(
+            !quad.show_post_flight_stats(),
+            "Low (non-empty) battery disarm must NOT show the end-of-flight stats screen"
+        );
+
+        // Lower throttle and re-arm mid-air
+        let low_thr = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        let rearm_aux = AuxInputs { arm_toggle: true, ..AuxInputs::default() };
+        assert!(quad.apply_aux(rearm_aux, low_thr, &mut cfg), "Should re-arm cleanly in mid-air at low throttle");
+        assert!(quad.armed);
+
+        // Only when out of battery (`battery_empty == true`) should the end-of-flight stats screen appear
+        quad.battery_empty = true;
+        assert!(
+            quad.show_post_flight_stats(),
+            "End-of-flight stats screen must appear when out of battery"
         );
     }
 }
