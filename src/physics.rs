@@ -13,13 +13,14 @@ use crate::tracks::{
 
 pub const PHYSICS_HZ: f32 = 240.0;
 pub const PHYSICS_DT: f32 = 1.0 / PHYSICS_HZ;
-/// ~1.08g planted gravity feel (similar to StickTime's 1.1g tuning)
-const GRAVITY: f32 = 10.6;
+/// ~1.20g planted FPV gravity feel (compensates for wide FPV FOV so throttle cuts never feel floaty)
+const GRAVITY: f32 = 11.8;
 
 // Ducted tinywhoop aero & propulsion tuning (Air75 II / Meteor75 Pro II / 65mm Whoop)
 const WHOOP_EDGE_IDLE_K: f32 = 1.55;
 const WHOOP_EDGE_POWER_K: f32 = 0.90;
-const WHOOP_AXIAL_K: f32 = 0.85;
+const WHOOP_AXIAL_IDLE_K: f32 = 0.42;
+const WHOOP_AXIAL_K: f32 = 0.80;
 const WHOOP_DUCT_LIN: f32 = 0.16;
 const WHOOP_DUCT_IDLE: f32 = 0.18;
 const WHOOP_FALL_DRAG: f32 = 0.38;
@@ -1145,7 +1146,7 @@ impl QuadState {
         let idle_thrust_est = if !self.armed || self.turtle_active {
             0.0
         } else {
-            (params.idle_accel / mass_ratio) * sag_factor * ge * (0.12 + 0.88 * idle_prop)
+            (params.idle_accel / mass_ratio) * sag_factor * ge * (0.03 + 0.97 * idle_prop * idle_prop)
         };
         let thermal_thrust_mult = 1.0 - 0.18 * ((self.core_temp_c - 88.0) / 22.0).clamp(0.0, 1.0);
         let base_thrust = if !self.armed || self.turtle_active {
@@ -1159,7 +1160,7 @@ impl QuadState {
         let active_prop = (self.motor_thr * 4.0).clamp(0.0, 1.0);
         let climb_inflow = if is_whoop { WHOOP_CLIMB_INFLOW } else { 0.028 };
         let pitch_sat = if is_whoop { WHOOP_PITCH_SPEED_K } else { 0.0 };
-        let catch_gain = if is_whoop { 0.11 } else { 0.08 };
+        let catch_gain = if is_whoop { 0.06 } else { 0.04 };
         let raw_inflow = if v_up > 0.0 {
             // Climbing/accelerating through air reduces effective prop angle of attack;
             // small 31-45mm tinywhoop props stay punchy at low-to-mid inflow speeds and
@@ -1527,11 +1528,16 @@ impl QuadState {
             let base_area_ratio = (35.0 / ref_auw_g).cbrt();
             let area_to_mass = base_area_ratio * mass_drag_scale;
             let drag_coeff = (cfg.air_drag as f32 / 100.0) * 0.048 * area_to_mass;
-            let axial_drag_coeff =
-                (cfg.air_drag as f32 / 100.0) * 0.048 * base_area_ratio * (1.0 / mass_ratio);
+            let axial_drag_coeff = (cfg.air_drag as f32 / 100.0) * 0.048 * area_to_mass;
             let whoop_edge_mult = WHOOP_EDGE_IDLE_K + WHOOP_EDGE_POWER_K * active_prop;
+            let whoop_axial_mult =
+                WHOOP_AXIAL_IDLE_K + (WHOOP_AXIAL_K - WHOOP_AXIAL_IDLE_K) * active_prop;
             let k_edge = drag_coeff * if is_whoop { whoop_edge_mult } else { 1.0 };
-            let k_axial = axial_drag_coeff * if is_whoop { WHOOP_AXIAL_K } else { 1.25 };
+            let k_axial = axial_drag_coeff * if is_whoop {
+                whoop_axial_mult
+            } else {
+                0.36 + 0.89 * active_prop
+            };
             let low_spd_relief = (plane_speed / 2.2).clamp(0.25, 1.0);
             let duct_lin = if is_whoop {
                 (cfg.air_drag as f32 / 100.0)
@@ -1624,7 +1630,9 @@ impl QuadState {
                 Vec3::ZERO
             };
 
-            let gravity_accel = Vec3::new(0.0, -GRAVITY, 0.0);
+            // Heavier battery packs carry extra downward sink weight when cutting throttle
+            let batt_sink_mult = 1.0 + 0.28 * batt_over * (1.0 - active_prop);
+            let gravity_accel = Vec3::new(0.0, -GRAVITY * batt_sink_mult, 0.0);
 
             let total_accel = thrust_accel
                 .add(drag_accel)

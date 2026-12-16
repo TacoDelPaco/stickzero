@@ -625,7 +625,7 @@ fn main() {
         let hdmi_tag = display.hdmi_compact_tag();
 
         let in_menu = screen != AppScreen::Flying;
-        if in_menu {
+        if in_menu && (bt_scan.is_active() || dvr_export.is_some()) {
             menu_time += dt;
         }
         let motors_sounding = !in_menu && quad.armed && (!quad.turtle_active || quad.motor_thr > 0.03);
@@ -1082,6 +1082,7 @@ fn main() {
             AppScreen::Flying => {
                 if act.back {
                     pause_idx = 0;
+                    renderer.capture_pause_backdrop();
                     screen = AppScreen::Paused;
                 } else if act.open_workbench {
                     drone_idx = 0;
@@ -1187,14 +1188,19 @@ fn main() {
                 let track = &TRACKS[cfg.track_index];
                 let sticks = input.flight_sticks(&cfg);
                 if act.back {
+                    renderer.clear_pause_backdrop();
                     screen = AppScreen::Flying;
                 } else {
                     if act.up || act.tab_prev { pause_idx = (pause_idx + NUM_PAUSE - 1) % NUM_PAUSE; }
                     if act.down || act.tab_next { pause_idx = (pause_idx + 1) % NUM_PAUSE; }
                     if act.select {
                         match pause_idx {
-                            0 => screen = AppScreen::Flying,
+                            0 => {
+                                renderer.clear_pause_backdrop();
+                                screen = AppScreen::Flying;
+                            }
                             1 => {
+                                renderer.clear_pause_backdrop();
                                 dvr.autosave_async();
                                 dvr.reset_flight();
                                 quad.respawn_at_start(track, &cfg);
@@ -1232,11 +1238,13 @@ fn main() {
                                 }
                             }
                             3 => {
+                                renderer.clear_pause_backdrop();
                                 drone_idx = 0;
                                 sub_return = AppScreen::Paused;
                                 screen = AppScreen::DroneTuning;
                             }
                             4 => {
+                                renderer.clear_pause_backdrop();
                                 settings_row = 0;
                                 settings_focus_tabs = true;
                                 rate_edit = None;
@@ -1244,6 +1252,7 @@ fn main() {
                                 screen = AppScreen::Settings;
                             }
                             5 => {
+                                renderer.clear_pause_backdrop();
                                 dvr.flush_if_needed();
                                 dvr_entries = dvr.list_entries(false);
                                 screen = AppScreen::MainMenu;
@@ -1252,7 +1261,10 @@ fn main() {
                         }
                     }
                 }
-                renderer.render_flight_with_bots(&quad, &cfg, track, sticks, fps_display, last_render_ms, Some(&bots));
+                if !renderer.restore_pause_backdrop() {
+                    renderer.render_flight_with_bots(&quad, &cfg, track, sticks, fps_display, last_render_ms, Some(&bots));
+                    renderer.capture_pause_backdrop();
+                }
                 renderer.render_pause_menu(&cfg, &quad, pause_idx);
             }
             AppScreen::Settings => {

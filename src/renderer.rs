@@ -732,6 +732,9 @@ pub struct Renderer {
     hdzero_vtx_temp_c: f32,
     /// Reusable 1-row scratch buffer for zero-allocation analog H-sync tearing.
     row_scratch: Vec<u16>,
+    /// Frozen flight framebuffer cached when ESC / Pause is entered so all animations halt cleanly.
+    pause_bg: Vec<u16>,
+    pause_bg_valid: bool,
     /// Current OLED burn-in protection pixel shift offset in virtual UI pixels (`-2..=2`).
     oled_menu_ox: i32,
     oled_menu_oy: i32,
@@ -768,9 +771,35 @@ impl Renderer {
             analog_frame: 0,
             hdzero_vtx_temp_c: 42.0,
             row_scratch: vec![0u16; w],
+            pause_bg: Vec::new(),
+            pause_bg_valid: false,
             oled_menu_ox: 0,
             oled_menu_oy: 0,
         }
+    }
+
+    /// Snapshot the current framebuffer so the Pause menu renders over a completely frozen scene.
+    pub fn capture_pause_backdrop(&mut self) {
+        if self.pause_bg.len() != self.fb.len() {
+            self.pause_bg.resize(self.fb.len(), 0);
+        }
+        self.pause_bg.copy_from_slice(&self.fb);
+        self.pause_bg_valid = true;
+    }
+
+    /// Restore the cached frozen pause backdrop into `self.fb`. Returns `false` if cache is invalid.
+    pub fn restore_pause_backdrop(&mut self) -> bool {
+        if self.pause_bg_valid && self.pause_bg.len() == self.fb.len() {
+            self.fb.copy_from_slice(&self.pause_bg);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Invalidate the cached pause backdrop (e.g., when resuming flight or changing visual settings).
+    pub fn clear_pause_backdrop(&mut self) {
+        self.pause_bg_valid = false;
     }
 
     /// Deterministic 16-step +/-2 UI pixel orbit (1 step every 15 s) for OLED burn-in protection.
@@ -828,6 +857,7 @@ impl Renderer {
         self.fb.resize(len, 0);
         self.zbuf.resize(len, 0);
         self.row_scratch.resize(w, 0);
+        self.pause_bg_valid = false;
         self.focal = (w as f32) * 0.5;
     }
 
@@ -4220,11 +4250,16 @@ impl Renderer {
         let mut s = self.rng_state;
         let sw = self.width;
         let sh = self.height;
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        let scale = (self.ui_scale().max(1)) as usize;
         let y_edge_px = (sh / 14).max(12);
         let x_edge_px = (sw / 18).max(18);
         let noise_lvl = (interference.clamp(0.0, 1.0) * 255.0) as u32;
 
         // Fast clean-LOS path: subtle NTSC scanlines, corner vignette, light RF micro-grain
+        // Stepped in `scale`-pixel chunks on HDMI so 640x360 / 960x540 grain matches native look at 2x-3x speed.
         if noise_lvl < 16 {
             for y in 0..sh {
                 let row = y * sw;
@@ -4232,7 +4267,9 @@ impl Renderer {
                 let y_edge = y < y_edge_px || y >= sh - y_edge_px;
                 let row_fb = &mut self.fb[row..row + sw];
                 if !scanline && !y_edge {
-                    for px in row_fb.iter_mut() {
+                    let mut x = 0usize;
+                    while x < sw {
+                        let end = (x + scale).min(sw);
                         s ^= s << 13;
                         s ^= s >> 17;
                         s ^= s << 5;
@@ -4242,13 +4279,17 @@ impl Renderer {
                             } else {
                                 rgb565(40, 40, 40)
                             };
-                            *px = ((*px >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                            let l_half = (luma >> 1) & 0x7BEF;
+                            for px in &mut row_fb[x..end] {
+                                *px = ((*px >> 1) & 0x7BEF) + l_half;
+                            }
                         }
+                        x = end;
                     }
                 } else if scanline && !y_edge {
-                    for px in row_fb.iter_mut() {
-                        let c = *px;
-                        let mut out = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    let mut x = 0usize;
+                    while x < sw {
+                        let end = (x + scale).min(sw);
                         s ^= s << 13;
                         s ^= s >> 17;
                         s ^= s << 5;
@@ -4258,9 +4299,19 @@ impl Renderer {
                             } else {
                                 rgb565(40, 40, 40)
                             };
-                            out = ((out >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                            let l_half = (luma >> 1) & 0x7BEF;
+                            for px in &mut row_fb[x..end] {
+                                let c = *px;
+                                let out = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                                *px = ((out >> 1) & 0x7BEF) + l_half;
+                            }
+                        } else {
+                            for px in &mut row_fb[x..end] {
+                                let c = *px;
+                                *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                            }
                         }
-                        *px = out;
+                        x = end;
                     }
                 } else {
                     for (x, px) in row_fb.iter_mut().enumerate() {
@@ -4271,9 +4322,11 @@ impl Renderer {
                         if x < x_edge_px || x >= sw - x_edge_px {
                             c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
                         }
-                        s ^= s << 13;
-                        s ^= s >> 17;
-                        s ^= s << 5;
+                        if x % scale == 0 {
+                            s ^= s << 13;
+                            s ^= s >> 17;
+                            s ^= s << 5;
+                        }
                         if (s & 0x3F) == 0 {
                             let luma = if (s & 0x100) != 0 {
                                 rgb565(200, 200, 200)
@@ -4291,10 +4344,6 @@ impl Renderer {
         }
 
         // Dynamic 5.8 GHz analog interference parameters (pure integer math, zero heap allocs).
-        // Mild/moderate interference (< 0.42) stays translucent, full-color, and tear-free so
-        // obstacle/gate cues remain crisp on the 320x170 LCD; heavy breakup kicks in only when
-        // far out and lingering in bad signal.
-        let scale = (self.ui_scale().max(1)) as usize;
         let bar_h = ((sh / 14).max(7) + ((noise_lvl as usize * sh) >> 10)).min(sh / 3);
         let bar1_y = ((frame as usize * (2 * scale)) % sh.max(1)) as i32;
         let bar2_y = ((frame as usize * (3 * scale) + sh / 2) % sh.max(1)) as i32;
@@ -4307,13 +4356,15 @@ impl Renderer {
             }
         }
 
-        // Keep full color saturation in flyable range; progressively bleed to B&W above ~0.44
-        let desat_alpha: u16 = if noise_lvl > 112 {
-            (((noise_lvl - 112) * 8) / 143).min(8) as u16
+        // Keep full color saturation in flyable range; fast shift-based B&W bleed above ~0.44
+        // (0 = full color, 1 = 50% desaturated, 2 = full B&W — zero per-pixel multiplies!)
+        let desat_mode: u8 = if noise_lvl >= 188 {
+            2
+        } else if noise_lvl > 112 {
+            1
         } else {
             0
         };
-        // H-sync horizontal tearing only begins in degraded signal (> ~0.39)
         let max_tear = if noise_lvl > 100 {
             (((noise_lvl - 100) as usize * scale) / 20).clamp(1, 12 * scale)
         } else {
@@ -4322,12 +4373,19 @@ impl Renderer {
         let mut active_tear: i32 = 0;
         let mut tear_rows_left: usize = 0;
 
+        let base_prob = if noise_lvl < 128 {
+            (noise_lvl * noise_lvl) >> 8
+        } else {
+            64 + (((noise_lvl - 128) * (noise_lvl + 64)) >> 7)
+        };
+        let max_streak = ((2 + (noise_lvl as usize >> 5)) * scale).max(1);
+        let bar_heavy = noise_lvl > 145;
+
         for y in 0..sh {
             let row = y * sw;
             let scanline = (y & 1) == 1;
             let y_edge = y < y_edge_px || y >= sh - y_edge_px;
 
-            // Check if scanline sits inside a rolling analog hum / interference bar
             let yi = y as i32;
             let d1 = (yi - bar1_y).abs().min(sh as i32 - (yi - bar1_y).abs());
             let d2 = (yi - bar2_y).abs().min(sh as i32 - (yi - bar2_y).abs());
@@ -4343,9 +4401,9 @@ impl Renderer {
                     let tear_base = if noise_lvl < 150 { (noise_lvl - 80) >> 1 } else { noise_lvl - 40 };
                     let tear_thresh = if in_bar { tear_base * 2 } else { tear_base };
                     if (s & 0x3FF) < tear_thresh {
-                        let mag = ((s >> 10) as usize % max_tear) + 1;
+                        let mag = ((((s >> 10) as usize & 0xFF) * max_tear) >> 8) + 1;
                         active_tear = if (s & 0x400) != 0 { mag as i32 } else { -(mag as i32) };
-                        tear_rows_left = ((s >> 16) as usize % (4 * scale)) + 1;
+                        tear_rows_left = ((((s >> 16) as usize & 0xFF) * (4 * scale)) >> 8) + 1;
                     } else {
                         active_tear = 0;
                     }
@@ -4361,85 +4419,104 @@ impl Renderer {
                 }
             }
 
-            // Per-scanline multipath streak trigger probability (out of 1024):
-            // gentle quadratic snow in flyable range, steepening in heavy breakup (> 128)
-            let base_prob = if noise_lvl < 128 {
-                (noise_lvl * noise_lvl) >> 8
-            } else {
-                64 + (((noise_lvl - 128) * (noise_lvl + 64)) >> 7)
-            };
+            let row_fb = &mut self.fb[row..row + sw];
+
+            // Pass A (row-hoisted, zero per-pixel RNG): scanline / hum bar / corner vignette / desat
+            let dim_3_4 = (in_bar && bar_heavy) || (scanline && in_bar);
+            let dim_7_8 = !dim_3_4 && (scanline || in_bar);
+            if dim_3_4 || dim_7_8 || desat_mode > 0 {
+                if desat_mode == 2 {
+                    for px in row_fb.iter_mut() {
+                        let mut c = Self::rgb565_luma_gray(*px);
+                        if dim_3_4 {
+                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                        } else if dim_7_8 {
+                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                        }
+                        *px = c;
+                    }
+                } else if desat_mode == 1 {
+                    for px in row_fb.iter_mut() {
+                        let mut c = *px;
+                        let gray = Self::rgb565_luma_gray(c);
+                        c = ((c >> 1) & 0x7BEF) + ((gray >> 1) & 0x7BEF);
+                        if dim_3_4 {
+                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                        } else if dim_7_8 {
+                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                        }
+                        *px = c;
+                    }
+                } else if dim_3_4 {
+                    for px in row_fb.iter_mut() {
+                        let c = *px;
+                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                    }
+                } else {
+                    for px in row_fb.iter_mut() {
+                        let c = *px;
+                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    }
+                }
+            }
+            if y_edge {
+                let left_end = x_edge_px.min(sw);
+                for px in &mut row_fb[..left_end] {
+                    let c = *px;
+                    *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                }
+                let right_start = sw.saturating_sub(x_edge_px).max(left_end);
+                for px in &mut row_fb[right_start..sw] {
+                    let c = *px;
+                    *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                }
+            }
+
+            // Pass B (scale-chunked span-fill): multipath snow streaks & micro-grain
             let bar_boost = if in_bar { (noise_lvl >> 1) + 10 } else { 0 };
             let streak_prob = (base_prob + bar_boost).min(800);
-            let max_streak = ((2 + (noise_lvl as usize >> 5)) * scale).max(1);
-            let mut streak_rem: usize = 0;
-            let mut streak_col: u16 = 0;
-            let mut streak_solid = false;
-
-            let row_fb = &mut self.fb[row..row + sw];
-            for (x, px) in row_fb.iter_mut().enumerate() {
-                let mut c = *px;
-                if scanline {
-                    c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                }
-                if in_bar {
-                    c = if noise_lvl > 145 {
-                        ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7)
+            let mut x = 0usize;
+            while x < sw {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                let r10 = s & 0x3FF;
+                if r10 < streak_prob {
+                    let bright = (s & 0x400) != 0;
+                    let shade = if bright {
+                        215 + ((s >> 11) & 31) as u8
                     } else {
-                        ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3)
+                        12 + ((s >> 11) & 31) as u8
                     };
-                }
-                if y_edge && (x < x_edge_px || x >= sw - x_edge_px) {
-                    c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
-                }
-                if desat_alpha > 0 {
-                    let gray = Self::rgb565_luma_gray(c);
-                    c = if desat_alpha >= 7 {
-                        gray
+                    let streak_col = rgb565(shade, shade, shade);
+                    let len = ((((s >> 16) as usize & 0xFF) * max_streak) >> 8) + scale;
+                    let end = (x + len).min(sw);
+                    let solid = noise_lvl > 158
+                        || (noise_lvl > 118 && (in_bar || (s & 0x800) != 0));
+                    if solid {
+                        row_fb[x..end].fill(streak_col);
                     } else {
-                        blend_rgb565(c, gray, desat_alpha)
-                    };
-                }
-
-                if streak_rem > 0 {
-                    streak_rem -= 1;
-                    c = if streak_solid {
-                        streak_col
-                    } else {
-                        ((c >> 1) & 0x7BEF) + ((streak_col >> 1) & 0x7BEF)
-                    };
+                        let s_half = (streak_col >> 1) & 0x7BEF;
+                        for px in &mut row_fb[x..end] {
+                            *px = ((*px >> 1) & 0x7BEF) + s_half;
+                        }
+                    }
+                    x = end;
                 } else {
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
-                    let r10 = s & 0x3FF;
-                    if r10 < streak_prob {
-                        let bright = (s & 0x400) != 0;
-                        let shade = if bright {
-                            215 + ((s >> 11) & 31) as u8
-                        } else {
-                            12 + ((s >> 11) & 31) as u8
-                        };
-                        streak_col = rgb565(shade, shade, shade);
-                        streak_rem = ((((s >> 16) as usize & 0xFF) * max_streak) >> 8) + 1;
-                        // Keep snow 50% translucent below ~0.46 so scene geometry always shows through;
-                        // solid white/black snow streaks appear only in heavy breakup.
-                        streak_solid = noise_lvl > 158
-                            || (noise_lvl > 118 && (in_bar || (s & 0x800) != 0));
-                        c = if streak_solid {
-                            streak_col
-                        } else {
-                            ((c >> 1) & 0x7BEF) + ((streak_col >> 1) & 0x7BEF)
-                        };
-                    } else if (s & 0x3F) == 0 {
+                    let end = (x + scale).min(sw);
+                    if (s & 0x3F) == 0 {
                         let luma = if (s & 0x100) != 0 {
                             rgb565(200, 200, 200)
                         } else {
                             rgb565(40, 40, 40)
                         };
-                        c = ((c >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
+                        let l_half = (luma >> 1) & 0x7BEF;
+                        for px in &mut row_fb[x..end] {
+                            *px = ((*px >> 1) & 0x7BEF) + l_half;
+                        }
                     }
+                    x = end;
                 }
-                *px = c;
             }
         }
         self.rng_state = s;
@@ -4457,6 +4534,9 @@ impl Renderer {
         let mut s = self.rng_state;
         let sw = self.width;
         let sh = self.height;
+        if sw == 0 || sh == 0 {
+            return;
+        }
         let scale = (self.ui_scale().max(1)) as usize;
         let corner_y = (sh / 12).max(12);
         let corner_x = (sw / 14).max(20);
@@ -4467,43 +4547,37 @@ impl Renderer {
             for y in 0..sh {
                 let row = y * sw;
                 let yd = y.min(sh - 1 - y);
-                let in_cy = yd < corner_y;
                 let row_fb = &mut self.fb[row..row + sw];
-                if !in_cy {
-                    for px in row_fb.iter_mut() {
-                        s ^= s << 13;
-                        s ^= s >> 17;
-                        s ^= s << 5;
-                        if (s & 0xFF) == 0 {
-                            let dither = if (s & 0x100) != 0 {
-                                rgb565(225, 235, 245)
-                            } else {
-                                rgb565(24, 30, 38)
-                            };
+                if yd < corner_y {
+                    let lim = ((corner_y - yd) * corner_x) / corner_y;
+                    let left_end = lim.min(sw);
+                    for px in &mut row_fb[..left_end] {
+                        let c = *px;
+                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    }
+                    let right_start = sw.saturating_sub(lim).max(left_end);
+                    for px in &mut row_fb[right_start..sw] {
+                        let c = *px;
+                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    }
+                }
+                let mut x = 0usize;
+                while x < sw {
+                    let end = (x + scale).min(sw);
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    if (s & 0xFF) == 0 {
+                        let dither = if (s & 0x100) != 0 {
+                            rgb565(225, 235, 245)
+                        } else {
+                            rgb565(24, 30, 38)
+                        };
+                        for px in &mut row_fb[x..end] {
                             *px = blend_rgb565(*px, dither, 2);
                         }
                     }
-                } else {
-                    for (x, px) in row_fb.iter_mut().enumerate() {
-                        let mut c = *px;
-                        let xd = x.min(sw - 1 - x);
-                        if xd < corner_x && (yd * corner_x + xd * corner_y) < (corner_x * corner_y) {
-                            // Subtle 7/8 optical corner darkening (cleaner than analog CRT border)
-                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                        }
-                        s ^= s << 13;
-                        s ^= s >> 17;
-                        s ^= s << 5;
-                        if (s & 0xFF) == 0 {
-                            let dither = if (s & 0x100) != 0 {
-                                rgb565(225, 235, 245)
-                            } else {
-                                rgb565(24, 30, 38)
-                            };
-                            c = blend_rgb565(c, dither, 2);
-                        }
-                        *px = c;
-                    }
+                    x = end;
                 }
             }
             self.rng_state = s;
@@ -4517,8 +4591,6 @@ impl Renderer {
         let hdz_dark_mag = rgb565(58, 12, 68);
         let hdz_dark_grn = rgb565(12, 56, 28);
 
-        // Slice-band trigger threshold (out of 1024): sparse crisp stripes in mild breakup,
-        // dense horizontal digital snow & macroblock slices in heavy interference.
         let slice_trig = if noise_lvl < 110 {
             16 + ((noise_lvl * noise_lvl) >> 6)
         } else {
@@ -4526,11 +4598,8 @@ impl Renderer {
         }
         .min(720);
 
-        // Ambient isolated digital sparkle probability (out of 1024) on clean rows between slices
         let bg_sparkle_prob = (noise_lvl >> 3).min(42);
-        // Inside an active error slice, sparkle density scales sharply with interference
         let slice_sparkle_prob = (42 + (noise_lvl * 3) / 2).min(620);
-        // Horizontal digital macroblock corruption begins above moderate interference (> ~0.20)
         let block_trig = if noise_lvl > 52 {
             ((noise_lvl - 52) >> 1).min(140)
         } else {
@@ -4539,21 +4608,19 @@ impl Renderer {
         let max_block_w = ((4 + (noise_lvl as usize >> 5)) * scale).max(2);
 
         let mut slice_rows_left: usize = 0;
-        // 0 = clean progressive row, 1 = digital sparkle stripe, 2 = YUV chroma/macroblock glitch slice, 3 = dropout strip
         let mut slice_mode: u8 = 0;
         let mut slice_tint: u16 = hdz_magenta;
 
         for y in 0..sh {
             let row = y * sw;
             let yd = y.min(sh - 1 - y);
-            let in_cy = yd < corner_y;
 
             if slice_rows_left == 0 {
                 s ^= s << 13;
                 s ^= s >> 17;
                 s ^= s << 5;
                 if (s & 0x3FF) < slice_trig {
-                    let h_blocks = ((s >> 10) as usize % 3) + 1;
+                    let h_blocks = ((s >> 10) as usize & 3).min(2) + 1;
                     slice_rows_left = (h_blocks * 2 * scale).max(1);
                     let kind = (s >> 14) & 7;
                     slice_mode = if noise_lvl > 192 && kind == 0 {
@@ -4571,105 +4638,128 @@ impl Renderer {
                     };
                 } else {
                     slice_mode = 0;
-                    slice_rows_left = ((s >> 12) as usize % (3 * scale)) + 1;
+                    slice_rows_left = ((((s >> 12) as usize & 3) * scale) >> 1) + scale;
                 }
             }
             slice_rows_left = slice_rows_left.saturating_sub(1);
 
-            let mut hold_rem: usize = 0;
-            let mut hold_col: u16 = 0;
-            let mut hold_chroma_blend = false;
-
             let row_fb = &mut self.fb[row..row + sw];
-            for (x, px) in row_fb.iter_mut().enumerate() {
-                let mut c = *px;
-                if in_cy {
-                    let xd = x.min(sw - 1 - x);
-                    if xd < corner_x && (yd * corner_x + xd * corner_y) < (corner_x * corner_y) {
-                        c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                    }
-                }
 
-                if hold_rem > 0 {
-                    hold_rem -= 1;
-                    c = if hold_chroma_blend {
-                        blend_rgb565(c, hold_col, 4)
-                    } else {
-                        hold_col
-                    };
-                } else {
+            // Optical corner darkening only on corner rows (zero cost on middle 84% of rows)
+            if yd < corner_y {
+                let lim = ((corner_y - yd) * corner_x) / corner_y;
+                let left_end = lim.min(sw);
+                for px in &mut row_fb[..left_end] {
+                    let c = *px;
+                    *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                }
+                let right_start = sw.saturating_sub(lim).max(left_end);
+                for px in &mut row_fb[right_start..sw] {
+                    let c = *px;
+                    *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                }
+            }
+
+            // Row-dispatched, scale-chunked span loops (constant-time regardless of interference level)
+            let mut x = 0usize;
+            if slice_mode == 0 {
+                // Fast clean-row path: sparse isolated digital sparklies only
+                while x < sw {
+                    let end = (x + scale).min(sw);
                     s ^= s << 13;
                     s ^= s >> 17;
                     s ^= s << 5;
-                    let r10 = s & 0x3FF;
-
-                    if slice_mode == 3 {
-                        // Extreme signal-loss horizontal digital slice dropout (no V-sync roll)
-                        if r10 < 520 {
-                            let pick = (s >> 10) & 7;
-                            c = match pick {
-                                0 => hdz_magenta,
-                                1 => hdz_green,
-                                2 => rgb565(240, 245, 255),
-                                3 | 4 => hdz_dark_mag,
-                                5 => hdz_dark_grn,
-                                _ => rgb565(10, 12, 16),
-                            };
-                        } else {
-                            c = blend_rgb565(c, slice_tint, 5);
-                        }
-                    } else if slice_mode > 0 {
-                        if slice_mode == 2 && block_trig > 0 && r10 < block_trig {
-                            // Corrupted HDZero FEC macroblock: horizontal sample-and-hold or YUV chroma shift
-                            hold_rem = ((((s >> 10) as usize & 0xFF) * max_block_w) >> 8) + (2 * scale);
-                            if (s & 0x8000) != 0 && noise_lvl > 115 {
-                                // Frozen pixel-hold tile with subtle chroma corruption
-                                hold_col = blend_rgb565(c, slice_tint, 3);
-                                hold_chroma_blend = false;
-                                c = hold_col;
-                            } else {
-                                // Translucent YUV green/magenta block so gates & world stay visible underneath
-                                hold_col = slice_tint;
-                                hold_chroma_blend = true;
-                                c = blend_rgb565(c, hold_col, 4);
-                            }
-                        } else if r10 < slice_sparkle_prob {
-                            // Crisp 1-2px HDZero digital sparklies (white / black / RGB chroma bit-errors)
-                            let sp = (s >> 10) & 15;
-                            let sp_col = match sp {
-                                0..=4 => rgb565(245, 250, 255), // Crisp white digital sparkle
-                                5..=8 => rgb565(10, 12, 18),    // Deep black bit-drop
-                                9..=11 => hdz_magenta,          // Signature HDZero magenta sparkle
-                                12..=13 => hdz_green,           // Signature HDZero green sparkle
-                                _ => hdz_cyan,                  // Cyan chroma bit-error
-                            };
-                            if noise_lvl > 120 || (s & 0x1000) != 0 {
-                                c = sp_col;
-                                if scale > 1 || (s & 0x2000) != 0 {
-                                    hold_rem = scale;
-                                    hold_col = sp_col;
-                                    hold_chroma_blend = false;
-                                }
-                            } else {
-                                c = ((c >> 1) & 0x7BEF) + ((sp_col >> 1) & 0x7BEF);
-                            }
-                        }
-                    } else if r10 < bg_sparkle_prob {
-                        // Sparse isolated digital sparklies on clean rows (preserves crisp color!)
+                    if (s & 0x3FF) < bg_sparkle_prob {
                         let sp_col = match (s >> 10) & 7 {
                             0..=3 => rgb565(242, 248, 255),
                             4..=5 => rgb565(14, 16, 22),
                             6 => hdz_magenta,
                             _ => hdz_green,
                         };
-                        c = if noise_lvl > 135 {
-                            sp_col
+                        if noise_lvl > 135 {
+                            row_fb[x..end].fill(sp_col);
                         } else {
-                            ((c >> 1) & 0x7BEF) + ((sp_col >> 1) & 0x7BEF)
+                            let sp_half = (sp_col >> 1) & 0x7BEF;
+                            for px in &mut row_fb[x..end] {
+                                *px = ((*px >> 1) & 0x7BEF) + sp_half;
+                            }
+                        }
+                    }
+                    x = end;
+                }
+            } else if slice_mode == 3 {
+                // Extreme signal-loss horizontal digital slice dropout (scale-chunked)
+                let tint_half = (slice_tint >> 1) & 0x7BEF;
+                while x < sw {
+                    let end = (x + scale).min(sw);
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    if (s & 0x3FF) < 520 {
+                        let col = match (s >> 10) & 7 {
+                            0 => hdz_magenta,
+                            1 => hdz_green,
+                            2 => rgb565(240, 245, 255),
+                            3 | 4 => hdz_dark_mag,
+                            5 => hdz_dark_grn,
+                            _ => rgb565(10, 12, 16),
                         };
+                        row_fb[x..end].fill(col);
+                    } else {
+                        for px in &mut row_fb[x..end] {
+                            *px = ((*px >> 1) & 0x7BEF) + tint_half;
+                        }
+                    }
+                    x = end;
+                }
+            } else {
+                // Active error slice (mode 1 = sparkle stripe, mode 2 = FEC macroblock + sparkle)
+                let allow_blocks = slice_mode == 2 && block_trig > 0;
+                let tint_half = (slice_tint >> 1) & 0x7BEF;
+                while x < sw {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    let r10 = s & 0x3FF;
+                    if allow_blocks && r10 < block_trig {
+                        let len = ((((s >> 10) as usize & 0xFF) * max_block_w) >> 8) + (2 * scale);
+                        let end = (x + len).min(sw);
+                        if (s & 0x8000) != 0 && noise_lvl > 115 {
+                            let hold_col = blend_rgb565(row_fb[x], slice_tint, 3);
+                            row_fb[x..end].fill(hold_col);
+                        } else {
+                            for px in &mut row_fb[x..end] {
+                                *px = ((*px >> 1) & 0x7BEF) + tint_half;
+                            }
+                        }
+                        x = end;
+                    } else if r10 < slice_sparkle_prob {
+                        let sp_col = match (s >> 10) & 15 {
+                            0..=4 => rgb565(245, 250, 255),
+                            5..=8 => rgb565(10, 12, 18),
+                            9..=11 => hdz_magenta,
+                            12..=13 => hdz_green,
+                            _ => hdz_cyan,
+                        };
+                        let len = if noise_lvl > 120 || (s & 0x1000) != 0 {
+                            if scale > 1 || (s & 0x2000) != 0 { scale * 2 } else { scale }
+                        } else {
+                            scale
+                        };
+                        let end = (x + len).min(sw);
+                        if noise_lvl > 120 || (s & 0x1000) != 0 {
+                            row_fb[x..end].fill(sp_col);
+                        } else {
+                            let sp_half = (sp_col >> 1) & 0x7BEF;
+                            for px in &mut row_fb[x..end] {
+                                *px = ((*px >> 1) & 0x7BEF) + sp_half;
+                            }
+                        }
+                        x = end;
+                    } else {
+                        x = (x + scale).min(sw);
                     }
                 }
-                *px = c;
             }
         }
         self.rng_state = s;
