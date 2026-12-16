@@ -473,12 +473,12 @@ impl AxisRates {
             }
             RateField::Expo => {
                 let Ok(v) = s.parse::<f32>() else { return false };
-                let pct = if s.contains('.') && v <= 1.0 {
+                let hundredths = if (0.0..=1.0).contains(&v) {
                     (v * 100.0).round() as i32
                 } else {
                     v.round() as i32
                 };
-                self.expo = pct.clamp(Self::EXPO_MIN as i32, Self::EXPO_MAX as i32) as u8;
+                self.expo = hundredths.clamp(Self::EXPO_MIN as i32, Self::EXPO_MAX as i32) as u8;
                 true
             }
         }

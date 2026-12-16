@@ -5628,7 +5628,7 @@ impl Renderer {
             RateAxisTab::Pitch => "PIT",
             RateAxisTab::Yaw => "YAW",
         };
-        let max_txt = format!("MAX:{} E:{}%", sel_rates.max, sel_rates.expo);
+        let max_txt = format!("MAX:{} E:{:.2}", sel_rates.max, sel_rates.expo as f32 / 100.0);
         self.ui_draw_text(x + 6, y + h - 19, &mid_txt, accent, 1, false);
         self.ui_draw_text(x + w - 24, y + h - 19, axis_short, ui.muted, 1, false);
         self.ui_draw_text(x + 6, y + h - 10, &max_txt, ui.title, 1, false);
@@ -6623,9 +6623,9 @@ impl Renderer {
                         "Expo",
                         RateField::Expo,
                         if cfg.rate_field_mixed_on_all(rate_axis, RateField::Expo) {
-                            format!("MIX {}%", ar.expo)
+                            format!("MIX {:.2}", ar.expo as f32 / 100.0)
                         } else {
-                            format!("{}%", ar.expo)
+                            format!("{:.2}", ar.expo as f32 / 100.0)
                         },
                         (ar.expo as f32 / AxisRates::EXPO_MAX as f32).clamp(0.0, 1.0),
                     ),
