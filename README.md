@@ -66,14 +66,14 @@ Controllers: Bluetooth or USB evdev devices are hot-plugged (RadioMaster Pocket 
 cargo test
 cargo run --release -- --bench
 cargo build --release --target aarch64-unknown-linux-musl
-bash ./package.sh            # -> dist/stickzero_0.2.0_arm64.deb
+bash ./package.sh            # -> dist/stickzero_0.2.1_arm64.deb
 ```
 
 To install on the CardputerZero:
 
 ```bash
-curl -fLO https://raw.githubusercontent.com/TacoDelPaco/stickzero/main/dist/stickzero_0.2.0_arm64.deb \
-  && sudo dpkg -i stickzero_0.2.0_arm64.deb \
+curl -fLO https://raw.githubusercontent.com/TacoDelPaco/stickzero/main/dist/stickzero_0.2.1_arm64.deb \
+  && sudo dpkg -i stickzero_0.2.1_arm64.deb \
   && systemctl --user restart APPLaunch.service
 # or from a PC:  ./deploy.sh pi@cardputerzero.local   |   ./deploy.sh adb
 ```
