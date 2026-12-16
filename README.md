@@ -35,7 +35,7 @@ Inspired by [StickTime-Pi](https://github.com/juricabi/sticktime-pi), StickZero 
 - **Props in view:** propellers become visible in the camera feed at low camera tilt angles.
 - **VTX power** (Pit / 25 / 100 / 200 / 400 mW) changes RF range, occlusion breakup and idle current draw.
 - **End-of-flight stats:** Betaflight-style stats open automatically when you disarm on a low battery or the pack runs empty.
-- **Render styles:** Cel-Shaded (default), Comic Ink and Classic. Flight themes: Summer, Evening, Night and Wireframe. Menu themes: Monokai and StickTime.
+- **Render styles:** Cel-Shaded (default), Comic Ink and Classic. Flight themes: Summer, Evening, Night and Wireframe. Menu themes: Monokai, StickTime and **OLED Black** (`#000000` background). **OLED Care** (`Settings → System`) adds ±2 px OSD/UI pixel shift, dimmed OSD and true-black menu backdrops.
 - **Blackbox DVR:** RAM ring-buffer recording, an in-app replay viewer, and one-key export (`E`) to `.mp4` via ffmpeg, or to the built-in MJPEG `.avi` encoder if ffmpeg isn't installed.
 
 ## Controls (CardputerZero keyboard, Fn-free)

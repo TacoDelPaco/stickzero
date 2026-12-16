@@ -716,6 +716,7 @@ impl RenderStyle {
 pub enum UiTheme {
     Monokai,
     StickTime,
+    OledBlack,
 }
 
 impl UiTheme {
@@ -723,13 +724,99 @@ impl UiTheme {
         match self {
             Self::Monokai => "Monokai",
             Self::StickTime => "StickTime",
+            Self::OledBlack => "OLED Black",
         }
     }
 
-    pub fn toggle(self) -> Self {
+    pub fn next(self) -> Self {
         match self {
             Self::Monokai => Self::StickTime,
+            Self::StickTime => Self::OledBlack,
+            Self::OledBlack => Self::Monokai,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Monokai => Self::OledBlack,
             Self::StickTime => Self::Monokai,
+            Self::OledBlack => Self::StickTime,
+        }
+    }
+}
+
+/// OLED display protection & power-saving mode (for HDMI OLED monitors / OLED FPV goggles).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OledCare {
+    /// Standard rendering (no pixel shift or OSD dimming).
+    Off,
+    /// Gentle +/-2 UI pixel orbit on static flight OSD and menu chrome every ~15 s.
+    Shift,
+    /// Pixel shift + ~72% luminance OSD dimming + true #000000 black menu backdrops.
+    Full,
+}
+
+impl OledCare {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Shift => "Pixel Shift",
+            Self::Full => "Full Care",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Off => "Standard",
+            Self::Shift => "OSD+UI orbit",
+            Self::Full => "Shift+Dim+#000",
+        }
+    }
+
+    #[inline]
+    pub const fn pixel_shift(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline]
+    pub const fn dim_osd(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    #[inline]
+    pub const fn black_menu_bg(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Shift,
+            Self::Shift => Self::Full,
+            Self::Full => Self::Off,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Off => Self::Full,
+            Self::Shift => Self::Off,
+            Self::Full => Self::Shift,
+        }
+    }
+
+    pub fn serialize(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shift => "shift",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(v: &str) -> Self {
+        match v {
+            "shift" | "pixel_shift" => Self::Shift,
+            "full" | "on" | "1" => Self::Full,
+            _ => Self::Off,
         }
     }
 }
@@ -1627,6 +1714,8 @@ pub struct Config {
     pub bt_wifi_autopause: bool,
     /// Auto DVR: record lightweight blackbox flight replays in the background during flight.
     pub auto_dvr: bool,
+    /// OLED burn-in protection & true-black power saving (for OLED HDMI monitors/goggles).
+    pub oled_care: OledCare,
     pub best_laps_ms: [u32; NUM_TRACKS],
     pub best_freestyle_scores: [u32; NUM_TRACKS],
     pub best_race_scores: [u32; NUM_TRACKS],
@@ -1699,6 +1788,7 @@ impl Default for Config {
             imu_briefing_seen: false,
             bt_wifi_autopause: true,
             auto_dvr: true,
+            oled_care: OledCare::Off,
             best_laps_ms: [0; NUM_TRACKS],
             best_freestyle_scores: [0; NUM_TRACKS],
             best_race_scores: [0; NUM_TRACKS],
@@ -2020,8 +2110,10 @@ impl Config {
                 "render_style" => cfg.render_style = RenderStyle::parse(v),
                 "ui_theme" => cfg.ui_theme = match v {
                     "sticktime" | "classic" => UiTheme::StickTime,
+                    "oled_black" | "oled" => UiTheme::OledBlack,
                     _ => UiTheme::Monokai,
                 },
+                "oled_care" => cfg.oled_care = OledCare::parse(v),
                 "detail_high" => cfg.detail_high = v != "0",
                 "sky_detail" => cfg.sky_detail = v != "0",
                 "analog_filter" => cfg.analog_filter = v != "0",
@@ -2209,7 +2301,9 @@ impl Config {
         let ui = match self.ui_theme {
             UiTheme::Monokai => "monokai",
             UiTheme::StickTime => "sticktime",
+            UiTheme::OledBlack => "oled_black",
         };
+        let oled_care = self.oled_care.serialize();
         let so = match self.stick_overlay {
             StickOverlay::Off => "off",
             StickOverlay::Dot => "dot",
@@ -2234,7 +2328,7 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nvtx_power={vtx}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ncamera_profile={cam_prof}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_temp={}\nosd_craft_speed={}\nosd_warnings={}\nosd_bot_names={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_output_mode={hdmi_out}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\nbest_fs0={}\nbest_fs1={}\nbest_fs2={}\nbest_fs3={}\nbest_fs4={}\nbest_fs5={}\nbest_race0={}\nbest_race1={}\nbest_race2={}\nbest_race3={}\nbest_race4={}\nbest_race5={}\n",
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nvtx_power={vtx}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ncamera_profile={cam_prof}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\noled_care={oled_care}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_temp={}\nosd_craft_speed={}\nosd_warnings={}\nosd_bot_names={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_output_mode={hdmi_out}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\nbest_fs0={}\nbest_fs1={}\nbest_fs2={}\nbest_fs3={}\nbest_fs4={}\nbest_fs5={}\nbest_race0={}\nbest_race1={}\nbest_race2={}\nbest_race3={}\nbest_race4={}\nbest_race5={}\n",
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -2694,6 +2788,36 @@ mod tests {
         assert_eq!(loaded.camera_profile, CameraProfile::Pinchy);
         assert!(!loaded.osd_temp);
         assert!(!loaded.osd_bot_names);
+    }
+
+    #[test]
+    fn test_oled_theme_and_care_roundtrip() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.oled_care, OledCare::Off);
+        assert_eq!(UiTheme::Monokai.next(), UiTheme::StickTime);
+        assert_eq!(UiTheme::StickTime.next(), UiTheme::OledBlack);
+        assert_eq!(UiTheme::OledBlack.next(), UiTheme::Monokai);
+        assert_eq!(UiTheme::Monokai.prev(), UiTheme::OledBlack);
+
+        for mode in [OledCare::Off, OledCare::Shift, OledCare::Full] {
+            assert_eq!(OledCare::parse(mode.serialize()), mode);
+            assert_eq!(mode.next().prev(), mode);
+        }
+        assert!(!OledCare::Off.pixel_shift());
+        assert!(OledCare::Shift.pixel_shift());
+        assert!(!OledCare::Shift.dim_osd());
+        assert!(OledCare::Full.pixel_shift());
+        assert!(OledCare::Full.dim_osd());
+        assert!(OledCare::Full.black_menu_bg());
+
+        cfg.ui_theme = UiTheme::OledBlack;
+        cfg.oled_care = OledCare::Full;
+        let text = cfg.serialize_to_string();
+        assert!(text.contains("ui_theme=oled_black"));
+        assert!(text.contains("oled_care=full"));
+        let reloaded = Config::parse_from_str(&text);
+        assert_eq!(reloaded.ui_theme, UiTheme::OledBlack);
+        assert_eq!(reloaded.oled_care, OledCare::Full);
     }
 }
 

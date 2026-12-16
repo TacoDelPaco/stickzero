@@ -118,7 +118,7 @@ impl SettingsTab {
             Self::Rates => 5,
             Self::Camera => 4,
             Self::Osd => 12,
-            Self::System => 12,
+            Self::System => 13,
         }
     }
 }
@@ -289,7 +289,36 @@ fn ui_colors(theme: UiTheme) -> UiColors {
             warn: rgb565(240, 160, 50),
             accent: rgb565(90, 220, 255),
         },
+        // True #000000 OLED Black palette: turns OLED background pixels completely OFF
+        // and uses calm, slightly toned-down accents to minimize static burn-in & power draw.
+        UiTheme::OledBlack => UiColors {
+            bg: rgb565(0, 0, 0),
+            header_bg: rgb565(0, 0, 0),
+            header_line: rgb565(72, 188, 224),
+            title: rgb565(204, 210, 218),
+            brand_zero: rgb565(72, 188, 224),
+            tag: rgb565(82, 192, 228),
+            sel_bg: rgb565(18, 22, 28),
+            sel_border: rgb565(90, 200, 235),
+            sel_label: rgb565(120, 220, 125),
+            sel_val: rgb565(225, 230, 236),
+            label: rgb565(170, 178, 190),
+            val: rgb565(220, 168, 68),
+            muted: rgb565(96, 104, 116),
+            ok: rgb565(105, 215, 110),
+            warn: rgb565(225, 145, 58),
+            accent: rgb565(155, 130, 225),
+        },
     }
+}
+
+/// Scale an RGB565 color to ~72% luminance for OLED Full Care OSD dimming (zero-alloc integer math).
+#[inline(always)]
+const fn dim_rgb565_72(c: u16) -> u16 {
+    let r = (((c >> 11) & 0x1F) * 23) >> 5;
+    let g = (((c >> 5) & 0x3F) * 23) >> 5;
+    let b = ((c & 0x1F) * 23) >> 5;
+    (r << 11) | (g << 5) | b
 }
 
 #[derive(Copy, Clone)]
@@ -703,6 +732,9 @@ pub struct Renderer {
     hdzero_vtx_temp_c: f32,
     /// Reusable 1-row scratch buffer for zero-allocation analog H-sync tearing.
     row_scratch: Vec<u16>,
+    /// Current OLED burn-in protection pixel shift offset in virtual UI pixels (`-2..=2`).
+    oled_menu_ox: i32,
+    oled_menu_oy: i32,
 }
 
 impl Renderer {
@@ -736,7 +768,34 @@ impl Renderer {
             analog_frame: 0,
             hdzero_vtx_temp_c: 42.0,
             row_scratch: vec![0u16; w],
+            oled_menu_ox: 0,
+            oled_menu_oy: 0,
         }
+    }
+
+    /// Deterministic 16-step +/-2 UI pixel orbit (1 step every 15 s) for OLED burn-in protection.
+    #[inline]
+    pub fn oled_orbit_offset(time_secs: f32) -> (i32, i32) {
+        const ORBIT: [(i32, i32); 16] = [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (1, 2),
+            (0, 2),
+            (-1, 2),
+            (-2, 2),
+            (-2, 1),
+            (-2, 0),
+            (-2, -1),
+            (-2, -2),
+            (-1, -2),
+            (0, -2),
+            (1, -2),
+        ];
+        let step = ((time_secs.max(0.0) / 15.0) as usize) % ORBIT.len();
+        ORBIT[step]
     }
 
     /// Updates the Wi-Fi radio snapshot shown in menus (cheap copy, no allocation).
@@ -800,7 +859,10 @@ impl Renderer {
     #[inline(always)]
     fn ui_origin(&self) -> (i32, i32) {
         let s = self.ui_scale();
-        ((self.w() - UI_W * s) / 2, (self.h() - UI_H * s) / 2)
+        (
+            (self.w() - UI_W * s) / 2 + self.oled_menu_ox * s,
+            (self.h() - UI_H * s) / 2 + self.oled_menu_oy * s,
+        )
     }
 
     fn ui_fill_rect(&mut self, vx: i32, vy: i32, vw: i32, vh: i32, color: u16) {
@@ -4758,11 +4820,13 @@ impl Renderer {
         frame_ms: f32,
         bots: Option<&BotSwarm>,
     ) {
-        let white = rgb565(255, 255, 255);
-        let cyan = rgb565(120, 240, 255);
-        let yellow = rgb565(255, 225, 65);
-        let green = rgb565(85, 255, 120);
-        let red = rgb565(255, 70, 70);
+        let dim = cfg.oled_care.dim_osd();
+        let col = |c: u16| if dim { dim_rgb565_72(c) } else { c };
+        let white = col(rgb565(255, 255, 255));
+        let cyan = col(rgb565(120, 240, 255));
+        let yellow = col(rgb565(255, 225, 65));
+        let green = col(rgb565(85, 255, 120));
+        let red = col(rgb565(255, 70, 70));
         let batt_on = cfg.battery_pack != BatteryPack::Off;
         let is_hdzero = cfg.camera_profile.resolve(cfg.quad) == CameraProfile::HdZero;
         let vtx_lq = if cfg.analog_filter { self.current_vtx_lq() } else { 100 };
@@ -4770,8 +4834,18 @@ impl Renderer {
         let w = self.w();
         let h = self.h();
         let s = self.ui_scale();
-        let cx = w / 2;
-        let cy = h / 2;
+        let (ox, oy) = if cfg.oled_care.pixel_shift() {
+            let (dx, dy) = Self::oled_orbit_offset(quad.flight_time);
+            (dx * s, dy * s)
+        } else {
+            (0, 0)
+        };
+        let cx = w / 2 + ox;
+        let cy = h / 2 + oy;
+        let lx = 4 * s + ox;
+        let rx = w + ox;
+        let top = oy;
+        let bot = h + oy;
 
         // Post-Flight Betaflight Stats Card when Disarmed after flying or when Battery is Empty!
         // Disabled while upside down or crashed so crash-flip / turtle recovery isn't obstructed.
@@ -4817,7 +4891,7 @@ impl Renderer {
             } else {
                 (cfg.flight_mode.name(), white)
             };
-            self.draw_text(4 * s, 3 * s, mode_str, mode_col, s, true);
+            self.draw_text(lx, top + 3 * s, mode_str, mode_col, s, true);
             if cfg.game_mode == GameMode::Race {
                 let g_str = if cfg.race_laps > 0 {
                     let cur_lap = quad.lap.min(cfg.race_laps as u32);
@@ -4825,17 +4899,17 @@ impl Renderer {
                 } else {
                     format!("G {}/{} L{}", quad.next_gate + 1, track.gates.len(), quad.lap)
                 };
-                self.draw_text(4 * s, 13 * s, &g_str, yellow, s, true);
+                self.draw_text(lx, top + 13 * s, &g_str, yellow, s, true);
                 let s_str = if let Some(swarm) = bots.filter(|b| b.is_active(cfg)) {
                     let rank = swarm.player_rank(quad, track);
                     format!("PTS {} P{}/3", quad.score, rank)
                 } else {
                     format!("PTS {}", quad.score)
                 };
-                self.draw_text(4 * s, 23 * s, &s_str, green, s, true);
+                self.draw_text(lx, top + 23 * s, &s_str, green, s, true);
             } else {
                 let s_str = format!("PTS {}", quad.score);
-                self.draw_text(4 * s, 13 * s, &s_str, yellow, s, true);
+                self.draw_text(lx, top + 13 * s, &s_str, yellow, s, true);
             }
         }
 
@@ -4844,17 +4918,17 @@ impl Renderer {
             if cfg.game_mode == GameMode::Race {
                 let mut tbuf = [0u8; 16];
                 let t_str = Self::fmt_osd_time(&mut tbuf, b"", quad.lap_time);
-                self.draw_text(cx - (t_str.len() as i32) * 3 * s, 3 * s, t_str, white, s, true);
+                self.draw_text(cx - (t_str.len() as i32) * 3 * s, top + 3 * s, t_str, white, s, true);
 
                 let mut tot_buf = [0u8; 16];
                 let tot_str = Self::fmt_osd_time(&mut tot_buf, b"TOT ", quad.race_time);
-                self.draw_text(cx - (tot_str.len() as i32) * 3 * s, 13 * s, tot_str, cyan, s, true);
+                self.draw_text(cx - (tot_str.len() as i32) * 3 * s, top + 13 * s, tot_str, cyan, s, true);
 
                 let best = cfg.best_laps_ms[cfg.track_index.min(cfg.best_laps_ms.len() - 1)];
                 if best > 0 {
                     let mut pb_buf = [0u8; 16];
                     let b_str = Self::fmt_osd_time(&mut pb_buf, b"PB ", best as f32 / 1000.0);
-                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, 23 * s, b_str, green, s, true);
+                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, top + 23 * s, b_str, green, s, true);
                 }
             } else {
                 let ft = quad.flight_time.max(0.0) as u32;
@@ -4868,11 +4942,11 @@ impl Renderer {
                     b'0' + (secs % 10),
                 ];
                 let t_str = std::str::from_utf8(&fbuf).unwrap_or("00:00");
-                self.draw_text(cx - 15 * s, 3 * s, t_str, white, s, true);
-                let top = cfg.top_score(cfg.track_index, GameMode::Freestyle);
-                if top > 0 {
-                    let b_str = format!("TOP {top}");
-                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, 13 * s, &b_str, green, s, true);
+                self.draw_text(cx - 15 * s, top + 3 * s, t_str, white, s, true);
+                let top_sc = cfg.top_score(cfg.track_index, GameMode::Freestyle);
+                if top_sc > 0 {
+                    let b_str = format!("TOP {top_sc}");
+                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, top + 13 * s, &b_str, green, s, true);
                 }
             }
         }
@@ -4881,26 +4955,26 @@ impl Renderer {
         let batt_osd = batt_on && cfg.osd_battery;
         if cfg.osd_throttle {
             let thr_str = format!("THR {:3}%", quad.throttle_pct);
-            self.draw_text(w - 52 * s, 3 * s, &thr_str, white, s, true);
+            self.draw_text(rx - 52 * s, top + 3 * s, &thr_str, white, s, true);
         }
         if batt_osd {
             let mah_str = format!("{:3.0}mAh", quad.mah_used);
-            self.draw_text(w - 40 * s, 13 * s, &mah_str, cyan, s, true);
+            self.draw_text(rx - 40 * s, top + 13 * s, &mah_str, cyan, s, true);
         }
         if cfg.debug_osd {
             let perf_str = format!("{}F {:.1}ms", fps, frame_ms);
             let pw = (perf_str.len() as i32) * 6 * s;
-            self.draw_text(w - pw - 4 * s, 23 * s, &perf_str, rgb565(180, 195, 210), s, true);
+            self.draw_text(rx - pw - 4 * s, top + 23 * s, &perf_str, col(rgb565(180, 195, 210)), s, true);
         }
 
         // Bottom-left: HDZero 4-Antenna Diversity / Analog VTX Link Quality + Betaflight Cell Voltage
-        let batt_y = if cfg.stick_overlay.is_visible() { h - 41 * s } else { h - 11 * s };
+        let batt_y = if cfg.stick_overlay.is_visible() { bot - 41 * s } else { bot - 11 * s };
         if is_hdzero {
-            let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_osd);
-            self.draw_hdzero_vtx_osd(4 * s, vtx_y, vtx_lq, quad.rot, s);
+            let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_osd) + oy;
+            self.draw_hdzero_vtx_osd(lx, vtx_y, vtx_lq, quad.rot, s);
         } else if cfg.analog_filter {
-            let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_osd);
-            self.draw_vtx_signal_osd(4 * s, vtx_y, vtx_lq, s);
+            let vtx_y = Self::osd_vtx_y(h, s, cfg.stick_overlay.is_visible(), batt_osd) + oy;
+            self.draw_vtx_signal_osd(lx, vtx_y, vtx_lq, s);
         }
         if batt_osd {
             let v_col = if quad.cell_voltage < 3.38 {
@@ -4911,26 +4985,26 @@ impl Renderer {
                 green
             };
             let v_str = format!("{:.2}V", quad.cell_voltage);
-            self.draw_text(4 * s, batt_y, &v_str, v_col, s, true);
+            self.draw_text(lx, batt_y, &v_str, v_col, s, true);
         }
 
         // Bottom-right: subtle blinking red REC dot while Auto DVR records.
         // Raised above the "IMU" tilt-pad label in IMU Mode so it is never covered.
         if self.dvr_rec_active {
-            let rec_y = Self::osd_rec_y(h, s, cfg.stick_overlay.is_visible(), imu_mode);
+            let rec_y = Self::osd_rec_y(h, s, cfg.stick_overlay.is_visible(), imu_mode) + oy;
             let blink = ((quad.flight_time * 2.0) as u32) & 1 == 0;
-            let dot_col = if blink { red } else { rgb565(135, 35, 35) };
-            self.fill_rect(w - 28 * s, rec_y + 2 * s, 4 * s, 4 * s, dot_col);
-            self.draw_text(w - 22 * s, rec_y, "REC", rgb565(255, 180, 180), s, true);
+            let dot_col = if blink { red } else { col(rgb565(135, 35, 35)) };
+            self.fill_rect(rx - 28 * s, rec_y + 2 * s, 4 * s, 4 * s, dot_col);
+            self.draw_text(rx - 22 * s, rec_y, "REC", col(rgb565(255, 180, 180)), s, true);
         }
 
         // Bottom-center: Betaflight Craft Name + Speed / Altitude
         if cfg.osd_craft_speed {
             let craft = cfg.quad.craft_name();
-            let craft_col = if is_hdzero { rgb565(180, 240, 255) } else { rgb565(215, 225, 235) };
-            self.draw_text(cx - (craft.len() as i32) * 3 * s, h - 20 * s, craft, craft_col, s, true);
+            let craft_col = col(if is_hdzero { rgb565(180, 240, 255) } else { rgb565(215, 225, 235) });
+            self.draw_text(cx - (craft.len() as i32) * 3 * s, bot - 20 * s, craft, craft_col, s, true);
             let spd = format!("{:3.0}KPH {:2.0}M", quad.speed_kmh(), (quad.pos.y - cfg.quad.collision_half_height()).max(0.0));
-            self.draw_text(cx - (spd.len() as i32) * 3 * s, h - 10 * s, &spd, white, s, true);
+            self.draw_text(cx - (spd.len() as i32) * 3 * s, bot - 10 * s, &spd, white, s, true);
         }
 
         // Center Betaflight Warnings & Score Popups
@@ -5012,18 +5086,18 @@ impl Renderer {
                 let blink = ((quad.flight_time * 5.0) as u32 + (self.analog_frame / 8)) & 1 == 0;
                 if blink {
                     let warn = "CORE OVERHEAT";
-                    self.draw_text(cx - (warn.len() as i32) * 3 * s, 32 * s, warn, red, s, true);
+                    self.draw_text(cx - (warn.len() as i32) * 3 * s, top + 32 * s, warn, red, s, true);
                 }
             } else if quad.combo_timer > 0.0 && !quad.combo_text.is_empty() {
                 let tw = (quad.combo_text.len() as i32) * 6 * s;
-                self.draw_text(cx - tw / 2, 32 * s, quad.combo_text, yellow, s, true);
+                self.draw_text(cx - tw / 2, top + 32 * s, quad.combo_text, yellow, s, true);
             } else if quad.on_ground && quad.inverted {
                 let prompt = if quad.arm_aux_connected {
                     "DISARM FOR CRASH FLIP"
                 } else {
                     "PRESS [Q] DISARM FOR TURTLE"
                 };
-                self.draw_text(cx - (prompt.len() as i32) * 3 * s, 32 * s, prompt, red, s, true);
+                self.draw_text(cx - (prompt.len() as i32) * 3 * s, top + 32 * s, prompt, red, s, true);
             } else if cfg.analog_filter && vtx_lq <= 40 {
                 let warn = if is_hdzero {
                     if vtx_lq <= 18 { "HDZ SIGNAL LOSS" } else { "HDZ LOW LINK" }
@@ -5034,12 +5108,12 @@ impl Renderer {
                 };
                 let wcol = if vtx_lq <= 18 { red } else { yellow };
                 if (self.analog_frame / 12) & 1 == 0 {
-                    self.draw_text(cx - (warn.len() as i32) * 3 * s, 32 * s, warn, wcol, s, true);
+                    self.draw_text(cx - (warn.len() as i32) * 3 * s, top + 32 * s, warn, wcol, s, true);
                 }
             } else if batt_on && quad.cell_voltage < 3.35 {
-                self.draw_text(cx - 24 * s, 32 * s, "LAND NOW", red, s, true);
+                self.draw_text(cx - 24 * s, top + 32 * s, "LAND NOW", red, s, true);
             } else if batt_on && quad.cell_voltage < 3.48 {
-                self.draw_text(cx - 33 * s, 32 * s, "LOW BATTERY", yellow, s, true);
+                self.draw_text(cx - 33 * s, top + 32 * s, "LOW BATTERY", yellow, s, true);
             }
         }
 
@@ -5050,21 +5124,21 @@ impl Renderer {
                 if show_trails {
                     self.push_stick_trail(0.0, quad.throttle_pct as f32 / 50.0 - 1.0, sticks.roll, sticks.pitch);
                 }
-                self.draw_imu_throttle_bar(4 * s, h - 30 * s, 14 * s, 26 * s, quad.throttle_pct, quad.imu_climb_cmd, quad.on_ground, s);
-                self.draw_text(w - 26 * s, h - 39 * s, "IMU", cyan, s, true);
-                self.draw_imu_tilt_box(w - 30 * s, h - 30 * s, 26 * s, sticks.roll, sticks.pitch, show_trails, s);
+                self.draw_imu_throttle_bar(lx, bot - 30 * s, 14 * s, 26 * s, quad.throttle_pct, quad.imu_climb_cmd, quad.on_ground, s);
+                self.draw_text(rx - 26 * s, bot - 39 * s, "IMU", cyan, s, true);
+                self.draw_imu_tilt_box(rx - 30 * s, bot - 30 * s, 26 * s, sticks.roll, sticks.pitch, show_trails, s);
             } else {
-                let lx = sticks.yaw;
-                let ly = sticks.throttle * 2.0 - 1.0;
-                let rx = sticks.roll;
-                let ry = sticks.pitch;
+                let slx = sticks.yaw;
+                let sly = sticks.throttle * 2.0 - 1.0;
+                let srx = sticks.roll;
+                let sry = sticks.pitch;
                 if cfg.stick_overlay == StickOverlay::Trails {
-                    self.push_stick_trail(lx, ly, rx, ry);
-                    self.draw_stick_box_trails(4 * s, h - 30 * s, 26 * s, lx, ly, true, s);
-                    self.draw_stick_box_trails(w - 30 * s, h - 30 * s, 26 * s, rx, ry, false, s);
+                    self.push_stick_trail(slx, sly, srx, sry);
+                    self.draw_stick_box_trails(lx, bot - 30 * s, 26 * s, slx, sly, true, s);
+                    self.draw_stick_box_trails(rx - 30 * s, bot - 30 * s, 26 * s, srx, sry, false, s);
                 } else {
-                    self.draw_stick_box(4 * s, h - 30 * s, 26 * s, lx, ly, s);
-                    self.draw_stick_box(w - 30 * s, h - 30 * s, 26 * s, rx, ry, s);
+                    self.draw_stick_box(lx, bot - 30 * s, 26 * s, slx, sly, s);
+                    self.draw_stick_box(rx - 30 * s, bot - 30 * s, 26 * s, srx, sry, s);
                 }
             }
         }
@@ -5301,7 +5375,23 @@ impl Renderer {
     // -----------------------------------------------------------------------
 
     /// Live orbiting 3D camera over the currently selected track, dimmed behind floating UI panels.
+    /// When `UiTheme::OledBlack` or `OledCare::Full` is active (outside the Gfx Style live preview),
+    /// renders a true `#000000` black backdrop to turn OLED pixels OFF and save power.
     fn render_menu_backdrop(&mut self, cfg: &Config, menu_time: f32, dim_alpha: u16) {
+        if cfg.oled_care.pixel_shift() {
+            let (ox, oy) = Self::oled_orbit_offset(menu_time);
+            self.oled_menu_ox = ox;
+            self.oled_menu_oy = oy;
+        } else {
+            self.oled_menu_ox = 0;
+            self.oled_menu_oy = 0;
+        }
+
+        if (cfg.ui_theme == UiTheme::OledBlack || cfg.oled_care.black_menu_bg()) && dim_alpha > 2 {
+            self.fb.fill(0);
+            return;
+        }
+
         let track = &TRACKS[cfg.track_index.min(TRACKS.len() - 1)];
         let (mut cx, mut cz) = (track.start_pos.x, track.start_pos.z + 24.0);
         if !track.gates.is_empty() {
@@ -6836,6 +6926,7 @@ impl Renderer {
                     "Wi-Fi",
                     "BT Auto-WiFi",
                     "Auto DVR",
+                    "OLED Care",
                 ];
                 const VISIBLE: usize = 7;
                 let total = labels.len();
@@ -6862,6 +6953,9 @@ impl Renderer {
                             let s = cfg.ui_theme.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                            if cfg.ui_theme == UiTheme::OledBlack {
+                                self.ui_draw_text(224, y + 2, "True #000", ui.tag, 1, false);
+                            }
                         }
                         1 => {
                             let s = cfg.render_style.name();
@@ -6920,9 +7014,15 @@ impl Renderer {
                             self.draw_toggle_pill(120, y, cfg.bt_wifi_autopause, ui, is_sel);
                             self.ui_draw_text(162, y + 2, "Off in BT flight", ui.muted, 1, false);
                         }
-                        _ => {
+                        11 => {
                             self.draw_toggle_pill(120, y, cfg.auto_dvr, ui, is_sel);
                             self.ui_draw_text(162, y + 2, "Bg Replay Rec", ui.muted, 1, false);
+                        }
+                        _ => {
+                            let s = cfg.oled_care.name();
+                            let d = if is_sel { format!("< {s} >") } else { s.to_string() };
+                            self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(218, y + 2, cfg.oled_care.hint(), ui.tag, 1, false);
                         }
                     }
                 }
@@ -7802,7 +7902,47 @@ mod tests {
         assert_eq!(SettingsTab::Rates.row_count(), 5);
         assert_eq!(SettingsTab::Camera.row_count(), 4);
         assert_eq!(SettingsTab::Osd.row_count(), 12);
-        assert_eq!(SettingsTab::System.row_count(), 12);
+        assert_eq!(SettingsTab::System.row_count(), 13);
+    }
+
+    #[test]
+    fn test_oled_black_backdrop_and_care_modes() {
+        let mut cfg = Config::default();
+        let input = InputManager::new();
+        let mut r = Renderer::with_size(320, 170);
+
+        // OLED Black theme renders true #000000 menu backdrop pixels
+        cfg.ui_theme = UiTheme::OledBlack;
+        r.render_main_menu(&cfg, 0, &input, None, 0.0);
+        let black_count = r.fb.iter().filter(|&&px| px == 0).count();
+        assert!(
+            black_count > (r.fb.len() / 2),
+            "OLED Black theme should keep majority of menu pixels true #000000 (got {black_count}/{})",
+            r.fb.len()
+        );
+
+        // Pixel shift orbit advances smoothly every 15s within +/-2 UI px
+        assert_eq!(Renderer::oled_orbit_offset(0.0), (0, 0));
+        assert_eq!(Renderer::oled_orbit_offset(15.0), (1, 0));
+        assert_eq!(Renderer::oled_orbit_offset(30.0), (2, 0));
+        assert_ne!(Renderer::oled_orbit_offset(0.0), Renderer::oled_orbit_offset(45.0));
+
+        // Dimming helper strictly reduces brightness while preserving non-zero colors
+        let white = rgb565(255, 255, 255);
+        let dimmed = dim_rgb565_72(white);
+        assert!(dimmed > 0 && dimmed < white);
+
+        // Full Care shifts + dims flight OSD without panicking at 1x and 2x scale
+        let track = &TRACKS[0];
+        let mut quad = QuadState::spawn(track, &cfg);
+        quad.armed = true;
+        quad.flight_time = 45.0;
+        cfg.oled_care = crate::config::OledCare::Full;
+        for (w, h) in [(320, 170), (640, 360)] {
+            let mut rf = Renderer::with_size(w, h);
+            rf.render_flight(&quad, &cfg, track, StickInput::default(), 60, 1.0);
+            rf.render_settings_menu(&cfg, SettingsTab::System, 12, false, RateAxisTab::All, None, false, None, 45.0);
+        }
     }
 
     #[test]

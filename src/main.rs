@@ -1450,7 +1450,13 @@ fn main() {
                             (SettingsTab::Osd, 11) => cfg.debug_osd = !cfg.debug_osd,
 
                             // SYSTEM tab
-                            (SettingsTab::System, 0) => cfg.ui_theme = cfg.ui_theme.toggle(),
+                            (SettingsTab::System, 0) => {
+                                cfg.ui_theme = if act.left {
+                                    cfg.ui_theme.prev()
+                                } else {
+                                    cfg.ui_theme.next()
+                                };
+                            }
                             (SettingsTab::System, 1) => {
                                 cfg.render_style = if act.left {
                                     cfg.render_style.prev()
@@ -1521,6 +1527,13 @@ fn main() {
                             }
                             (SettingsTab::System, 10) => cfg.bt_wifi_autopause = !cfg.bt_wifi_autopause,
                             (SettingsTab::System, 11) => cfg.auto_dvr = !cfg.auto_dvr,
+                            (SettingsTab::System, 12) => {
+                                cfg.oled_care = if act.left {
+                                    cfg.oled_care.prev()
+                                } else {
+                                    cfg.oled_care.next()
+                                };
+                            }
                             _ => {
                                 changed = false;
                             }
@@ -1812,7 +1825,7 @@ mod tests {
         // Inside any tab, Tab cycles through that tab's rows and loops without leaving the tab
         assert_eq!(SettingsTab::Camera.row_count(), 4);
         assert_eq!(SettingsTab::Osd.row_count(), 12);
-        assert_eq!(SettingsTab::System.row_count(), 12);
+        assert_eq!(SettingsTab::System.row_count(), 13);
         for tab in SettingsTab::ALL {
             let rows = tab.row_count();
             let mut r = (tab, 0usize, false);
