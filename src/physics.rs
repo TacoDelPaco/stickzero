@@ -7,7 +7,7 @@ use crate::config::{AuxBinding, BatteryPack, Config, FlightMode, GameMode, PropW
 use crate::input::{AuxInputs, FlightControlSource};
 use crate::math::{clampf, Quat, Vec3};
 use crate::tracks::{
-    GateKind, Track, GATE_BANNER_H, GATE_BANNER_HD, GATE_DIVE_HW, GATE_POST_HW, GATE_STILT_HW,
+    GateKind, StructureColor, Track, GATE_BANNER_H, GATE_BANNER_HD, GATE_DIVE_HW, GATE_POST_HW, GATE_STILT_HW,
     GATE_TOP_HW,
 };
 
@@ -15,6 +15,8 @@ pub const PHYSICS_HZ: f32 = 240.0;
 pub const PHYSICS_DT: f32 = 1.0 / PHYSICS_HZ;
 /// ~1.20g planted FPV gravity feel (compensates for wide FPV FOV so throttle cuts never feel floaty)
 const GRAVITY: f32 = 11.8;
+/// Per-second drag applied while brushing tree canopy tops/upper sides (branch snag feel).
+const CANOPY_SNAG_DRAG: f32 = 7.0;
 
 // Ducted tinywhoop aero & propulsion tuning (Air75 II / Meteor75 Pro II / 65mm Whoop)
 const WHOOP_EDGE_IDLE_K: f32 = 1.55;
@@ -1731,6 +1733,20 @@ impl QuadState {
                     &mut had_object_hit,
                     &mut max_impact_speed,
                 );
+                // Tree canopy tops/upper sides snag like branches: heavy drag on contact so
+                // skimming or punching into foliage feels sticky; full throttle still drags free.
+                if s.color == StructureColor::Foliage && s.min.y > 0.5 {
+                    let upper = self.pos.y > (s.min.y + s.max.y) * 0.5;
+                    if normal.y >= 0.70 || (upper && normal.y.abs() < 0.5) {
+                        let k = (1.0 - CANOPY_SNAG_DRAG * dt).max(0.0);
+                        self.vel.x *= k;
+                        self.vel.z *= k;
+                        if self.vel.y > 0.0 {
+                            self.vel.y *= (1.0 - CANOPY_SNAG_DRAG * 0.5 * dt).max(0.0);
+                        }
+                        self.omega = self.omega.scale(k);
+                    }
+                }
             }
         }
 
