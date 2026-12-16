@@ -1542,15 +1542,17 @@ impl QuadState {
             } else {
                 0.0
             };
-            let lat_orbit = if plane_speed > 2.2 {
-                (self.vel.dot(right_now).abs() / plane_speed).clamp(0.0, 1.0)
+            let lat_spd_f = ((plane_speed - 1.4) / 3.6).clamp(0.0, 1.0);
+            let lat_orbit = if plane_speed > 1.4 {
+                (self.vel.dot(right_now).abs() / plane_speed).clamp(0.0, 1.0) * lat_spd_f
             } else {
                 0.0
             };
             let mut plane_drag = v_plane.scale(-(k_edge * speed + duct_lin));
             // Weighted throw & fall authority for ducted whoops: relieve duct drag during falls,
             // upward ballistic throws, and banked/sideways lateral throws so flicks, trippy spins,
-            // powerloop tops, and sharp corner chops carry realistic lateral & vertical momentum.
+            // powerloop tops, and sharp corner chops carry realistic lateral & vertical momentum,
+            // while keeping vertical drag/lift completely smooth during powered sideways flight.
             if is_whoop {
                 let throw_relief = WHOOP_FALL_DRAG + (1.0 - WHOOP_FALL_DRAG) * active_prop;
                 let bank_throw = ((1.0 - up_now.y.abs()) * 1.45).clamp(0.0, 1.0).max(lat_orbit);
@@ -1558,9 +1560,11 @@ impl QuadState {
                 plane_drag.x *= horiz_relief;
                 plane_drag.z *= horiz_relief;
                 if self.vel.y < 0.0 && plane_drag.y > 0.0 {
-                    plane_drag.y *= WHOOP_FALL_DRAG;
+                    let fall_blend = ((-self.vel.y) / 2.5).clamp(0.0, 1.0);
+                    plane_drag.y *= 1.0 - fall_blend * (1.0 - throw_relief);
                 } else if self.vel.y > 0.0 && plane_drag.y < 0.0 {
-                    plane_drag.y *= throw_relief;
+                    let climb_blend = (self.vel.y / 2.5).clamp(0.0, 1.0);
+                    plane_drag.y *= 1.0 - climb_blend * (1.0 - throw_relief);
                 }
             }
             let drag_accel = plane_drag.add(v_axial.scale(-k_axial * speed));
@@ -1569,7 +1573,8 @@ impl QuadState {
             // - Near stationary 1g hover (`plane_speed < 2.4 m/s`), recirculating wake reduces viscous
             //   rotor bite (`hover_bite`) so the quad floats & drifts organically on its air cushion.
             // - In sharp high-speed turns and coordinated sideways orbital flight (`lat_orbit`),
-            //   lateral H-force relief allows sideways throws & trippy spins to carry clean momentum.
+            //   horizontal H-force relief allows sideways throws & trippy spins to carry clean momentum
+            //   without abruptly dropping vertical aerodynamic support.
             let active_g = ((thrust_mag - idle_thrust_est).max(0.0) / GRAVITY).clamp(0.0, 10.0);
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
             let base_grip = if is_whoop { WHOOP_BASE_GRIP } else { OPEN_BASE_GRIP };
@@ -1580,9 +1585,11 @@ impl QuadState {
                 1.0 / (1.0 + plane_speed * 0.05 * mass_ratio.sqrt())
             };
             let grip_mass_div = inertia_mult * if is_whoop { disc_loading.powf(0.45) } else { 1.0 };
-            let grip_coeff = (eff_grip * base_grip * active_g.sqrt() * hover_bite * slip_sat / grip_mass_div)
-                * (1.0 - 0.48 * lat_orbit);
-            let grip_accel = v_plane.scale(-grip_coeff);
+            let grip_coeff = eff_grip * base_grip * active_g.sqrt() * hover_bite * slip_sat / grip_mass_div;
+            let horiz_grip_scale = 1.0 - 0.48 * lat_orbit;
+            let mut grip_accel = v_plane.scale(-grip_coeff);
+            grip_accel.x *= horiz_grip_scale;
+            grip_accel.z *= horiz_grip_scale;
 
             // Realistic hover drift: self-induced downwash recirculation, ground-effect air-cushion
             // lateral slip near the floor, and gentle multi-frequency room/field air currents.
@@ -3864,6 +3871,65 @@ mod tests {
         assert!(
             quad.show_post_flight_stats(),
             "End-of-flight stats screen must appear when out of battery"
+        );
+    }
+
+    #[test]
+    fn test_sideways_flight_smooth_vertical_lift_no_abrupt_drop() {
+        let mut cfg = Config::default();
+        cfg.flight_mode = FlightMode::Acro;
+        cfg.prop_wash = PropWashLevel::Off;
+        let track = &TRACKS[0];
+
+        // Measure 1-substep vertical acceleration while banked 55 deg right and flying sideways
+        // just above vs just below vel.y = 0 and across plane_speed = 2.2 m/s.
+        let sample_ay = |vx: f32, vy: f32| -> f32 {
+            let mut c = cfg.clone();
+            let mut q = QuadState::spawn(track, &c);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 20.0, 0.0);
+            q.rot = Quat::from_axis_angle(Vec3::FORWARD, -55.0_f32.to_radians());
+            q.vel = Vec3::new(vx, vy, 0.0);
+            q.motor_thr = 0.55;
+            let stick = StickInput { throttle: 0.55, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+            q.step(stick, &mut c, track);
+            (q.vel.y - vy) / PHYSICS_DT
+        };
+
+        // 1. Continuity across vel.y = 0 during powered sideways flight (must not drop abruptly!)
+        let ay_pos = sample_ay(8.0, 0.02);
+        let ay_neg = sample_ay(8.0, -0.02);
+        assert!(
+            (ay_pos - ay_neg).abs() < 0.25,
+            "Powered sideways vertical accel must be continuous across vel.y=0 (got +{ay_pos:.2} vs {ay_neg:.2} m/s²)"
+        );
+
+        // 2. Continuity across plane_speed = 2.2 m/s (at 55 deg bank, vx=4.0 -> plane_speed≈2.3)
+        let ay_below = sample_ay(3.7, 0.0);
+        let ay_above = sample_ay(4.0, 0.0);
+        assert!(
+            (ay_below - ay_above).abs() < 0.35,
+            "Sideways vertical accel must be smooth across plane_speed=2.2 (got {ay_below:.2} vs {ay_above:.2} m/s²)"
+        );
+
+        // 3. Sustained powered sideways flight at 55 deg bank holds altitude instead of falling out of the sky
+        let mut q = QuadState::spawn(track, &cfg);
+        q.armed = true;
+        q.on_ground = false;
+        q.pos = Vec3::new(0.0, 20.0, 0.0);
+        q.rot = Quat::from_axis_angle(Vec3::FORWARD, -55.0_f32.to_radians());
+        q.vel = Vec3::new(6.0, 0.0, 0.0);
+        q.motor_thr = 0.58;
+        let stick = StickInput { throttle: 0.58, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..240 {
+            q.step(stick, &mut cfg, track);
+        }
+        assert!(
+            q.pos.y > 18.0 && q.vel.y > -2.0,
+            "Powered banked sideways flight should sustain altitude, got y={:.2}m vy={:.2}m/s",
+            q.pos.y,
+            q.vel.y
         );
     }
 }
