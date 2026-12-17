@@ -198,6 +198,54 @@ pub struct Track {
     pub structures: &'static [Structure],
 }
 
+impl Track {
+    /// Outer playable map boundary radius (meters from `start_pos` on the XZ plane).
+    /// Covers all gates and structure corners plus a 14 m outer perimeter margin (minimum 88 m).
+    /// Inside this radius video interference stays degraded-but-usable; flying further out
+    /// beyond this boundary ramps smoothly into full RF signal cutout.
+    pub fn map_bounds_radius(&self) -> f32 {
+        let sx = self.start_pos.x;
+        let sz = self.start_pos.z;
+        let mut max_r_sq = 0.0_f32;
+        for g in self.gates {
+            let dx = g.pos.x - sx;
+            let dz = g.pos.z - sz;
+            let r_sq = dx * dx + dz * dz;
+            if r_sq > max_r_sq {
+                max_r_sq = r_sq;
+            }
+        }
+        for s in self.structures {
+            for x in [s.min.x, s.max.x] {
+                for z in [s.min.z, s.max.z] {
+                    let dx = x - sx;
+                    let dz = z - sz;
+                    let r_sq = dx * dx + dz * dz;
+                    if r_sq > max_r_sq {
+                        max_r_sq = r_sq;
+                    }
+                }
+            }
+        }
+        (max_r_sq.sqrt() + 14.0).max(88.0)
+    }
+
+    /// Ambient 5 GHz U-NII-3 Wi-Fi noise environment (`0.0..=1.0`) for realistic VTX channel simulation.
+    /// Indoor/urban tracks carry heavy 5 GHz Wi-Fi traffic on Raceband R3-R6, while open fields are clean.
+    #[inline]
+    pub fn wifi_noise_level(&self) -> f32 {
+        match self.name {
+            "Whoop PVC" => 0.90,
+            "Bando" => 0.82,
+            "Playground" => 0.68,
+            "Figure 8" => 0.30,
+            "Dive Tower" => 0.22,
+            "Meadow Loop" => 0.15,
+            _ => 0.25,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Track 0: Meadow Loop (farmstead oval packed with fences, trees, hay & barn)
 // ---------------------------------------------------------------------------

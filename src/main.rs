@@ -32,7 +32,7 @@ use bt::{BtScanUi, BtScanner};
 use config::{
     next_race_laps, prev_race_laps, AuxBinding, BatteryPack, CameraProfile, Config, FlightMode,
     FovPreset, HdmiOutputMode, HdmiResolution, RateAxisTab, RateField, RenderStyle, StickOverlay,
-    ThrottleMode, UiTheme, VisualTheme, VtxPower,
+    ThrottleMode, UiTheme, VisualTheme, VtxAntenna, VtxChannel, VtxPower,
 };
 use display::{DisplayManager, SCREEN_H, SCREEN_W};
 use dvr::{DvrRecorder, ReplayClip, ReplayEntry};
@@ -608,6 +608,7 @@ fn main() {
     let mut fps_display = 60u32;
     let mut fps_timer = Instant::now();
     let mut last_render_ms = 1.0_f32;
+    let mut prev_aux_respawn_high = false;
 
     while RUNNING.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
@@ -634,6 +635,9 @@ fn main() {
             cfg.analog_filter && !cfg.camera_profile.is_hdzero_feed(cfg.quad),
         );
         input.poll(dt, in_menu, &cfg);
+        if in_menu {
+            prev_aux_respawn_high = input.aux_inputs(&cfg).respawn_switch == Some(true);
+        }
         let act = input.take_menu_actions();
 
         // BT Auto-WiFi: keep the shared 2.4 GHz radio quiet for the whole Bluetooth flight session
@@ -978,7 +982,7 @@ fn main() {
                 }
             }
             AppScreen::DroneTuning => {
-                const NUM_DRONE: usize = 12;
+                const NUM_DRONE: usize = 14;
                 if act.back {
                     cfg.save();
                     screen = sub_return;
@@ -1004,11 +1008,12 @@ fn main() {
                                 cfg.set_battery_pack(next_b);
                             }
                             2 => {
-                                cfg.prop_wash = if act.left {
-                                    cfg.prop_wash.prev()
+                                let next_ant: VtxAntenna = if act.left {
+                                    cfg.vtx_antenna.prev()
                                 } else {
-                                    cfg.prop_wash.next()
+                                    cfg.vtx_antenna.next()
                                 };
+                                cfg.set_antenna(next_ant);
                             }
                             3 => {
                                 let next_vtx: VtxPower = if act.left {
@@ -1019,6 +1024,21 @@ fn main() {
                                 cfg.vtx_power = next_vtx;
                             }
                             4 => {
+                                let next_ch: VtxChannel = if act.left {
+                                    cfg.vtx_channel.prev()
+                                } else {
+                                    cfg.vtx_channel.next()
+                                };
+                                cfg.vtx_channel = next_ch;
+                            }
+                            5 => {
+                                cfg.prop_wash = if act.left {
+                                    cfg.prop_wash.prev()
+                                } else {
+                                    cfg.prop_wash.next()
+                                };
+                            }
+                            6 => {
                                 let step: u16 = if cfg.weight_g <= 100 { 1 } else if cfg.weight_g <= 250 { 5 } else { 10 };
                                 cfg.weight_g = if act.left {
                                     cfg.weight_g.saturating_sub(step).max(15)
@@ -1026,7 +1046,7 @@ fn main() {
                                     (cfg.weight_g + step).min(1500)
                                 };
                             }
-                            5 => {
+                            7 => {
                                 let step: u16 = if cfg.thrust_g <= 300 { 5 } else if cfg.thrust_g <= 1000 { 20 } else { 100 };
                                 cfg.thrust_g = if act.left {
                                     cfg.thrust_g.saturating_sub(step).max(40)
@@ -1034,42 +1054,42 @@ fn main() {
                                     (cfg.thrust_g + step).min(8000)
                                 };
                             }
-                            6 => {
+                            8 => {
                                 cfg.air_drag = if act.left {
                                     cfg.air_drag.saturating_sub(2).max(5)
                                 } else {
                                     (cfg.air_drag + 2).min(100)
                                 };
                             }
-                            7 => {
+                            9 => {
                                 cfg.rotor_grip = if act.left {
                                     cfg.rotor_grip.saturating_sub(2)
                                 } else {
                                     (cfg.rotor_grip + 2).min(100)
                                 };
                             }
-                            8 => {
+                            10 => {
                                 cfg.motor_lag_ms = if act.left {
                                     cfg.motor_lag_ms.saturating_sub(1).max(5)
                                 } else {
                                     (cfg.motor_lag_ms + 1).min(45)
                                 };
                             }
-                            9 => {
+                            11 => {
                                 cfg.thr_mid = if act.left {
                                     cfg.thr_mid.saturating_sub(2).max(20)
                                 } else {
                                     (cfg.thr_mid + 2).min(70)
                                 };
                             }
-                            10 => {
+                            12 => {
                                 cfg.thr_expo = if act.left {
                                     cfg.thr_expo.saturating_sub(5)
                                 } else {
                                     (cfg.thr_expo + 5).min(80)
                                 };
                             }
-                            11 if act.select => {
+                            13 if act.select => {
                                 cfg.reset_drone_tuning();
                             }
                             _ => {}
@@ -1125,7 +1145,12 @@ fn main() {
                             input.recenter_imu();
                         }
                     }
-                    if act.respawn {
+                    let sticks = input.flight_sticks(&cfg);
+                    let aux = input.aux_inputs(&cfg);
+                    let respawn_high = aux.respawn_switch == Some(true);
+                    let aux_respawn = aux.respawn_trigger || (respawn_high && !prev_aux_respawn_high);
+                    prev_aux_respawn_high = respawn_high;
+                    if act.respawn || aux_respawn {
                         dvr.autosave_async();
                         dvr.reset_flight();
                         quad.respawn_at_start(track, &cfg);
@@ -1145,8 +1170,6 @@ fn main() {
                         quad.combo_timer = 0.9;
                     }
                     quad.imu_climb_cmd = input.imu_climb_cmd();
-                    let sticks = input.flight_sticks(&cfg);
-                    let aux = input.aux_inputs(&cfg);
                     if quad.apply_aux(aux, sticks, &mut cfg) {
                         audio.trigger_arm();
                     }
@@ -1439,6 +1462,14 @@ fn main() {
                                 cfg.camera_profile = next_cam;
                             }
                             (SettingsTab::Camera, 3) => cfg.analog_filter = !cfg.analog_filter,
+                            (SettingsTab::Camera, 4) => cfg.vtx_channel_sim = !cfg.vtx_channel_sim,
+                            (SettingsTab::Camera, 5) => {
+                                cfg.vtx_channel = if act.left {
+                                    cfg.vtx_channel.prev()
+                                } else {
+                                    cfg.vtx_channel.next()
+                                };
+                            }
 
                             // OSD tab
                             (SettingsTab::Osd, 0) => cfg.osd_enabled = !cfg.osd_enabled,
@@ -1448,10 +1479,11 @@ fn main() {
                             (SettingsTab::Osd, 4) => cfg.osd_throttle = !cfg.osd_throttle,
                             (SettingsTab::Osd, 5) => cfg.osd_battery = !cfg.osd_battery,
                             (SettingsTab::Osd, 6) => cfg.osd_temp = !cfg.osd_temp,
-                            (SettingsTab::Osd, 7) => cfg.osd_craft_speed = !cfg.osd_craft_speed,
-                            (SettingsTab::Osd, 8) => cfg.osd_warnings = !cfg.osd_warnings,
-                            (SettingsTab::Osd, 9) => cfg.osd_bot_names = !cfg.osd_bot_names,
-                            (SettingsTab::Osd, 10) => {
+                            (SettingsTab::Osd, 7) => cfg.osd_vtx_channel = !cfg.osd_vtx_channel,
+                            (SettingsTab::Osd, 8) => cfg.osd_craft_speed = !cfg.osd_craft_speed,
+                            (SettingsTab::Osd, 9) => cfg.osd_warnings = !cfg.osd_warnings,
+                            (SettingsTab::Osd, 10) => cfg.osd_bot_names = !cfg.osd_bot_names,
+                            (SettingsTab::Osd, 11) => {
                                 cfg.stick_overlay = if act.left {
                                     cfg.stick_overlay.prev()
                                 } else {
@@ -1459,7 +1491,7 @@ fn main() {
                                 };
                                 renderer.reset_stick_trail();
                             }
-                            (SettingsTab::Osd, 11) => cfg.debug_osd = !cfg.debug_osd,
+                            (SettingsTab::Osd, 12) => cfg.debug_osd = !cfg.debug_osd,
 
                             // SYSTEM tab
                             (SettingsTab::System, 0) => {
@@ -1700,6 +1732,7 @@ fn main() {
                                 cfg.aux_arm = AuxBinding::None;
                                 cfg.aux_mode = AuxBinding::None;
                                 cfg.aux_turtle = AuxBinding::None;
+                                cfg.aux_respawn = AuxBinding::None;
                                 cfg.save();
                                 input.scan_devices();
                                 ctrl_note = Some(("Mappings reset to Auto", Instant::now()));
@@ -1835,8 +1868,8 @@ mod tests {
         }
 
         // Inside any tab, Tab cycles through that tab's rows and loops without leaving the tab
-        assert_eq!(SettingsTab::Camera.row_count(), 4);
-        assert_eq!(SettingsTab::Osd.row_count(), 12);
+        assert_eq!(SettingsTab::Camera.row_count(), 6);
+        assert_eq!(SettingsTab::Osd.row_count(), 13);
         assert_eq!(SettingsTab::System.row_count(), 13);
         for tab in SettingsTab::ALL {
             let rows = tab.row_count();

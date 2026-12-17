@@ -1437,6 +1437,354 @@ impl VtxPower {
     }
 }
 
+/// Selectable 5.8 GHz VTX antenna in the Drone Workbench.
+/// Adjusts both physical quad AUW (`weight_g`) and 5.8 GHz RF range, NLOS penetration, and multipath rejection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VtxAntenna {
+    /// Stock ultralight linear dipole / whip (~0.8g baseline, +0g delta).
+    LinearDipole,
+    /// TrueRC Singularity 5.8 Micro/Lite RHCP (~2.0g, +1g delta) — ultralight whoop CP upgrade.
+    TrueRcSingularity,
+    /// Foxeer Lollipop 4 Stubby RHCP (~4.0g, +3g delta) — rugged 2.6 dBi freestyle CP.
+    FoxeerLollipop,
+    /// Lumenier AXII 2 RHCP (~6.5g, +6g delta) — tight axial ratio, high clarity.
+    LumenierAxii,
+    /// VAS Ion Pro RHCP (~8.0g, +7g delta) — long-range high-efficiency omni.
+    VasIonPro,
+    /// TBS Triumph Pro RHCP (~11.0g, +10g delta) — tank-grade 5" freestyle antenna, heaviest on micros.
+    TbsTriumphPro,
+}
+
+impl VtxAntenna {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 6] = [
+        Self::LinearDipole,
+        Self::TrueRcSingularity,
+        Self::FoxeerLollipop,
+        Self::LumenierAxii,
+        Self::VasIonPro,
+        Self::TbsTriumphPro,
+    ];
+
+    /// Compact label fitting inside the Drone Workbench value column.
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::LinearDipole => "Linear Dipole",
+            Self::TrueRcSingularity => "TrueRC Singul.",
+            Self::FoxeerLollipop => "Foxeer Lollipop",
+            Self::LumenierAxii => "Lumenier AXII 2",
+            Self::VasIonPro => "VAS Ion Pro",
+            Self::TbsTriumphPro => "TBS Triumph Pro",
+        }
+    }
+
+    /// Compact telemetry card tag (`"<brand> +<g>g <pol>"`, max 16 chars).
+    pub const fn telemetry_tag(self) -> &'static str {
+        match self {
+            Self::LinearDipole => "Linear +0g LIN",
+            Self::TrueRcSingularity => "TrueRC +1g CP",
+            Self::FoxeerLollipop => "Lolli4 +3g CP",
+            Self::LumenierAxii => "AXII 2 +6g CP",
+            Self::VasIonPro => "IonPro +7g CP",
+            Self::TbsTriumphPro => "Triumph +10g CP",
+        }
+    }
+
+    /// Additional mass in grams relative to the stock linear dipole (~0.8g included in dry mass).
+    #[inline]
+    pub const fn weight_delta_g(self) -> u16 {
+        match self {
+            Self::LinearDipole => 0,
+            Self::TrueRcSingularity => 1,
+            Self::FoxeerLollipop => 3,
+            Self::LumenierAxii => 6,
+            Self::VasIonPro => 7,
+            Self::TbsTriumphPro => 10,
+        }
+    }
+
+    /// True for circularly polarized (RHCP/LHCP) antennas; false for linear dipoles.
+    #[inline]
+    pub const fn is_cp(self) -> bool {
+        !matches!(self, Self::LinearDipole)
+    }
+
+    /// Effective 5.8 GHz range multiplier (`LinearDipole` = `1.00` baseline).
+    #[inline]
+    pub const fn rf_range_scale(self) -> f32 {
+        match self {
+            Self::LinearDipole => 1.00,
+            Self::TrueRcSingularity => 1.12,
+            Self::FoxeerLollipop => 1.20,
+            Self::LumenierAxii => 1.28,
+            Self::VasIonPro => 1.34,
+            Self::TbsTriumphPro => 1.38,
+        }
+    }
+
+    /// NLOS obstacle attenuation multiplier (`< 1.0` = cleaner penetration through walls/foliage).
+    #[inline]
+    pub const fn rf_occlusion_scale(self) -> f32 {
+        match self {
+            Self::LinearDipole => 1.00,
+            Self::TrueRcSingularity => 0.86,
+            Self::FoxeerLollipop => 0.80,
+            Self::LumenierAxii => 0.74,
+            Self::VasIonPro => 0.70,
+            Self::TbsTriumphPro => 0.66,
+        }
+    }
+
+    /// Ground-Fresnel & concrete multipath reflection susceptibility (`< 1.0` = stronger CP rejection).
+    #[inline]
+    pub const fn multipath_scale(self) -> f32 {
+        match self {
+            Self::LinearDipole => 1.00,
+            Self::TrueRcSingularity => 0.62,
+            Self::FoxeerLollipop => 0.55,
+            Self::LumenierAxii => 0.48,
+            Self::VasIonPro => 0.45,
+            Self::TbsTriumphPro => 0.42,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::LinearDipole => Self::TrueRcSingularity,
+            Self::TrueRcSingularity => Self::FoxeerLollipop,
+            Self::FoxeerLollipop => Self::LumenierAxii,
+            Self::LumenierAxii => Self::VasIonPro,
+            Self::VasIonPro => Self::TbsTriumphPro,
+            Self::TbsTriumphPro => Self::LinearDipole,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::LinearDipole => Self::TbsTriumphPro,
+            Self::TrueRcSingularity => Self::LinearDipole,
+            Self::FoxeerLollipop => Self::TrueRcSingularity,
+            Self::LumenierAxii => Self::FoxeerLollipop,
+            Self::VasIonPro => Self::LumenierAxii,
+            Self::TbsTriumphPro => Self::VasIonPro,
+        }
+    }
+
+    pub const fn serialize(self) -> &'static str {
+        match self {
+            Self::LinearDipole => "linear",
+            Self::TrueRcSingularity => "singularity",
+            Self::FoxeerLollipop => "lollipop",
+            Self::LumenierAxii => "axii2",
+            Self::VasIonPro => "ionpro",
+            Self::TbsTriumphPro => "triumph",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "singularity" | "truerc" => Self::TrueRcSingularity,
+            "lollipop" | "foxeer" => Self::FoxeerLollipop,
+            "axii" | "axii2" | "lumenier" => Self::LumenierAxii,
+            "ion" | "ionpro" | "vas" => Self::VasIonPro,
+            "triumph" | "triumphpro" | "tbs" => Self::TbsTriumphPro,
+            _ => Self::LinearDipole,
+        }
+    }
+}
+
+/// Standard 5.8 GHz FPV Raceband VTX channels (`R1`..=`R8`, 5658–5917 MHz).
+/// When `vtx_channel_sim` is enabled, each channel realistically reacts to 5 GHz Wi-Fi overlap,
+/// wavelength-dependent wall/foliage penetration, antenna band-edge VSWR, and multi-pilot IMD spacing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VtxChannel {
+    R1,
+    R2,
+    R3,
+    R4,
+    R5,
+    R6,
+    R7,
+    R8,
+}
+
+impl VtxChannel {
+    pub const ALL: [Self; 8] = [
+        Self::R1,
+        Self::R2,
+        Self::R3,
+        Self::R4,
+        Self::R5,
+        Self::R6,
+        Self::R7,
+        Self::R8,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::R1 => 0,
+            Self::R2 => 1,
+            Self::R3 => 2,
+            Self::R4 => 3,
+            Self::R5 => 4,
+            Self::R6 => 5,
+            Self::R7 => 6,
+            Self::R8 => 7,
+        }
+    }
+
+    #[inline]
+    pub const fn freq_mhz(self) -> u16 {
+        match self {
+            Self::R1 => 5658,
+            Self::R2 => 5695,
+            Self::R3 => 5732,
+            Self::R4 => 5769,
+            Self::R5 => 5806,
+            Self::R6 => 5843,
+            Self::R7 => 5880,
+            Self::R8 => 5917,
+        }
+    }
+
+    /// 2-character Raceband badge (`"R1"`..`"R8"`).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::R1 => "R1",
+            Self::R2 => "R2",
+            Self::R3 => "R3",
+            Self::R4 => "R4",
+            Self::R5 => "R5",
+            Self::R6 => "R6",
+            Self::R7 => "R7",
+            Self::R8 => "R8",
+        }
+    }
+
+    /// Compact 7-character OSD badge (`"R1 5658"`..`"R8 5917"`).
+    pub const fn osd_tag(self) -> &'static str {
+        match self {
+            Self::R1 => "R1 5658",
+            Self::R2 => "R2 5695",
+            Self::R3 => "R3 5732",
+            Self::R4 => "R4 5769",
+            Self::R5 => "R5 5806",
+            Self::R6 => "R6 5843",
+            Self::R7 => "R7 5880",
+            Self::R8 => "R8 5917",
+        }
+    }
+
+    /// Short RF trait summary for menus (max 16 chars).
+    pub const fn rf_hint(self) -> &'static str {
+        match self {
+            Self::R1 => "HiPen / No WiFi",
+            Self::R2 => "Clean / GoodPen",
+            Self::R3 => "MidLOS / WiFi",
+            Self::R4 => "MaxLOS / HiWiFi",
+            Self::R5 => "HiLOS / HiWiFi",
+            Self::R6 => "Bal / LoWiFi",
+            Self::R7 => "NoWiFi / Crisp",
+            Self::R8 => "IMD6 / ShortRng",
+        }
+    }
+
+    /// Open-field LOS range multiplier (5.80 GHz center R4/R5 matches antenna VSWR peak; R8 has band-edge rolloff).
+    #[inline]
+    pub const fn rf_range_scale(self) -> f32 {
+        match self {
+            Self::R1 => 1.01,
+            Self::R2 => 1.03,
+            Self::R3 => 1.04,
+            Self::R4 => 1.08,
+            Self::R5 => 1.07,
+            Self::R6 => 1.02,
+            Self::R7 => 0.96,
+            Self::R8 => 0.91,
+        }
+    }
+
+    /// Obstacle/foliage NLOS attenuation multiplier (lower frequency = longer wavelength = better penetration).
+    #[inline]
+    pub const fn rf_occlusion_scale(self) -> f32 {
+        match self {
+            Self::R1 => 0.88,
+            Self::R2 => 0.91,
+            Self::R3 => 0.95,
+            Self::R4 => 0.99,
+            Self::R5 => 1.02,
+            Self::R6 => 1.06,
+            Self::R7 => 1.12,
+            Self::R8 => 1.20,
+        }
+    }
+
+    /// 5 GHz U-NII-3 Wi-Fi overlap factor (`0.0` = clean of Wi-Fi ch 149-165, `1.0` = direct peak overlap on R4).
+    #[inline]
+    pub const fn wifi_susceptibility(self) -> f32 {
+        match self {
+            Self::R1 => 0.06,
+            Self::R2 => 0.10,
+            Self::R3 => 0.55,
+            Self::R4 => 1.00,
+            Self::R5 => 0.85,
+            Self::R6 => 0.30,
+            Self::R7 => 0.03,
+            Self::R8 => 0.00,
+        }
+    }
+
+    /// Indoor/ground multipath reflection sensitivity (higher Raceband channels reject reflective echo cleanly).
+    #[inline]
+    pub const fn multipath_scale(self) -> f32 {
+        match self {
+            Self::R1 => 1.06,
+            Self::R2 => 1.03,
+            Self::R3 => 1.00,
+            Self::R4 => 0.98,
+            Self::R5 => 0.95,
+            Self::R6 => 0.90,
+            Self::R7 => 0.84,
+            Self::R8 => 0.78,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % 8]
+    }
+
+    pub const fn prev(self) -> Self {
+        Self::ALL[(self.index() + 7) % 8]
+    }
+
+    pub const fn serialize(self) -> &'static str {
+        match self {
+            Self::R1 => "r1",
+            Self::R2 => "r2",
+            Self::R3 => "r3",
+            Self::R4 => "r4",
+            Self::R5 => "r5",
+            Self::R6 => "r6",
+            Self::R7 => "r7",
+            Self::R8 => "r8",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "r2" | "2" | "5695" => Self::R2,
+            "r3" | "3" | "5732" => Self::R3,
+            "r4" | "4" | "5769" => Self::R4,
+            "r5" | "5" | "5806" => Self::R5,
+            "r6" | "6" | "5843" => Self::R6,
+            "r7" | "7" | "5880" => Self::R7,
+            "r8" | "8" | "5917" => Self::R8,
+            _ => Self::R1,
+        }
+    }
+}
+
 /// FPV camera & lens hardware visual profiles selectable in Settings -> Camera.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CameraProfile {
@@ -1649,6 +1997,10 @@ pub struct Config {
     pub battery_pack: BatteryPack,
     pub prop_wash: PropWashLevel,
     pub vtx_power: VtxPower,
+    pub vtx_antenna: VtxAntenna,
+    pub vtx_channel: VtxChannel,
+    /// When enabled, VTX channels R1–R8 realistically react to 5 GHz Wi-Fi, penetration, VSWR, and multi-pilot splatter.
+    pub vtx_channel_sim: bool,
     // "The Zone"-style real physical Drone Tuning parameters (no abstract percentages!)
     pub weight_g: u16,     // Total AUW in grams (15..=1500 g)
     pub thrust_g: u16,     // Max static thrust in grams (40..=8000 g)
@@ -1679,6 +2031,7 @@ pub struct Config {
     pub osd_throttle: bool,
     pub osd_battery: bool,
     pub osd_temp: bool,
+    pub osd_vtx_channel: bool,
     pub osd_craft_speed: bool,
     pub osd_warnings: bool,
     pub osd_bot_names: bool,
@@ -1703,6 +2056,8 @@ pub struct Config {
     pub aux_arm: AuxBinding,
     pub aux_mode: AuxBinding,
     pub aux_turtle: AuxBinding,
+    /// Optional radio controller switch/button for instant quick respawn.
+    pub aux_respawn: AuxBinding,
     pub stick_overlay: StickOverlay,
     pub display_output: DisplayOutput,
     pub hdmi_output_mode: HdmiOutputMode,
@@ -1729,6 +2084,9 @@ impl Default for Config {
             battery_pack: BatteryPack::LavaII580,
             prop_wash: PropWashLevel::Stock,
             vtx_power: VtxPower::Mw200,
+            vtx_antenna: VtxAntenna::LinearDipole,
+            vtx_channel: VtxChannel::R1,
+            vtx_channel_sim: false,
             weight_g: 35,
             thrust_g: 155,
             air_drag: 46,
@@ -1757,6 +2115,7 @@ impl Default for Config {
             osd_throttle: true,
             osd_battery: true,
             osd_temp: true,
+            osd_vtx_channel: true,
             osd_craft_speed: true,
             osd_warnings: true,
             osd_bot_names: true,
@@ -1779,6 +2138,7 @@ impl Default for Config {
             aux_arm: AuxBinding::None,
             aux_mode: AuxBinding::None,
             aux_turtle: AuxBinding::None,
+            aux_respawn: AuxBinding::None,
             stick_overlay: StickOverlay::Trails,
             display_output: DisplayOutput::Auto,
             hdmi_output_mode: HdmiOutputMode::Fhd1080p,
@@ -1854,18 +2214,28 @@ impl Config {
         self.weight_g = (self.weight_g as i32 + delta).clamp(15, 1500) as u16;
     }
 
+    /// Switch VTX antenna and adjust total `weight_g` by the real antenna mass delta.
+    pub fn set_antenna(&mut self, new_antenna: VtxAntenna) {
+        let delta = new_antenna.weight_delta_g() as i32 - self.vtx_antenna.weight_delta_g() as i32;
+        self.vtx_antenna = new_antenna;
+        self.weight_g = (self.weight_g as i32 + delta).clamp(15, 1500) as u16;
+    }
+
     /// Reset all numeric drone tuning values back to the current Quad Preset + Battery Pack stock specs.
     pub fn reset_drone_tuning(&mut self) {
         let p = self.quad.params();
         let (_, batt_g, _) = self.battery_pack.specs(&p);
-        self.weight_g = (p.dry_mass_g + batt_g).round().clamp(15.0, 1500.0) as u16;
+        self.vtx_antenna = VtxAntenna::LinearDipole;
+        self.vtx_power = VtxPower::Mw200;
+        self.weight_g = (p.dry_mass_g + batt_g + self.vtx_antenna.weight_delta_g() as f32)
+            .round()
+            .clamp(15.0, 1500.0) as u16;
         self.thrust_g = p.thrust_g;
         self.air_drag = p.air_drag;
         self.rotor_grip = p.rotor_grip;
         self.motor_lag_ms = p.motor_lag_ms;
         self.thr_mid = p.thr_mid;
         self.thr_expo = 25;
-        self.vtx_power = VtxPower::Mw200;
     }
 
     /// Thrust-to-weight ratio computed directly from `thrust_g / weight_g`.
@@ -2017,6 +2387,7 @@ impl Config {
         let mut custom_lag: Option<u8> = None;
         let mut custom_mid: Option<u8> = None;
         let mut custom_vtx: Option<VtxPower> = None;
+        let mut custom_antenna: Option<VtxAntenna> = None;
 
         let mut legacy_center: Option<u16> = None;
         let mut legacy_max: Option<u16> = None;
@@ -2062,6 +2433,9 @@ impl Config {
                     _ => PropWashLevel::Stock,
                 },
                 "vtx_power" => custom_vtx = Some(VtxPower::parse(v)),
+                "vtx_antenna" => custom_antenna = Some(VtxAntenna::parse(v)),
+                "vtx_channel" => cfg.vtx_channel = VtxChannel::parse(v),
+                "vtx_channel_sim" => cfg.vtx_channel_sim = v == "1",
                 "weight_g" => if let Ok(n) = v.parse::<u16>() { custom_weight = Some(n.clamp(15, 1500)); },
                 "thrust_g" => if let Ok(n) = v.parse::<u16>() { custom_thrust = Some(n.clamp(40, 8000)); },
                 "air_drag" => if let Ok(n) = v.parse::<u8>() { custom_drag = Some(n.clamp(5, 100)); },
@@ -2125,6 +2499,7 @@ impl Config {
                 "osd_throttle" => cfg.osd_throttle = v != "0",
                 "osd_battery" => cfg.osd_battery = v != "0",
                 "osd_temp" => cfg.osd_temp = v != "0",
+                "osd_vtx_channel" => cfg.osd_vtx_channel = v != "0",
                 "osd_craft_speed" => cfg.osd_craft_speed = v != "0",
                 "osd_warnings" => cfg.osd_warnings = v != "0",
                 "osd_bot_names" => cfg.osd_bot_names = v != "0",
@@ -2147,6 +2522,7 @@ impl Config {
                 "aux_arm" => cfg.aux_arm = AuxBinding::parse(v),
                 "aux_mode" => cfg.aux_mode = AuxBinding::parse(v),
                 "aux_turtle" => cfg.aux_turtle = AuxBinding::parse(v),
+                "aux_respawn" => cfg.aux_respawn = AuxBinding::parse(v),
                 "stick_overlay" => cfg.stick_overlay = match v {
                     "off" => StickOverlay::Off,
                     "dot" => StickOverlay::Dot,
@@ -2232,6 +2608,9 @@ impl Config {
         if let Some(vtx) = custom_vtx {
             cfg.vtx_power = vtx;
         }
+        if let Some(ant) = custom_antenna {
+            cfg.set_antenna(ant);
+        }
         let is_legacy_stock_whoop = tuning_ver < 2
             && match cfg.quad {
                 QuadClass::Air75II => {
@@ -2279,6 +2658,8 @@ impl Config {
             PropWashLevel::Max => "max",
         };
         let vtx = self.vtx_power.serialize();
+        let vtx_ant = self.vtx_antenna.serialize();
+        let vtx_ch = self.vtx_channel.serialize();
         let fm = match self.flight_mode {
             FlightMode::Acro => "acro",
             FlightMode::Horizon => "horizon",
@@ -2328,7 +2709,8 @@ impl Config {
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
         format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nvtx_power={vtx}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ncamera_profile={cam_prof}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\noled_care={oled_care}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_temp={}\nosd_craft_speed={}\nosd_warnings={}\nosd_bot_names={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_output_mode={hdmi_out}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\nbest_fs0={}\nbest_fs1={}\nbest_fs2={}\nbest_fs3={}\nbest_fs4={}\nbest_fs5={}\nbest_race0={}\nbest_race1={}\nbest_race2={}\nbest_race3={}\nbest_race4={}\nbest_race5={}\n",
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nvtx_power={vtx}\nvtx_antenna={vtx_ant}\nvtx_channel={vtx_ch}\nvtx_channel_sim={}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ncamera_profile={cam_prof}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\noled_care={oled_care}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_temp={}\nosd_vtx_channel={}\nosd_craft_speed={}\nosd_warnings={}\nosd_bot_names={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\naux_respawn={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_output_mode={hdmi_out}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\nbest_fs0={}\nbest_fs1={}\nbest_fs2={}\nbest_fs3={}\nbest_fs4={}\nbest_fs5={}\nbest_race0={}\nbest_race1={}\nbest_race2={}\nbest_race3={}\nbest_race4={}\nbest_race5={}\n",
+            self.vtx_channel_sim as u8,
             self.weight_g,
             self.thrust_g,
             self.air_drag,
@@ -2360,6 +2742,7 @@ impl Config {
             self.osd_throttle as u8,
             self.osd_battery as u8,
             self.osd_temp as u8,
+            self.osd_vtx_channel as u8,
             self.osd_craft_speed as u8,
             self.osd_warnings as u8,
             self.osd_bot_names as u8,
@@ -2378,6 +2761,7 @@ impl Config {
             self.aux_arm.serialize(),
             self.aux_mode.serialize(),
             self.aux_turtle.serialize(),
+            self.aux_respawn.serialize(),
             self.bt_briefing_seen as u8,
             self.imu_briefing_seen as u8,
             self.bt_wifi_autopause as u8,
@@ -2818,6 +3202,94 @@ mod tests {
         let reloaded = Config::parse_from_str(&text);
         assert_eq!(reloaded.ui_theme, UiTheme::OledBlack);
         assert_eq!(reloaded.oled_care, OledCare::Full);
+    }
+
+    #[test]
+    fn test_vtx_antenna_channel_sim_osd_and_respawn_roundtrip() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.vtx_antenna, VtxAntenna::LinearDipole);
+        assert_eq!(cfg.vtx_channel, VtxChannel::R1);
+        assert!(!cfg.vtx_channel_sim, "VTX realistic channel interference must default OFF");
+        assert!(cfg.osd_vtx_channel, "OSD VTX channel badge should default ON");
+        assert_eq!(cfg.aux_respawn, AuxBinding::None);
+
+        let stock_w = cfg.weight_g;
+        let mut prev_g = 0u16;
+        let mut prev_rng = 0.0f32;
+        let mut prev_occ = 2.0f32;
+        let mut prev_mp = 2.0f32;
+        for (idx, &ant) in VtxAntenna::ALL.iter().enumerate() {
+            assert_eq!(VtxAntenna::parse(ant.serialize()), ant);
+            assert_eq!(ant.next().prev(), ant);
+            if idx == 0 {
+                assert!(!ant.is_cp());
+                assert_eq!(ant.weight_delta_g(), 0);
+            } else {
+                assert!(ant.is_cp());
+                assert!(ant.weight_delta_g() > prev_g);
+            }
+            assert!(ant.rf_range_scale() > prev_rng);
+            assert!(ant.rf_occlusion_scale() < prev_occ);
+            assert!(ant.multipath_scale() < prev_mp);
+
+            cfg.set_antenna(ant);
+            assert_eq!(
+                cfg.weight_g,
+                stock_w + ant.weight_delta_g(),
+                "set_antenna({ant:?}) must adjust AUW by +{}g",
+                ant.weight_delta_g()
+            );
+            prev_g = ant.weight_delta_g();
+            prev_rng = ant.rf_range_scale();
+            prev_occ = ant.rf_occlusion_scale();
+            prev_mp = ant.multipath_scale();
+        }
+
+        // Swapping battery (default LavaII580 -> heavier LavaII680) preserves equipped antenna weight delta
+        cfg.set_antenna(VtxAntenna::FoxeerLollipop);
+        let with_lollipop = cfg.weight_g;
+        cfg.set_battery_pack(BatteryPack::LavaII680);
+        assert!(cfg.weight_g > with_lollipop);
+        let after_batt = cfg.weight_g;
+        cfg.set_antenna(VtxAntenna::LinearDipole);
+        assert_eq!(cfg.weight_g, after_batt - VtxAntenna::FoxeerLollipop.weight_delta_g());
+
+        // Resetting drone tuning restores LinearDipole + stock AUW
+        cfg.set_antenna(VtxAntenna::TbsTriumphPro);
+        cfg.reset_drone_tuning();
+        assert_eq!(cfg.vtx_antenna, VtxAntenna::LinearDipole);
+
+        // Raceband R1..R8 roundtrip & physical frequency/Wi-Fi profile sanity
+        for (i, &ch) in VtxChannel::ALL.iter().enumerate() {
+            assert_eq!(ch.index(), i);
+            assert_eq!(VtxChannel::parse(ch.serialize()), ch);
+            assert_eq!(ch.next().prev(), ch);
+            assert!(ch.freq_mhz() >= 5658 && ch.freq_mhz() <= 5917);
+        }
+        assert!(VtxChannel::R4.wifi_susceptibility() > VtxChannel::R1.wifi_susceptibility());
+        assert!(VtxChannel::R4.wifi_susceptibility() > VtxChannel::R8.wifi_susceptibility());
+        assert!(VtxChannel::R1.rf_occlusion_scale() < VtxChannel::R8.rf_occlusion_scale());
+
+        // Full config serialize/parse roundtrip
+        cfg.vtx_antenna = VtxAntenna::TrueRcSingularity;
+        cfg.vtx_channel = VtxChannel::R7;
+        cfg.vtx_channel_sim = true;
+        cfg.osd_vtx_channel = false;
+        cfg.aux_respawn = AuxBinding::Axis { code: 6, invert: false };
+
+        let text = cfg.serialize_to_string();
+        assert!(text.contains("vtx_antenna=singularity"));
+        assert!(text.contains("vtx_channel=r7"));
+        assert!(text.contains("vtx_channel_sim=1"));
+        assert!(text.contains("osd_vtx_channel=0"));
+        assert!(text.contains("aux_respawn=axis:6:0"));
+
+        let parsed = Config::parse_from_str(&text);
+        assert_eq!(parsed.vtx_antenna, VtxAntenna::TrueRcSingularity);
+        assert_eq!(parsed.vtx_channel, VtxChannel::R7);
+        assert!(parsed.vtx_channel_sim);
+        assert!(!parsed.osd_vtx_channel);
+        assert_eq!(parsed.aux_respawn, AuxBinding::Axis { code: 6, invert: false });
     }
 }
 

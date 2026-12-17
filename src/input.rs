@@ -1067,6 +1067,10 @@ pub struct AuxInputs {
     pub turtle_switch: Option<bool>,
     /// Edge-triggered toggle for Turtle Mode (bound EV_KEY button or keyboard T).
     pub turtle_toggle: bool,
+    /// Latched QUICK RESPAWN switch state if bound to an EV_ABS radio switch (rising edge respawns).
+    pub respawn_switch: Option<bool>,
+    /// Edge-triggered QUICK RESPAWN press if bound to an EV_KEY controller button.
+    pub respawn_trigger: bool,
 }
 
 /// Interactive 4-step stick calibration wizard.
@@ -1091,10 +1095,10 @@ impl CalibWizard {
     }
 }
 
-/// Interactive 3-step AUX switch/button binding wizard (Arm, Mode, Turtle).
+/// Interactive 4-step AUX switch/button binding wizard (Arm, Mode, Turtle, Optional Respawn).
 #[derive(Clone, Debug)]
 pub struct AuxWizard {
-    /// 0 = ARM/DISARM, 1 = FLIGHT MODE (Acro/Angle), 2 = TURTLE MODE
+    /// 0 = ARM/DISARM, 1 = FLIGHT MODE (Acro/Angle), 2 = TURTLE MODE, 3 = QUICK RESPAWN (optional)
     pub step: usize,
     pub baseline: [f32; ABS_MAX + 1],
     pub stick_axes: [usize; 4],
@@ -1105,9 +1109,10 @@ pub struct AuxWizard {
 impl AuxWizard {
     pub fn step_prompt(&self) -> &'static str {
         match self.step {
-            0 => "1/3: FLIP ARM SWITCH OR BTN",
-            1 => "2/3: FLIP MODE SWITCH OR BTN",
-            _ => "3/3: FLIP TURTLE SWITCH/BTN",
+            0 => "1/4: FLIP ARM SWITCH OR BTN",
+            1 => "2/4: FLIP MODE SWITCH OR BTN",
+            2 => "3/4: FLIP TURTLE SWITCH/BTN",
+            _ => "4/4: RESPAWN BTN (OPTIONAL)",
         }
     }
 }
@@ -1635,8 +1640,12 @@ impl InputManager {
                     cfg.aux_mode = AuxBinding::None;
                     wiz.message = "MODE switch skipped".to_string();
                 }
-                _ => {
+                2 => {
                     cfg.aux_turtle = AuxBinding::None;
+                    wiz.message = "TURTLE switch skipped".to_string();
+                }
+                _ => {
+                    cfg.aux_respawn = AuxBinding::None;
                     cfg.save();
                     self.aux_wiz = None;
                     return true;
@@ -1699,8 +1708,12 @@ impl InputManager {
                     cfg.aux_mode = binding;
                     wiz.message = format!("MODE -> {}", binding.short_label());
                 }
-                _ => {
+                2 => {
                     cfg.aux_turtle = binding;
+                    wiz.message = format!("TURTLE -> {}", binding.short_label());
+                }
+                _ => {
+                    cfg.aux_respawn = binding;
                     cfg.save();
                     self.aux_wiz = None;
                     return true;
@@ -2087,6 +2100,7 @@ impl InputManager {
         matches!(cfg.aux_arm, AuxBinding::Button { code: c } if c == code)
             || matches!(cfg.aux_mode, AuxBinding::Button { code: c } if c == code)
             || matches!(cfg.aux_turtle, AuxBinding::Button { code: c } if c == code)
+            || matches!(cfg.aux_respawn, AuxBinding::Button { code: c } if c == code)
     }
 
     /// Poll all input devices; call once per frame.
@@ -2443,6 +2457,21 @@ impl InputManager {
             AuxBinding::Button { code } => {
                 // Works identically for both momentary (SD/SH) and latching (SA) radio buttons!
                 out.turtle_switch = Some(gp.is_key_down(code));
+            }
+            AuxBinding::None => {}
+        }
+
+        match cfg.aux_respawn {
+            AuxBinding::Axis { code, invert } => {
+                let c = (code as usize).min(ABS_MAX);
+                if gp.axes[c].present {
+                    out.respawn_switch = Some(eval_axis(code, invert));
+                }
+            }
+            AuxBinding::Button { code } => {
+                if gp.was_btn_pressed(code) {
+                    out.respawn_trigger = true;
+                }
             }
             AuxBinding::None => {}
         }
@@ -2814,18 +2843,45 @@ mod tests {
         // Step 2: CRASH FLIP (SD / AUX 4) -> flip recovered axis 7 HIGH
         mgr.aux_wiz.as_mut().unwrap().step_started = past;
         mgr.gamepad.as_mut().unwrap().axes[7].value = 32767;
-        assert!(mgr.update_aux_wizard(&mut cfg, false));
+        assert!(!mgr.update_aux_wizard(&mut cfg, false));
         assert_eq!(cfg.aux_turtle.short_label(), "A7+");
 
-        // 4. Live evaluation matches USB behavior identically
+        // Step 3: Optional QUICK RESPAWN (SC / AUX 3) -> flip axis 6 HIGH
+        mgr.aux_wiz.as_mut().unwrap().step_started = past;
+        mgr.gamepad.as_mut().unwrap().axes[6].value = 32767;
+        assert!(mgr.update_aux_wizard(&mut cfg, false));
+        assert_eq!(cfg.aux_respawn.short_label(), "A6+");
+
+        // 4. Live evaluation matches USB behavior identically (including respawn switch)
         let aux = mgr.aux_inputs(&cfg);
         assert!(aux.arm_aux_connected);
         assert_eq!(aux.arm_switch, Some(true));
         assert_eq!(aux.mode_switch, Some(FlightMode::Angle));
         assert_eq!(aux.turtle_switch, Some(true));
+        assert_eq!(aux.respawn_switch, Some(true));
+        assert!(!aux.respawn_trigger);
 
         mgr.gamepad.as_mut().unwrap().axes[7].value = 0;
-        assert_eq!(mgr.aux_inputs(&cfg).turtle_switch, Some(false));
+        mgr.gamepad.as_mut().unwrap().axes[6].value = 0;
+        let aux_low = mgr.aux_inputs(&cfg);
+        assert_eq!(aux_low.turtle_switch, Some(false));
+        assert_eq!(aux_low.respawn_switch, Some(false));
+
+        // 5. EV_KEY button binding for Quick Respawn triggers edge press & counts as bound
+        cfg.aux_respawn = AuxBinding::Button { code: BTN_SOUTH };
+        assert!(InputManager::is_bound_button(&cfg, BTN_SOUTH));
+        mgr.gamepad.as_mut().unwrap().frame_btns_pressed.push(BTN_SOUTH);
+        assert!(mgr.aux_inputs(&cfg).respawn_trigger);
+        mgr.gamepad.as_mut().unwrap().frame_btns_pressed.clear();
+        assert!(!mgr.aux_inputs(&cfg).respawn_trigger);
+
+        // 6. Skipping step 3 leaves optional Quick Respawn unbound (AuxBinding::None)
+        mgr.start_aux_wizard(&cfg);
+        for _ in 0..3 {
+            assert!(!mgr.update_aux_wizard(&mut cfg, true));
+        }
+        assert!(mgr.update_aux_wizard(&mut cfg, true));
+        assert_eq!(cfg.aux_respawn, AuxBinding::None);
     }
 
     #[test]

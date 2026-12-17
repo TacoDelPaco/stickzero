@@ -4,7 +4,7 @@
 
 use crate::bots::{BotDrone, BotSwarm};
 use crate::bt::{BtDeviceState, BtScanUi};
-use crate::config::{CameraProfile, VtxPower};
+use crate::config::{CameraProfile, VtxAntenna, VtxChannel, VtxPower};
 use crate::config::{
     race_laps_label, AuxBinding, AxisRates, BatteryPack, Config, DisplayOutput, FovPreset,
     GameMode, HdmiLcdBacklight, QuadClass, RateAxisTab, RateField, StickOverlay, UiTheme,
@@ -116,9 +116,38 @@ impl SettingsTab {
         match self {
             Self::Flight => 6,
             Self::Rates => 5,
-            Self::Camera => 4,
-            Self::Osd => 12,
+            Self::Camera => 6,
+            Self::Osd => 13,
             Self::System => 13,
+        }
+    }
+}
+
+/// Complete 5.8 GHz VTX link parameters for zero-allocation RF interference computation.
+#[derive(Copy, Clone, Debug)]
+pub struct VtxRfParams {
+    pub power: VtxPower,
+    pub antenna: VtxAntenna,
+    pub channel: VtxChannel,
+    /// When true, applies realistic per-channel 5.8 GHz RF behavior (5 GHz Wi-Fi overlap,
+    /// wavelength penetration, antenna band-edge VSWR, multipath, and multi-pilot splatter).
+    /// Disabled by default so VTX channel selection does not penalize casual flight unless enabled.
+    pub channel_sim: bool,
+    /// Instantaneous multi-pilot adjacent/co-channel splatter (`0.0..=0.45`) from active AI bots.
+    pub bot_splatter: f32,
+    /// Flight clock (seconds) for realistic periodic 5 GHz Wi-Fi traffic bursts.
+    pub sim_time: f32,
+}
+
+impl VtxRfParams {
+    pub const fn from_power(power: VtxPower) -> Self {
+        Self {
+            power,
+            antenna: VtxAntenna::LinearDipole,
+            channel: VtxChannel::R1,
+            channel_sim: false,
+            bot_splatter: 0.0,
+            sim_time: 0.0,
         }
     }
 }
@@ -3924,7 +3953,20 @@ impl Renderer {
         if cfg.analog_filter {
             self.analog_last_flight_time = Some(quad.flight_time);
             self.analog_last_pos = Some(quad.pos);
-            let noise = self.step_analog_interference_with_vtx(quad, track, sim_dt, cfg.vtx_power);
+            let bot_splatter = if cfg.vtx_channel_sim {
+                Self::compute_bot_channel_splatter(quad, track, cfg, bots)
+            } else {
+                0.0
+            };
+            let rf_params = VtxRfParams {
+                power: cfg.vtx_power,
+                antenna: cfg.vtx_antenna,
+                channel: cfg.vtx_channel,
+                channel_sim: cfg.vtx_channel_sim,
+                bot_splatter,
+                sim_time: quad.flight_time,
+            };
+            let noise = self.step_analog_interference_full(quad, track, sim_dt, rf_params);
             if is_hdzero {
                 self.apply_hdzero_filter(noise);
             } else {
@@ -3942,6 +3984,49 @@ impl Renderer {
 
         // 8. Authentic Betaflight / HDZero OSD (drawn crisp over video feed)
         self.draw_osd(quad, cfg, track, sticks, fps, frame_ms, bots);
+    }
+
+    /// Computes realistic multi-pilot co-channel / adjacent-channel VTX splatter from active AI bots
+    /// when `vtx_channel_sim` is enabled (zero allocations).
+    /// Bot 0 transmits on `R4` (5769 MHz) and Bot 1 transmits on `R6` (5843 MHz), rewarding classic
+    /// IMD6-spaced channels (`R1`, `R2`, `R8`) when flying close to other pilots or past the pilot RX.
+    pub fn compute_bot_channel_splatter(
+        quad: &QuadState,
+        track: &Track,
+        cfg: &Config,
+        bots: Option<&BotSwarm>,
+    ) -> f32 {
+        let Some(swarm) = bots.filter(|b| b.is_active(cfg)) else {
+            return 0.0;
+        };
+        const BOT_CHANNELS: [VtxChannel; 2] = [VtxChannel::R4, VtxChannel::R6];
+        let rx = Vec3::new(track.start_pos.x, 1.65, track.start_pos.z);
+        let player_idx = cfg.vtx_channel.index() as i32;
+        let mut total = 0.0_f32;
+        for (i, bot) in swarm.bots.iter().enumerate() {
+            if !bot.active {
+                continue;
+            }
+            let bot_ch = BOT_CHANNELS[i % BOT_CHANNELS.len()];
+            let delta = (player_idx - bot_ch.index() as i32).abs();
+            let ch_bleed = match delta {
+                0 => 0.34, // Same frequency: direct co-channel step-on
+                1 => 0.14, // Adjacent Raceband channel (±37 MHz skirt bleed)
+                _ => 0.0,
+            };
+            if ch_bleed <= 0.0 {
+                continue;
+            }
+            let bot_rx_dist = bot.pos.sub(rx).len();
+            let bot_q_dist = bot.pos.sub(quad.pos).len();
+            // Classic FPV "fly-by blasting the pilot's goggles" + close wing-to-wing proximity
+            let rx_prox = (1.0 - (bot_rx_dist / 36.0).clamp(0.0, 1.0)).powf(1.3);
+            let q_prox = (1.0 - (bot_q_dist / 14.0).clamp(0.0, 1.0)) * 0.55;
+            // Always maintain a faint co-channel floor when sharing the exact same channel
+            let base_floor = if delta == 0 { 0.25 } else { 0.08 };
+            total += ch_bleed * (base_floor + (1.0 - base_floor) * rx_prox.max(q_prox));
+        }
+        total.clamp(0.0, 0.45)
     }
 
     /// Converts analog RF interference (`0.0..=1.0`) to a Betaflight-style VTX Link Quality
@@ -3966,39 +4051,99 @@ impl Renderer {
 
     /// Raw instantaneous 5.8 GHz RF attenuation components `(rf_loss, hit_loss, horiz_dist)`
     /// scaled by VTX RF output power (`Pit`, `25mW`, `100mW`, `200mW`, `400mW`).
+    #[allow(dead_code)]
     pub fn compute_raw_rf_loss_with_vtx(
         quad: &QuadState,
         track: &Track,
         vtx_power: VtxPower,
     ) -> (f32, f32, f32) {
+        let (rf, hit, hdist, _) =
+            Self::compute_raw_rf_loss_full(quad, track, VtxRfParams::from_power(vtx_power));
+        (rf, hit, hdist)
+    }
+
+    /// Full zero-allocation 5.8 GHz RF attenuation model returning
+    /// `(rf_loss, hit_loss, horiz_dist, max_allowed_noise)`.
+    ///
+    /// - Flying higher clears low ground Fresnel, mid-elevation clutter, knife-edge diffraction,
+    ///   and ground-level 5 GHz Wi-Fi noise while extending effective LOS range.
+    /// - Inside `track.map_bounds_radius()`, interference is capped at `<= 0.76` so video remains
+    ///   degraded-but-usable; only beyond map bounds does the ceiling open to `1.00` full cutout.
+    /// - Scales realistically by VTX power, selected VTX antenna (CP multipath/banking rejection &
+    ///   gain), and optional realistic VTX channel simulation (5 GHz Wi-Fi overlap, wavelength
+    ///   penetration, band-edge VSWR, and multi-pilot splatter).
+    pub fn compute_raw_rf_loss_full(
+        quad: &QuadState,
+        track: &Track,
+        params: VtxRfParams,
+    ) -> (f32, f32, f32, f32) {
+        /// Maximum interference permitted anywhere inside playable map bounds (`noise_lvl <= 194`,
+        /// strictly below complete-cutout threshold so the pilot can still navigate back).
+        const IN_BOUNDS_MAX_NOISE: f32 = 0.76;
+
         let rx = Vec3::new(track.start_pos.x, 1.65, track.start_pos.z);
         let to_q = quad.pos.sub(rx);
         let horiz_dist = (to_q.x * to_q.x + to_q.z * to_q.z).sqrt();
         let dist = to_q.len();
-        let r_scale = vtx_power.rf_range_scale();
+        let map_bounds_r = track.map_bounds_radius();
 
-        // 1. Out-of-bounds / extreme range attenuation + Pit-mode near-field attenuation
-        let oob_h = ((horiz_dist - 88.0 * r_scale) / 62.0).clamp(0.0, 1.0);
+        let ch_range = if params.channel_sim { params.channel.rf_range_scale() } else { 1.0 };
+        let ch_occ = if params.channel_sim { params.channel.rf_occlusion_scale() } else { 1.0 };
+        let ch_mp = if params.channel_sim { params.channel.multipath_scale() } else { 1.0 };
+
+        let r_scale = params.power.rf_range_scale() * params.antenna.rf_range_scale() * ch_range;
+        let occ_scale =
+            params.power.rf_occlusion_scale() * params.antenna.rf_occlusion_scale() * ch_occ;
+        let mp_scale = params.antenna.multipath_scale() * ch_mp;
+
+        // Altitude clearance factor (`0.0` at <= 3.5m, ramping cleanly to `1.0` at 27.5m+):
+        // climbing up escapes ground absorption/clutter and noticeably strengthens the 5.8 GHz link.
+        let alt_clear = ((quad.pos.y - 3.5) / 24.0).clamp(0.0, 1.0);
+        let eff_r_scale = r_scale * (1.0 + 0.28 * alt_clear);
+
+        // 1. Range attenuation + Out-of-Map-Bounds full cutout + Pit-mode near-field attenuation
+        let oob_h = ((horiz_dist - 88.0 * eff_r_scale) / 62.0).clamp(0.0, 1.0);
         let oob_loss = 0.16 * oob_h + 0.74 * oob_h * oob_h;
-        let oob_alt = ((quad.pos.y - 54.0 * r_scale) / 50.0).clamp(0.0, 1.0) * 0.55;
-        let base_range = oob_loss.max(oob_alt);
-        let range_loss = if vtx_power == VtxPower::Pit {
-            let pit_loss = ((horiz_dist - 8.0) / 26.0).clamp(0.0, 1.0) * 0.72;
-            (base_range + pit_loss * (1.0 - 0.55 * base_range)).clamp(0.0, 1.0)
-        } else {
-            base_range
-        };
+        // Mild overhead dome-null fade only near the 95m ceiling (never punishes normal high climbs)
+        let ceiling_loss = ((quad.pos.y - 80.0) / 30.0).clamp(0.0, 1.0) * 0.14;
+        let base_range = oob_loss.max(ceiling_loss);
 
-        // 2. Low-to-ground Fresnel zone & ground-bounce multipath ONLY when further out (> 52m * r_scale)
-        //    and skimming close to the ground (< 2.2m). Zero inside map center range!
-        let fresnel_start = 52.0 * r_scale;
-        let fresnel_loss = if horiz_dist > fresnel_start && quad.pos.y < 2.2 {
-            let far_f = ((horiz_dist - fresnel_start) / 52.0).clamp(0.0, 1.35);
-            let low_f = ((2.2 - quad.pos.y) / 2.2).clamp(0.0, 1.0);
-            (far_f * far_f * low_f * low_f * 0.34).min(0.48)
+        // Smooth out-of-map-bounds RF dropoff: only beyond `map_bounds_r` does video drop to total cutout
+        let beyond_m = (horiz_dist - map_bounds_r).max(0.0);
+        let beyond_loss = if beyond_m > 0.0 {
+            let span = (34.0 * eff_r_scale.clamp(0.75, 1.45)).clamp(26.0, 48.0);
+            let bt = (beyond_m / span).clamp(0.0, 1.0);
+            let smooth = bt * bt * (3.0 - 2.0 * bt);
+            0.18 * bt + 0.82 * smooth
         } else {
             0.0
         };
+        let range_base = base_range.max(beyond_loss);
+        let range_loss = if params.power == VtxPower::Pit {
+            let pit_span = 26.0 * (1.0 + 0.20 * alt_clear) * params.antenna.rf_range_scale();
+            let pit_loss = ((horiz_dist - 8.0) / pit_span).clamp(0.0, 1.0) * 0.72;
+            (range_base + pit_loss * (1.0 - 0.55 * range_base)).clamp(0.0, 1.0)
+        } else {
+            range_base
+        };
+
+        // 2. Two-layer Ground Fresnel & low-elevation grazing multipath (clears as the drone climbs)
+        let fresnel_start = 52.0 * r_scale;
+        let fresnel_skim = if horiz_dist > fresnel_start && quad.pos.y < 2.2 {
+            let far_f = ((horiz_dist - fresnel_start) / 52.0).clamp(0.0, 1.35);
+            let low_f = ((2.2 - quad.pos.y) / 2.2).clamp(0.0, 1.0);
+            (far_f * far_f * low_f * low_f * 0.34 * mp_scale).min(0.48)
+        } else {
+            0.0
+        };
+        let grazing_loss = if horiz_dist > fresnel_start && quad.pos.y < 14.0 {
+            let gf = ((horiz_dist - fresnel_start) / 60.0).clamp(0.0, 1.0);
+            let lh = ((14.0 - quad.pos.y) / 14.0).clamp(0.0, 1.0);
+            gf * lh * lh * 0.11 * mp_scale
+        } else {
+            0.0
+        };
+        let fresnel_loss = (fresnel_skim + grazing_loss * (1.0 - 0.40 * fresnel_skim)).min(0.50);
 
         // 3. Distance-scaled non-line-of-sight (NLOS) ray-AABB occlusion through structures.
         let mut raw_occ = 0.0_f32;
@@ -4080,21 +4225,58 @@ impl Renderer {
         } else {
             (0.46 + 0.58 * ((horiz_dist - 45.0) / 45.0)).min(1.22)
         };
-        let occ_scale = vtx_power.rf_occlusion_scale();
-        let occ_cap = (0.44_f32 * occ_scale).clamp(0.30, 0.85);
-        let occ_loss = (raw_occ * occ_dist_scale * occ_scale).min(occ_cap);
+        let occ_alt_relief = 1.0 - 0.18 * alt_clear;
+        let occ_cap = (0.44_f32 * occ_scale).clamp(0.28, 0.85);
+        let occ_loss = (raw_occ * occ_dist_scale * occ_scale * occ_alt_relief).min(occ_cap);
 
-        // 4. Instantaneous VTX impact glitch burst
+        // 4. Linear dipole cross-polarization fade during steep banking/knife-edge at range
+        //    (circularly polarized RHCP antennas eliminate banking polarization mismatch)
+        let pol_fade = if !params.antenna.is_cp() && horiz_dist > 22.0 {
+            let up = quad.rot.rotate(Vec3::UP);
+            let bank_mismatch = (0.68 - up.y.abs()).clamp(0.0, 0.68) / 0.68;
+            let dist_f = ((horiz_dist - 22.0) / 55.0).clamp(0.0, 1.0);
+            bank_mismatch * bank_mismatch * dist_f * 0.14
+        } else {
+            0.0
+        };
+
+        // 5. Realistic per-channel 5 GHz Wi-Fi overlap & multi-pilot splatter (when toggle enabled)
+        let (wifi_loss, splatter_loss) = if params.channel_sim {
+            let wifi_env = track.wifi_noise_level();
+            let wifi_ch = params.channel.wifi_susceptibility();
+            let dist_weak = 0.25 + 0.75 * ((horiz_dist - 8.0) / 65.0).clamp(0.0, 1.0);
+            // Ground-level 5 GHz routers fade sharply as you climb up into open sky
+            let wifi_alt = 1.0 - ((quad.pos.y - 2.0) / 22.0).clamp(0.0, 0.75);
+            let pwr_punch = (1.0 / params.power.rf_range_scale().max(0.45)).clamp(0.70, 1.55);
+            let burst_wave = 0.72
+                + 0.28
+                    * ((params.sim_time * 3.7).sin() * (params.sim_time * 1.9 + 0.8).cos()).abs();
+            let wifi =
+                (wifi_env * wifi_ch * dist_weak * wifi_alt * pwr_punch * burst_wave * 0.26)
+                    .clamp(0.0, 0.34);
+            let sp = params.bot_splatter.clamp(0.0, 0.45)
+                * if params.antenna.is_cp() { 0.85 } else { 1.0 };
+            (wifi, sp)
+        } else {
+            (0.0, 0.0)
+        };
+
+        // 6. Instantaneous VTX impact glitch burst
         let hit_loss = if quad.hit_flash > 0.0 {
             0.28 * (quad.hit_flash / 0.25).min(1.0)
         } else {
             0.0
         };
 
-        // Combine sub-additively so ground Fresnel & object occlusion don't double-stack harshly
+        // 7. Combine sub-additively and enforce map-bounds usable cap vs out-of-bounds cutout
         let nlos_and_ground = occ_loss + fresnel_loss * (1.0 - 0.55 * occ_loss);
-        let rf_loss = (range_loss + nlos_and_ground * (1.0 - 0.35 * range_loss)).clamp(0.0, 1.0);
-        (rf_loss, hit_loss, horiz_dist)
+        let ch_and_pol = (wifi_loss + splatter_loss + pol_fade).min(0.46);
+        let rf_core = range_loss + nlos_and_ground * (1.0 - 0.35 * range_loss);
+        let rf_raw = (rf_core + ch_and_pol * (1.0 - 0.45 * rf_core)).clamp(0.0, 1.0);
+        let oob_ceil_t = (beyond_m / 38.0).clamp(0.0, 1.0);
+        let max_allowed = IN_BOUNDS_MAX_NOISE + (1.0 - IN_BOUNDS_MAX_NOISE) * oob_ceil_t;
+        let rf_loss = rf_raw.min(max_allowed);
+        (rf_loss, hit_loss, horiz_dist, max_allowed)
     }
 
     /// Computes instantaneous 5.8 GHz analog FPV RF interference baseline in `0.0..=1.0`
@@ -4106,12 +4288,24 @@ impl Renderer {
 
     /// Computes instantaneous 5.8 GHz analog FPV RF interference baseline in `0.0..=1.0`
     /// scaled by `vtx_power` (zero allocations).
+    #[allow(dead_code)]
     pub fn compute_analog_interference_with_vtx(
         quad: &QuadState,
         track: &Track,
         vtx_power: VtxPower,
     ) -> f32 {
-        let (rf_loss, hit_loss, horiz_dist) = Self::compute_raw_rf_loss_with_vtx(quad, track, vtx_power);
+        Self::compute_analog_interference_full(quad, track, VtxRfParams::from_power(vtx_power))
+    }
+
+    /// Computes instantaneous 5.8 GHz RF interference baseline in `0.0..=1.0` using full
+    /// `VtxRfParams` (power, antenna, optional realistic channel sim, altitude & map bounds).
+    pub fn compute_analog_interference_full(
+        quad: &QuadState,
+        track: &Track,
+        params: VtxRfParams,
+    ) -> f32 {
+        let (rf_loss, hit_loss, horiz_dist, max_allowed) =
+            Self::compute_raw_rf_loss_full(quad, track, params);
         if quad.on_ground {
             let base = if rf_loss > 0.14 {
                 0.09
@@ -4122,7 +4316,7 @@ impl Renderer {
             };
             (base + hit_loss * 0.40).clamp(0.0, 0.24)
         } else {
-            (rf_loss + hit_loss).clamp(0.0, 1.0)
+            (rf_loss + hit_loss).clamp(0.0, max_allowed)
         }
     }
 
@@ -4133,6 +4327,7 @@ impl Renderer {
     }
 
     /// Advances stateful 5.8 GHz analog RF interference scaled by `vtx_power` (zero allocations).
+    #[allow(dead_code)]
     pub fn step_analog_interference_with_vtx(
         &mut self,
         quad: &QuadState,
@@ -4140,10 +4335,27 @@ impl Renderer {
         dt: f32,
         vtx_power: VtxPower,
     ) -> f32 {
+        self.step_analog_interference_full(quad, track, dt, VtxRfParams::from_power(vtx_power))
+    }
+
+    /// Advances stateful 5.8 GHz RF interference using full `VtxRfParams` (zero allocations).
+    pub fn step_analog_interference_full(
+        &mut self,
+        quad: &QuadState,
+        track: &Track,
+        dt: f32,
+        params: VtxRfParams,
+    ) -> f32 {
         const BAD_SIGNAL_THRESH: f32 = 0.09;
-        let (rf_loss, hit_loss, horiz_dist) = Self::compute_raw_rf_loss_with_vtx(quad, track, vtx_power);
+        let (rf_loss, hit_loss, horiz_dist, max_allowed) =
+            Self::compute_raw_rf_loss_full(quad, track, params);
         let dt = dt.clamp(0.0, 0.25);
-        let r_scale = vtx_power.rf_range_scale();
+        let ch_range = if params.channel_sim { params.channel.rf_range_scale() } else { 1.0 };
+        let alt_clear = ((quad.pos.y - 3.5) / 24.0).clamp(0.0, 1.0);
+        let r_scale = params.power.rf_range_scale()
+            * params.antenna.rf_range_scale()
+            * ch_range
+            * (1.0 + 0.22 * alt_clear);
 
         // Advance fast zero-alloc xorshift32 for organic RF shimmer
         let mut s = self.rng_state;
@@ -4189,18 +4401,20 @@ impl Renderer {
             let low_far_stress = if horiz_dist > low_far_start && quad.pos.y < 1.8 {
                 let ff = ((horiz_dist - low_far_start) / 34.0).clamp(0.0, 1.25);
                 let lf = ((1.8 - quad.pos.y) / 1.8).clamp(0.0, 1.0);
-                ff * lf * lf * 0.30
+                ff * lf * lf * 0.30 * params.antenna.multipath_scale()
             } else {
                 0.0
             };
             let effective_bad = rf_loss.max(low_far_stress);
 
             if effective_bad > BAD_SIGNAL_THRESH {
-                let severity = ((effective_bad - BAD_SIGNAL_THRESH) / 0.24).clamp(0.25, 1.55);
+                let severity = ((effective_bad - BAD_SIGNAL_THRESH) / 0.26).clamp(0.25, 1.45);
                 let rate = 0.07 + 0.14 * far_factor;
                 self.analog_bad_dwell = (self.analog_bad_dwell + dt * rate * severity).clamp(0.0, 1.0);
             } else {
-                self.analog_bad_dwell = (self.analog_bad_dwell - dt * 0.85).max(0.0);
+                // Climbing into clean air clears accumulated bad-signal dwell briskly
+                let clear_rate = 0.85 + 0.65 * alt_clear;
+                self.analog_bad_dwell = (self.analog_bad_dwell - dt * clear_rate).max(0.0);
             }
 
             let max_dwell_add = if effective_bad > BAD_SIGNAL_THRESH {
@@ -4217,7 +4431,7 @@ impl Renderer {
                 0.0
             };
 
-            (rf_loss + dwell_loss + hit_loss + air_flutter).clamp(0.0, 1.0)
+            (rf_loss + dwell_loss + hit_loss + air_flutter).clamp(0.0, max_allowed)
         };
 
         let alpha = if quad.on_ground {
@@ -4348,38 +4562,51 @@ impl Renderer {
         let bar1_y = ((frame as usize * (2 * scale)) % sh.max(1)) as i32;
         let bar2_y = ((frame as usize * (3 * scale) + sh / 2) % sh.max(1)) as i32;
 
-        // Extreme signal loss (> 0.80): slight vertical V-sync roll jitter
-        if noise_lvl > 204 && sh > 8 {
-            let roll = (((frame as usize * 7) + ((s as usize) & 3)) % (sh / 6).max(1)) * sw;
+        // Extreme out-of-map-bounds signal loss (> 0.83): vertical V-sync roll jitter
+        let out_of_bounds_cutout = noise_lvl > 212;
+        if out_of_bounds_cutout && sh > 8 {
+            let roll_span = if noise_lvl > 240 { (sh / 3).max(1) } else { (sh / 6).max(1) };
+            let roll = (((frame as usize * 7) + ((s as usize) & 3)) % roll_span) * sw;
             if roll > 0 && roll < self.fb.len() {
                 self.fb.rotate_left(roll);
             }
         }
 
-        // Keep full color saturation in flyable range; fast shift-based B&W bleed above ~0.44
+        // Keep partial color & silhouette readability inside map bounds (noise_lvl <= 198);
+        // only drop to full B&W static once leaving map bounds (> 202).
         // (0 = full color, 1 = 50% desaturated, 2 = full B&W — zero per-pixel multiplies!)
-        let desat_mode: u8 = if noise_lvl >= 188 {
+        let desat_mode: u8 = if noise_lvl > 202 {
             2
-        } else if noise_lvl > 112 {
+        } else if noise_lvl > 116 {
             1
         } else {
             0
         };
-        let max_tear = if noise_lvl > 100 {
-            (((noise_lvl - 100) as usize * scale) / 20).clamp(1, 12 * scale)
+        let max_tear = if noise_lvl > 202 {
+            (((noise_lvl - 140) as usize * scale) / 9).clamp(4 * scale, 14 * scale)
+        } else if noise_lvl > 106 {
+            (((noise_lvl - 106) as usize * scale) / 18).clamp(1, 6 * scale)
         } else {
             0
         };
         let mut active_tear: i32 = 0;
         let mut tear_rows_left: usize = 0;
 
+        // Inside map bounds (<= 198): cap snow density so 3D geometry remains navigable;
+        // beyond map bounds (> 212): ramp sharply into full opaque static blackout.
         let base_prob = if noise_lvl < 128 {
             (noise_lvl * noise_lvl) >> 8
+        } else if noise_lvl <= 198 {
+            64 + (((noise_lvl - 128) * 196) / 70)
         } else {
-            64 + (((noise_lvl - 128) * (noise_lvl + 64)) >> 7)
+            260 + (((noise_lvl - 198) * 680) / 57)
         };
-        let max_streak = ((2 + (noise_lvl as usize >> 5)) * scale).max(1);
-        let bar_heavy = noise_lvl > 145;
+        let max_streak = if out_of_bounds_cutout {
+            ((5 + ((noise_lvl - 200) as usize >> 3)) * scale).max(2)
+        } else {
+            ((2 + (noise_lvl as usize >> 5)) * scale).max(1)
+        };
+        let bar_heavy = noise_lvl > 165;
 
         for y in 0..sh {
             let row = y * sw;
@@ -4390,7 +4617,7 @@ impl Renderer {
             let d1 = (yi - bar1_y).abs().min(sh as i32 - (yi - bar1_y).abs());
             let d2 = (yi - bar2_y).abs().min(sh as i32 - (yi - bar2_y).abs());
             let in_bar = (noise_lvl > 82 && d1 < bar_h as i32)
-                || (noise_lvl > 148 && d2 < (bar_h as i32 / 2).max(4));
+                || (noise_lvl > 154 && d2 < (bar_h as i32 / 2).max(4));
 
             // Sporadic horizontal H-sync tearing across thin scanline bands
             if max_tear > 0 {
@@ -4398,7 +4625,13 @@ impl Renderer {
                     s ^= s << 13;
                     s ^= s >> 17;
                     s ^= s << 5;
-                    let tear_base = if noise_lvl < 150 { (noise_lvl - 80) >> 1 } else { noise_lvl - 40 };
+                    let tear_base = if noise_lvl < 150 {
+                        (noise_lvl - 80) >> 1
+                    } else if noise_lvl <= 202 {
+                        (noise_lvl - 80) * 3 / 4
+                    } else {
+                        noise_lvl - 20
+                    };
                     let tear_thresh = if in_bar { tear_base * 2 } else { tear_base };
                     if (s & 0x3FF) < tear_thresh {
                         let mag = ((((s >> 10) as usize & 0xFF) * max_tear) >> 8) + 1;
@@ -4474,7 +4707,8 @@ impl Renderer {
 
             // Pass B (scale-chunked span-fill): multipath snow streaks & micro-grain
             let bar_boost = if in_bar { (noise_lvl >> 1) + 10 } else { 0 };
-            let streak_prob = (base_prob + bar_boost).min(800);
+            let prob_cap = if noise_lvl <= 198 { 420 } else { 960 };
+            let streak_prob = (base_prob + bar_boost).min(prob_cap);
             let mut x = 0usize;
             while x < sw {
                 s ^= s << 13;
@@ -4491,8 +4725,10 @@ impl Renderer {
                     let streak_col = rgb565(shade, shade, shade);
                     let len = ((((s >> 16) as usize & 0xFF) * max_streak) >> 8) + scale;
                     let end = (x + len).min(sw);
-                    let solid = noise_lvl > 158
-                        || (noise_lvl > 118 && (in_bar || (s & 0x800) != 0));
+                    // Keep in-bounds streaks mostly translucent so the pilot can still read the scene;
+                    // go full opaque static snowstorm when beyond map bounds (> 206).
+                    let solid = noise_lvl > 206
+                        || (noise_lvl > 142 && in_bar && (s & 0xC00) == 0);
                     if solid {
                         row_fb[x..end].fill(streak_col);
                     } else {
@@ -4591,17 +4827,26 @@ impl Renderer {
         let hdz_dark_mag = rgb565(58, 12, 68);
         let hdz_dark_grn = rgb565(12, 56, 28);
 
+        // Inside map bounds (noise_lvl <= 198): keep slice/sparkle density moderate & playable;
+        // beyond map bounds (> 212): ramp smoothly into full digital link blackout.
         let slice_trig = if noise_lvl < 110 {
             16 + ((noise_lvl * noise_lvl) >> 6)
+        } else if noise_lvl <= 198 {
+            190 + (((noise_lvl - 110) * 240) / 88)
         } else {
-            190 + ((noise_lvl - 110) * 3)
+            430 + (((noise_lvl - 198) * 550) / 57)
         }
-        .min(720);
+        .min(980);
 
-        let bg_sparkle_prob = (noise_lvl >> 3).min(42);
-        let slice_sparkle_prob = (42 + (noise_lvl * 3) / 2).min(620);
+        let bg_sparkle_prob = (noise_lvl >> 3).min(40);
+        let slice_sparkle_prob = if noise_lvl <= 198 {
+            (42 + (noise_lvl * 3) / 2).min(360)
+        } else {
+            (360 + ((noise_lvl - 198) * 440) / 57).min(800)
+        };
         let block_trig = if noise_lvl > 52 {
-            ((noise_lvl - 52) >> 1).min(140)
+            let cap = if noise_lvl <= 198 { 95 } else { 180 };
+            ((noise_lvl - 52) >> 1).min(cap)
         } else {
             0
         };
@@ -4623,7 +4868,11 @@ impl Renderer {
                     let h_blocks = ((s >> 10) as usize & 3).min(2) + 1;
                     slice_rows_left = (h_blocks * 2 * scale).max(1);
                     let kind = (s >> 14) & 7;
-                    slice_mode = if noise_lvl > 192 && kind == 0 {
+                    // Mode 3 (opaque digital blackout band) ONLY triggers beyond map bounds (> 212)
+                    slice_mode = if noise_lvl > 244
+                        || (noise_lvl > 228 && kind <= 3)
+                        || (noise_lvl > 212 && kind <= 1)
+                    {
                         3
                     } else if noise_lvl > 58 && kind <= 2 {
                         2
@@ -4688,14 +4937,15 @@ impl Renderer {
                     x = end;
                 }
             } else if slice_mode == 3 {
-                // Extreme signal-loss horizontal digital slice dropout (scale-chunked)
+                // Out-of-map-bounds digital link dropout (ramps to near-complete blackout at 255)
+                let drop_fill = if noise_lvl > 240 { 880 } else { 580 };
                 let tint_half = (slice_tint >> 1) & 0x7BEF;
                 while x < sw {
                     let end = (x + scale).min(sw);
                     s ^= s << 13;
                     s ^= s >> 17;
                     s ^= s << 5;
-                    if (s & 0x3FF) < 520 {
+                    if (s & 0x3FF) < drop_fill {
                         let col = match (s >> 10) & 7 {
                             0 => hdz_magenta,
                             1 => hdz_green,
@@ -4893,17 +5143,22 @@ impl Renderer {
     }
 
     /// Universal top-bar VTX & temperature OSD telemetry for ALL drones (zero heap allocations):
-    /// - Left of timer (`cx - 96*s, 3*s`, HDZero feeds only): Raceband channel (`R1`) + video mode (`720P60`)
-    /// - Right of timer (`cx + 42*s, 3*s`, ALL drones): VTX RF power (`200MW`, `400MW`, `100MW`, ` 25MW`, `  PIT`)
-    ///   + optional live Core/VTX temperature (`XXC` / `1XXC`) at `rx + 36*s, 3*s`
+    /// - Left of timer (`cx - 96*s, top + 3*s`):
+    ///   - HDZero feeds: selectable Raceband channel (`R1`..`R8`, hidden when `!show_vtx_channel`) + `720P60`
+    ///   - Analog feeds: Raceband channel + MHz (`R1 5658`..`R8 5917`) when `show_vtx_channel` is enabled
+    /// - Right of timer (`cx + 42*s, top + 3*s`, ALL drones): VTX RF power (`200MW`, `400MW`, `100MW`, ` 25MW`, `  PIT`)
+    ///   + optional live Core/VTX temperature (`XXC` / `1XXC`) at `rx + 36*s, top + 3*s`
     #[allow(clippy::too_many_arguments)]
     fn draw_topbar_vtx_temp_osd(
         &mut self,
         cx: i32,
+        top: i32,
         s: i32,
         is_hdzero: bool,
         armed: bool,
         vtx_power: VtxPower,
+        vtx_channel: VtxChannel,
+        show_vtx_channel: bool,
         show_temp: bool,
         temp_c: u32,
     ) {
@@ -4915,11 +5170,17 @@ impl Renderer {
         let green = rgb565(85, 255, 120);
         let yellow = rgb565(255, 225, 65);
         let red = rgb565(255, 70, 70);
+        let ty = top + 3 * s;
 
+        let lx = cx - 96 * s;
         if is_hdzero {
-            let lx = cx - 96 * s;
-            self.draw_text(lx, 3 * s, "R1", hdz_cyan, s, true);
-            self.draw_text(lx + 18 * s, 3 * s, "720P60", hdz_white, s, true);
+            if show_vtx_channel {
+                self.draw_text(lx, ty, vtx_channel.short_tag(), hdz_cyan, s, true);
+            }
+            self.draw_text(lx + 18 * s, ty, "720P60", hdz_white, s, true);
+        } else if show_vtx_channel {
+            let ch_col = if armed { analog_amber } else { analog_dim };
+            self.draw_text(lx, ty, vtx_channel.osd_tag(), ch_col, s, true);
         }
 
         let rx = cx + 42 * s;
@@ -4933,7 +5194,7 @@ impl Renderer {
         } else {
             analog_dim
         };
-        self.draw_text(rx, 3 * s, pwr_str, pwr_col, s, true);
+        self.draw_text(rx, ty, pwr_str, pwr_col, s, true);
 
         if show_temp {
             let tc = temp_c.min(199);
@@ -4958,7 +5219,7 @@ impl Renderer {
             } else {
                 green
             };
-            self.draw_text(rx + 36 * s, 3 * s, tstr, tcol, s, true);
+            self.draw_text(rx + 36 * s, ty, tstr, tcol, s, true);
         }
     }
 
@@ -5113,14 +5374,17 @@ impl Renderer {
             }
         }
 
-        // Universal Top-Bar VTX Power & Temperature OSD (+ HDZero R1 720P60 left pill when HDZero active)
+        // Universal Top-Bar VTX Channel, Power & Temperature OSD
         let disp_temp = quad.display_temp_c() as u32;
         self.draw_topbar_vtx_temp_osd(
             cx,
+            top,
             s,
             is_hdzero,
             quad.armed,
             cfg.vtx_power,
+            cfg.vtx_channel,
+            cfg.osd_vtx_channel,
             cfg.osd_temp,
             disp_temp,
         );
@@ -5997,8 +6261,124 @@ impl Renderer {
     }
 
     /// Live side-view quad camera tilt & FOV cone diagram.
-    fn draw_camera_preview(&mut self, x: i32, y: i32, w: i32, h: i32, cfg: &Config, ui: UiColors) {
+    fn draw_camera_preview(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        cfg: &Config,
+        show_rf_panel: bool,
+        ui: UiColors,
+    ) {
         self.ui_draw_panel(x, y, w, h, ui.header_bg, ui.muted, 7);
+        if show_rf_panel {
+            self.ui_draw_text(x + 5, y + 4, "5.8G VTX", ui.tag, 1, false);
+            let (st_txt, st_col) = if cfg.vtx_channel_sim {
+                ("REAL RF", ui.ok)
+            } else {
+                ("SIM OFF", ui.muted)
+            };
+            self.ui_draw_text(
+                x + w - (st_txt.len() as i32) * 6 - 5,
+                y + 4,
+                st_txt,
+                st_col,
+                1,
+                false,
+            );
+
+            let bx = x + 6;
+            let by = y + 16;
+            let bw = w - 12;
+            let bh = h - 38;
+            self.ui_fill_rect(bx, by, bw, bh, ui.bg);
+            self.ui_draw_rect(bx, by, bw, bh, ui.muted);
+
+            // Subtle shaded 5 GHz U-NII-3 Wi-Fi band region spanning R3..R6
+            let col_w = 11;
+            let gap = 1;
+            let start_x = bx + (bw - (8 * col_w + 7 * gap)) / 2;
+            let wifi_x = start_x + 2 * (col_w + gap) - 1;
+            let wifi_w = 4 * col_w + 3 * gap + 2;
+            let wifi_bg = blend_rgb565(ui.bg, ui.warn, if cfg.vtx_channel_sim { 2 } else { 1 });
+            self.ui_fill_rect(wifi_x, by + 2, wifi_w, bh - 14, wifi_bg);
+            self.ui_draw_text(
+                wifi_x + (wifi_w - 24) / 2,
+                by + 3,
+                "WIFI",
+                if cfg.vtx_channel_sim { ui.warn } else { ui.muted },
+                1,
+                false,
+            );
+
+            // 8 Raceband channel bars (bar height shows clean LOS signal efficiency vs Wi-Fi noise)
+            let bar_base_y = by + bh - 13;
+            let bar_max_h = (bh - 26).max(12);
+            for (i, ch) in VtxChannel::ALL.iter().enumerate() {
+                let cx0 = start_x + (i as i32) * (col_w + gap);
+                let is_cur = *ch == cfg.vtx_channel;
+                let wifi = ch.wifi_susceptibility();
+                // Cleanliness bar height (high = clean RF, shorter = heavy Wi-Fi overlap)
+                let clean = if cfg.vtx_channel_sim {
+                    (ch.rf_range_scale() * 0.85 - wifi * 0.42).clamp(0.24, 1.0)
+                } else {
+                    0.82
+                };
+                let bh_px = ((clean * bar_max_h as f32).round() as i32).clamp(4, bar_max_h);
+                let bcol = if is_cur {
+                    if cfg.vtx_channel_sim && wifi >= 0.55 {
+                        ui.warn
+                    } else {
+                        ui.ok
+                    }
+                } else if cfg.vtx_channel_sim && wifi >= 0.55 {
+                    blend_rgb565(ui.bg, ui.warn, 4)
+                } else {
+                    blend_rgb565(ui.bg, ui.tag, 4)
+                };
+                self.ui_fill_rect(cx0 + 1, bar_base_y - bh_px, col_w - 2, bh_px, bcol);
+                if is_cur {
+                    self.ui_draw_rect(cx0, bar_base_y - bh_px - 1, col_w, bh_px + 2, ui.title);
+                }
+                let idx_char = match i {
+                    0 => "1",
+                    1 => "2",
+                    2 => "3",
+                    3 => "4",
+                    4 => "5",
+                    5 => "6",
+                    6 => "7",
+                    _ => "8",
+                };
+                self.ui_draw_text(
+                    cx0 + 3,
+                    bar_base_y + 3,
+                    idx_char,
+                    if is_cur { ui.title } else { ui.muted },
+                    1,
+                    false,
+                );
+            }
+
+            let l1 = format!("{} {}MHz", cfg.vtx_channel.short_tag(), cfg.vtx_channel.freq_mhz());
+            let l2 = if cfg.vtx_channel_sim {
+                cfg.vtx_channel.rf_hint()
+            } else {
+                "Sim OFF: OSD only"
+            };
+            self.ui_draw_text(x + 5, y + h - 18, &l1, ui.sel_border, 1, false);
+            self.ui_draw_text(
+                x + 5,
+                y + h - 9,
+                l2,
+                if cfg.vtx_channel_sim { ui.title } else { ui.muted },
+                1,
+                false,
+            );
+            return;
+        }
+
         let cam_hw = cfg.camera_profile.resolve(cfg.quad);
         let cam_short = cam_hw.short_name();
         self.ui_draw_text(x + 5, y + 4, "CAM", ui.tag, 1, false);
@@ -6313,12 +6693,14 @@ impl Renderer {
                         self.ui_draw_text(cx + 122, cy + 84, "R-STK", ui.muted, 1, false);
 
                         let aux_s = format!(
-                            "ARM:{} MOD:{} TRT:{}",
+                            "A:{} M:{} T:{} R:{}",
                             cfg.aux_arm.short_label(),
                             cfg.aux_mode.short_label(),
-                            cfg.aux_turtle.short_label()
+                            cfg.aux_turtle.short_label(),
+                            cfg.aux_respawn.short_label()
                         );
-                        self.ui_draw_text(cx + 6, cy + 97, &aux_s, ui.val, 1, false);
+                        let aux_trim: String = aux_s.chars().take(30).collect();
+                        self.ui_draw_text(cx + 6, cy + 97, &aux_trim, ui.val, 1, false);
                         self.ui_draw_text(cx + 6, cy + 111, "[Enter] Calibrate & AUX", ui.sel_label, 1, false);
                     }
                     FlightControlSource::ImuSimplified => {
@@ -6624,11 +7006,13 @@ impl Renderer {
         let badge = format!("{} | {}g", cfg.quad.craft_name(), cfg.weight_g);
         self.draw_topbar("WORKBENCH", &badge, Some(ui.ok), ui);
 
-        let rows: [(&str, String, Option<f32>); 12] = [
+        let rows: [(&str, String, Option<f32>); 14] = [
             ("Quad", cfg.quad.craft_name().to_string(), None),
             ("Battery", cfg.battery_pack.short_name().to_string(), None),
-            ("Prop Wash", cfg.prop_wash.name().to_string(), None),
+            ("Antenna", cfg.vtx_antenna.short_name().to_string(), None),
             ("VTX Power", cfg.vtx_power.name().to_string(), None),
+            ("VTX Chan", cfg.vtx_channel.osd_tag().to_string(), None),
+            ("Prop Wash", cfg.prop_wash.name().to_string(), None),
             ("Weight", format!("{}g", cfg.weight_g), Some(((cfg.weight_g as f32 - 15.0) / 1485.0).clamp(0.0, 1.0).sqrt())),
             ("Thrust", format!("{}g", cfg.thrust_g), Some(((cfg.thrust_g as f32 - 40.0) / 7960.0).clamp(0.0, 1.0).sqrt())),
             ("Air Drag", format!("{:.2}", cfg.air_drag as f32 / 100.0), Some(((cfg.air_drag as f32 - 5.0) / 95.0).clamp(0.0, 1.0))),
@@ -6668,8 +7052,12 @@ impl Renderer {
             if let Some(f) = frac {
                 self.draw_slider_bar(lx + 78, ry + 2, 54, 7, f, if is_sel { ui.ok } else { ui.tag }, ui, is_sel);
                 self.ui_draw_text(lx + 137, ry + 2, v, vcol, 1, false);
+            } else if i == 2 {
+                // Give long FPV antenna names generous width without crowding the scrollbar
+                let disp = if is_sel { format!("<{v}>") } else { v.clone() };
+                self.ui_draw_text(lx + 62, ry + 2, &disp, vcol, 1, false);
             } else {
-                let disp = if is_sel && i < 11 { format!("< {v} >") } else { v.clone() };
+                let disp = if is_sel && i < 13 { format!("< {v} >") } else { v.clone() };
                 self.ui_draw_text(lx + 78, ry + 2, &disp, vcol, 1, false);
             }
         }
@@ -6704,13 +7092,17 @@ impl Renderer {
         self.ui_draw_text(rx + 6, ry + 35, &auw_s, ui.label, 1, false);
         self.ui_draw_text(rx + 62, ry + 35, &hov_s, ui.val, 1, false);
 
-        let vtx_raw = format!("VTX {}", cfg.vtx_power.name());
+        let vtx_raw = format!("VTX {} {}", cfg.vtx_power.osd_tag().trim(), cfg.vtx_channel.short_tag());
         let vtx_s: String = vtx_raw.chars().take(16).collect();
-        self.ui_draw_text(rx + 6, ry + 46, &vtx_s, ui.sel_border, 1, false);
+        self.ui_draw_text(rx + 6, ry + 45, &vtx_s, ui.sel_border, 1, false);
 
-        self.ui_draw_hline(rx + 4, rx + rw - 5, ry + 56, ui.muted);
-        self.ui_draw_text(rx + 6, ry + 60, "THR CURVE", ui.tag, 1, false);
-        self.draw_throttle_curve(rx + 6, ry + 70, rw - 12, 52, cfg, ui);
+        let ant_s = cfg.vtx_antenna.telemetry_tag();
+        let ant_col = if cfg.vtx_antenna.is_cp() { ui.ok } else { ui.muted };
+        self.ui_draw_text(rx + 6, ry + 54, ant_s, ant_col, 1, false);
+
+        self.ui_draw_hline(rx + 4, rx + rw - 5, ry + 64, ui.muted);
+        self.ui_draw_text(rx + 6, ry + 68, "THR CURVE", ui.tag, 1, false);
+        self.draw_throttle_curve(rx + 6, ry + 78, rw - 12, 44, cfg, ui);
 
         self.draw_footer("[Tab] Next | [Ent] Change | [Esc] Save", None, ui);
     }
@@ -7037,14 +7429,14 @@ impl Renderer {
                 } else {
                     "Analog FX"
                 };
-                let labels = ["Cam Tilt", "FOV", "Cam Lens", fx_label];
+                let labels = ["Cam Tilt", "FOV", "Cam Lens", fx_label, "VTX Ch Sim", "VTX Chan"];
                 for (i, k) in labels.iter().enumerate() {
-                    let y = 48 + (i as i32) * 23;
+                    let y = 46 + (i as i32) * 17;
                     let is_sel = !focus_tabs && i == row;
                     if is_sel {
-                        self.ui_fill_rect(lx + 4, y - 2, lw - 8, 17, ui.sel_bg);
-                        self.ui_draw_rect(lx + 4, y - 2, lw - 8, 17, ui.sel_border);
-                        self.ui_fill_rect(lx + 4, y - 2, 3, 17, ui.header_line);
+                        self.ui_fill_rect(lx + 4, y - 1, lw - 8, 15, ui.sel_bg);
+                        self.ui_draw_rect(lx + 4, y - 1, lw - 8, 15, ui.sel_border);
+                        self.ui_fill_rect(lx + 4, y - 1, 3, 15, ui.header_line);
                     }
                     let kcol = if is_sel { ui.sel_label } else { ui.label };
                     let vcol = if is_sel { ui.sel_val } else { ui.val };
@@ -7067,13 +7459,22 @@ impl Renderer {
                             let disp = if is_sel { format!("<{s}>") } else { s.to_string() };
                             self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 8, y + 3, &disp, vcol, 1, false);
                         }
-                        _ => {
+                        3 => {
                             self.draw_toggle_pill(lx + 146, y + 1, cfg.analog_filter, ui, is_sel);
+                        }
+                        4 => {
+                            self.draw_toggle_pill(lx + 146, y + 1, cfg.vtx_channel_sim, ui, is_sel);
+                        }
+                        _ => {
+                            let s = cfg.vtx_channel.osd_tag();
+                            let disp = if is_sel { format!("<{s}>") } else { s.to_string() };
+                            self.ui_draw_text(lx + lw - (disp.len() as i32) * 6 - 8, y + 3, &disp, vcol, 1, false);
                         }
                     }
                 }
 
-                self.draw_camera_preview(202, 42, 112, 110, cfg, ui);
+                let show_rf_panel = !focus_tabs && row >= 4;
+                self.draw_camera_preview(202, 42, 112, 110, cfg, show_rf_panel, ui);
             }
             SettingsTab::Osd => {
                 self.ui_draw_panel(6, 42, UI_W - 12, 110, ui.bg, ui.muted, 7);
@@ -7082,7 +7483,7 @@ impl Renderer {
                 } else {
                     "Master HUD"
                 };
-                let items: [(&str, &str); 12] = [
+                let items: [(&str, &str); 13] = [
                     ("OSD", master_hint),
                     ("Crosshair", "Center aim"),
                     ("Flight Mode", "Mode & score"),
@@ -7090,6 +7491,7 @@ impl Renderer {
                     ("Throttle %", "Top-right %"),
                     ("Battery", "Volts & mAh"),
                     ("Temperature", "Core/VTX degC"),
+                    ("VTX Channel", "Band & MHz"),
                     ("Craft/Speed", "Name, KPH, M"),
                     ("Warnings", "Alerts/popups"),
                     ("Bot Names", "Rival B1/B2"),
@@ -7125,10 +7527,11 @@ impl Renderer {
                         4 => self.draw_toggle_pill(116, y, cfg.osd_throttle, ui, is_sel),
                         5 => self.draw_toggle_pill(116, y, cfg.osd_battery, ui, is_sel),
                         6 => self.draw_toggle_pill(116, y, cfg.osd_temp, ui, is_sel),
-                        7 => self.draw_toggle_pill(116, y, cfg.osd_craft_speed, ui, is_sel),
-                        8 => self.draw_toggle_pill(116, y, cfg.osd_warnings, ui, is_sel),
-                        9 => self.draw_toggle_pill(116, y, cfg.osd_bot_names, ui, is_sel),
-                        10 => {
+                        7 => self.draw_toggle_pill(116, y, cfg.osd_vtx_channel, ui, is_sel),
+                        8 => self.draw_toggle_pill(116, y, cfg.osd_craft_speed, ui, is_sel),
+                        9 => self.draw_toggle_pill(116, y, cfg.osd_warnings, ui, is_sel),
+                        10 => self.draw_toggle_pill(116, y, cfg.osd_bot_names, ui, is_sel),
+                        11 => {
                             let s = cfg.stick_overlay.name();
                             let d = if is_sel { format!("<{s}>") } else { s.to_string() };
                             self.ui_draw_text(116, y + 2, &d, vcol, 1, false);
@@ -7504,12 +7907,12 @@ impl Renderer {
             self.ui_draw_text(cx + 7, cy + 117, "[Esc] Cancel Calibration", ui.muted, 1, false);
         } else if let Some(ref aw) = input.aux_wiz {
             self.ui_draw_text(cx + 6, cy + 5, "AUX SWITCH BINDER", ui.ok, 1, false);
-            let step_tag = format!("{}/3", (aw.step + 1).min(3));
+            let step_tag = format!("{}/4", (aw.step + 1).min(4));
             self.ui_draw_text(cx + cw - (step_tag.len() as i32) * 6 - 6, cy + 5, &step_tag, ui.sel_border, 1, false);
 
-            // 3-step segmented progress bar
-            for s_idx in 0..3 {
-                let sx = cx + 7 + (s_idx as i32) * 61;
+            // 4-step segmented progress bar (Arm, Mode, Crash Flip, Optional Respawn)
+            for s_idx in 0..4 {
+                let sx = cx + 7 + (s_idx as i32) * 46;
                 let col = if s_idx < aw.step {
                     ui.ok
                 } else if s_idx == aw.step {
@@ -7517,8 +7920,8 @@ impl Renderer {
                 } else {
                     ui.header_bg
                 };
-                self.ui_fill_rect(sx, cy + 22, 57, 5, col);
-                self.ui_draw_rect(sx, cy + 22, 57, 5, ui.muted);
+                self.ui_fill_rect(sx, cy + 22, 42, 5, col);
+                self.ui_draw_rect(sx, cy + 22, 42, 5, ui.muted);
             }
 
             self.ui_draw_text(cx + 7, cy + 36, aw.step_prompt(), ui.sel_label, 1, false);
@@ -7759,22 +8162,23 @@ impl Renderer {
                     };
                     self.ui_draw_text(cx + 6, cy + 86, thr_txt, ui.title, 1, false);
 
-                    // 3 clean AUX switch status pills
+                    // 4 compact AUX switch status pills (Arm, Mode, Turtle, Optional Respawn)
                     let pills = [
-                        ("ARM", cfg.aux_arm),
-                        ("MOD", cfg.aux_mode),
-                        ("TRT", cfg.aux_turtle),
+                        ("A", cfg.aux_arm),
+                        ("M", cfg.aux_mode),
+                        ("T", cfg.aux_turtle),
+                        ("R", cfg.aux_respawn),
                     ];
                     for (i, (lbl, binding)) in pills.iter().enumerate() {
-                        let px = cx + 6 + (i as i32) * 62;
+                        let px = cx + 6 + (i as i32) * 46;
                         let py = cy + 98;
                         let bound = *binding != AuxBinding::None;
                         let pbg = if bound { blend_rgb565(ui.header_bg, ui.ok, 2) } else { ui.header_bg };
                         let pbd = if bound { ui.ok } else { ui.muted };
-                        self.ui_fill_rect(px, py, 58, 13, pbg);
-                        self.ui_draw_rect(px, py, 58, 13, pbd);
+                        self.ui_fill_rect(px, py, 44, 13, pbg);
+                        self.ui_draw_rect(px, py, 44, 13, pbd);
                         let txt = format!("{}:{}", lbl, binding.short_label());
-                        let trim: String = txt.chars().take(9).collect();
+                        let trim: String = txt.chars().take(6).collect();
                         self.ui_draw_text(px + 3, py + 3, &trim, if bound { ui.title } else { ui.muted }, 1, false);
                     }
 
@@ -8144,8 +8548,8 @@ mod tests {
         }
         assert_eq!(SettingsTab::Flight.row_count(), 6);
         assert_eq!(SettingsTab::Rates.row_count(), 5);
-        assert_eq!(SettingsTab::Camera.row_count(), 4);
-        assert_eq!(SettingsTab::Osd.row_count(), 12);
+        assert_eq!(SettingsTab::Camera.row_count(), 6);
+        assert_eq!(SettingsTab::Osd.row_count(), 13);
         assert_eq!(SettingsTab::System.row_count(), 13);
     }
 
@@ -8320,7 +8724,7 @@ mod tests {
                     r.render_settings_menu(&cfg, SettingsTab::Rates, 0, false, ax, None, false, None, 0.5);
                     r.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, ax, Some("720"), false, None, 0.0);
                 }
-                for row in 0..12 {
+                for row in 0..14 {
                     r.render_drone_tuning_menu(&cfg, row, 0.5);
                 }
                 r.render_pause_menu(&cfg, &quad, 0);
@@ -9003,5 +9407,218 @@ mod tests {
             center_z > 10_000,
             "Wall face at 0.045m must not clip behind NEAR_Z; got center zbuf={center_z}"
         );
+    }
+
+    #[test]
+    fn test_altitude_rf_recovery_bounds_cutout_antennas_and_vtx_channels() {
+        let dive = &TRACKS[2];
+        let bando = &TRACKS[3];
+        let mut cfg = Config::default();
+        let mut q = QuadState::spawn(dive, &cfg);
+        q.on_ground = false;
+        q.rot = Quat::IDENTITY;
+
+        // 1. Flying up high enough improves signal (escapes ground clutter & extends 5.8 GHz link)
+        let low_params = VtxRfParams::from_power(VtxPower::Mw25);
+        q.pos = Vec3::new(82.0, 2.5, 0.0);
+        let n_low_alt = Renderer::compute_analog_interference_full(&q, dive, low_params);
+        q.pos = Vec3::new(82.0, 26.0, 0.0);
+        let n_high_alt = Renderer::compute_analog_interference_full(&q, dive, low_params);
+        assert!(
+            n_low_alt > n_high_alt + 0.10,
+            "climbing high at range must noticeably improve signal: low={n_low_alt:.3}, high={n_high_alt:.3}"
+        );
+
+        // 2. Inside playable map bounds, even worst-case Pit + Linear + Wi-Fi + dwell stays usable (<= 0.76);
+        //    only flying beyond map bounds ramps to complete cutout (> 0.90 -> 1.00)
+        let bounds_r = dive.map_bounds_radius();
+        let worst_in = VtxRfParams {
+            power: VtxPower::Pit,
+            antenna: VtxAntenna::LinearDipole,
+            channel: VtxChannel::R4,
+            channel_sim: true,
+            bot_splatter: 0.35,
+            sim_time: 1.5,
+        };
+        q.pos = Vec3::new(0.0, 1.0, bounds_r - 2.0);
+        let mut r = Renderer::with_size(320, 170);
+        let mut in_bounds_dwell = 0.0_f32;
+        for _ in 0..600 {
+            in_bounds_dwell = r.step_analog_interference_full(&q, dive, 1.0 / 60.0, worst_in);
+        }
+        assert!(
+            in_bounds_dwell <= 0.765,
+            "inside map bounds interference must stay capped/usable (<=0.76), got {in_bounds_dwell:.3}"
+        );
+
+        // Past map bounds (even with 400mW + TBS Triumph Pro + high altitude): complete cutout!
+        let best_gear = VtxRfParams {
+            power: VtxPower::Mw400,
+            antenna: VtxAntenna::TbsTriumphPro,
+            channel: VtxChannel::R1,
+            channel_sim: true,
+            bot_splatter: 0.0,
+            sim_time: 0.0,
+        };
+        q.pos = Vec3::new(bounds_r + 52.0, 24.0, 0.0);
+        let oob_cutout = Renderer::compute_analog_interference_full(&q, dive, best_gear);
+        assert!(
+            oob_cutout >= 0.98,
+            "flying well past out-of-map bounds must cut out completely, got {oob_cutout:.3}"
+        );
+
+        // Filter check: in-bounds usable cap (0.75) preserves scene detail vs out-of-bounds cutout (1.0)
+        let vivid_blue = rgb565(32, 96, 240);
+        let mut r_hdz = Renderer::with_size(320, 170);
+        r_hdz.fb.fill(vivid_blue);
+        r_hdz.apply_hdzero_filter(0.75);
+        let kept_in_bounds = r_hdz.fb.iter().filter(|&&c| c == vivid_blue).count();
+        r_hdz.fb.fill(vivid_blue);
+        r_hdz.apply_hdzero_filter(1.0);
+        let kept_oob = r_hdz.fb.iter().filter(|&&c| c == vivid_blue).count();
+        assert!(
+            kept_in_bounds > 15_000 && kept_oob < 5_000,
+            "HDZero must stay usable inside bounds (kept={kept_in_bounds}) and cut out past bounds (kept={kept_oob})"
+        );
+
+        // 3. VTX Antenna ordering & linear vs CP banking cross-polarization fade
+        q.pos = Vec3::new(0.0, 4.0, 68.0);
+        q.rot = Quat::IDENTITY;
+        let mut prev_ant_noise = 2.0_f32;
+        for &ant in &VtxAntenna::ALL {
+            let p = VtxRfParams { antenna: ant, ..VtxRfParams::from_power(VtxPower::Mw200) };
+            let n = Renderer::compute_analog_interference_full(&q, dive, p);
+            assert!(
+                n < prev_ant_noise,
+                "upgraded antenna {ant:?} ({n:.3}) must outperform previous ({prev_ant_noise:.3})"
+            );
+            prev_ant_noise = n;
+        }
+        // Knife-edge 90 deg roll at 55m open LOS: Linear Dipole fades, RHCP stays crystal-clear
+        q.pos = Vec3::new(55.0, 16.0, 0.0);
+        q.rot = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), std::f32::consts::FRAC_PI_2);
+        let n_lin_bank = Renderer::compute_analog_interference_full(
+            &q,
+            dive,
+            VtxRfParams { antenna: VtxAntenna::LinearDipole, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        let n_cp_bank = Renderer::compute_analog_interference_full(
+            &q,
+            dive,
+            VtxRfParams { antenna: VtxAntenna::TrueRcSingularity, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        assert!(
+            n_lin_bank > n_cp_bank + 0.05 && n_cp_bank < 0.01,
+            "CP antenna must eliminate linear banking fade: linear={n_lin_bank:.3}, cp={n_cp_bank:.3}"
+        );
+
+        // 4. VTX Channel realistic simulation: OFF by default has zero effect; ON differentiates R1/R4/R8
+        q.rot = Quat::IDENTITY;
+        q.pos = Vec3::new(42.0, 3.0, 0.0);
+        let r1_off = Renderer::compute_analog_interference_full(
+            &q,
+            bando,
+            VtxRfParams { channel: VtxChannel::R1, channel_sim: false, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        let r4_off = Renderer::compute_analog_interference_full(
+            &q,
+            bando,
+            VtxRfParams { channel: VtxChannel::R4, channel_sim: false, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        assert!(
+            (r1_off - r4_off).abs() < 1e-6,
+            "with vtx_channel_sim OFF, channels must behave identically: R1={r1_off:.3}, R4={r4_off:.3}"
+        );
+
+        let r1_bando = Renderer::compute_analog_interference_full(
+            &q,
+            bando,
+            VtxRfParams { channel: VtxChannel::R1, channel_sim: true, sim_time: 1.0, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        let r4_bando = Renderer::compute_analog_interference_full(
+            &q,
+            bando,
+            VtxRfParams { channel: VtxChannel::R4, channel_sim: true, sim_time: 1.0, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        let r8_bando = Renderer::compute_analog_interference_full(
+            &q,
+            bando,
+            VtxRfParams { channel: VtxChannel::R8, channel_sim: true, sim_time: 1.0, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        assert!(
+            r4_bando > r1_bando + 0.05 && r4_bando > r8_bando + 0.05,
+            "in Wi-Fi-heavy Bando, R4 ({r4_bando:.3}) must suffer more Wi-Fi interference than R1 ({r1_bando:.3}) and R8 ({r8_bando:.3})"
+        );
+        // Climbing high in Bando clears ground-level 5 GHz Wi-Fi on R4
+        q.pos = Vec3::new(42.0, 26.0, 0.0);
+        let r4_bando_high = Renderer::compute_analog_interference_full(
+            &q,
+            bando,
+            VtxRfParams { channel: VtxChannel::R4, channel_sim: true, sim_time: 1.0, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        assert!(
+            r4_bando > r4_bando_high + 0.04,
+            "climbing high in Bando must clear ground-level Wi-Fi noise: low={r4_bando:.3}, high={r4_bando_high:.3}"
+        );
+
+        // Behind concrete Dive Tower: lower-frequency R1 penetrates better than high-band-edge R8
+        q.pos = Vec3::new(0.0, 4.0, 68.0);
+        let r1_pen = Renderer::compute_analog_interference_full(
+            &q,
+            dive,
+            VtxRfParams { channel: VtxChannel::R1, channel_sim: true, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        let r8_pen = Renderer::compute_analog_interference_full(
+            &q,
+            dive,
+            VtxRfParams { channel: VtxChannel::R8, channel_sim: true, ..VtxRfParams::from_power(VtxPower::Mw200) },
+        );
+        assert!(
+            r1_pen < r8_pen,
+            "R1 (5658 MHz, {r1_pen:.3}) must penetrate concrete better than R8 (5917 MHz, {r8_pen:.3})"
+        );
+
+        // Multi-pilot AI bot splatter: Bot 0 on R4 blasts pilot RX if player shares R4, zero on R1/R8
+        cfg.bot_difficulty = BotDifficulty::Hard;
+        cfg.vtx_channel_sim = true;
+        let mut bots = BotSwarm::spawn(dive, &cfg);
+        bots.bots[0].pos = Vec3::new(2.0, 2.0, 3.0);
+        cfg.vtx_channel = VtxChannel::R4;
+        let sp_r4 = Renderer::compute_bot_channel_splatter(&q, dive, &cfg, Some(&bots));
+        cfg.vtx_channel = VtxChannel::R5;
+        let sp_r5 = Renderer::compute_bot_channel_splatter(&q, dive, &cfg, Some(&bots));
+        cfg.vtx_channel = VtxChannel::R1;
+        let sp_r1 = Renderer::compute_bot_channel_splatter(&q, dive, &cfg, Some(&bots));
+        assert!(
+            sp_r4 > sp_r5 && sp_r5 > 0.0 && sp_r1 == 0.0,
+            "bot channel splatter must peak co-channel R4 ({sp_r4:.3}) > adjacent R5 ({sp_r5:.3}) > clean R1 ({sp_r1:.3})"
+        );
+
+        // 5. OSD VTX Channel toggle updates top-bar pixels on both Analog and HDZero
+        cfg = Config::default();
+        cfg.analog_filter = false;
+        cfg.osd_enabled = true;
+        q = QuadState::spawn(dive, &cfg);
+        q.armed = true;
+        q.on_ground = false;
+        q.pos = Vec3::new(0.0, 4.0, 0.0);
+        for quad_class in [QuadClass::Air75II, QuadClass::Mobula7FreestyleHD] {
+            cfg.set_quad(quad_class);
+            cfg.osd_vtx_channel = true;
+            cfg.vtx_channel = VtxChannel::R1;
+            let mut r_on = Renderer::with_size(320, 170);
+            r_on.render_flight(&q, &cfg, dive, StickInput::default(), 60, 1.0);
+
+            cfg.vtx_channel = VtxChannel::R8;
+            let mut r_r8 = Renderer::with_size(320, 170);
+            r_r8.render_flight(&q, &cfg, dive, StickInput::default(), 60, 1.0);
+
+            cfg.osd_vtx_channel = false;
+            let mut r_off = Renderer::with_size(320, 170);
+            r_off.render_flight(&q, &cfg, dive, StickInput::default(), 60, 1.0);
+
+            assert_ne!(r_on.fb, r_off.fb, "osd_vtx_channel toggle must show/hide channel on {quad_class:?}");
+            assert_ne!(r_on.fb, r_r8.fb, "switching VTX channel R1->R8 must update OSD on {quad_class:?}");
+        }
     }
 }
