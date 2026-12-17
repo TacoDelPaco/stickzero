@@ -2204,14 +2204,17 @@ impl Config {
         self.reset_drone_tuning();
     }
 
-    /// Switch battery pack and adjust total `weight_g` by the real battery mass delta.
+    /// Switch battery pack and adjust total `weight_g` by the real battery mass delta without rounding drift.
     pub fn set_battery_pack(&mut self, new_pack: BatteryPack) {
         let p = self.quad.params();
         let (_, old_g, _) = self.battery_pack.specs(&p);
         let (_, new_g, _) = new_pack.specs(&p);
-        let delta = (new_g - old_g).round() as i32;
+        let ant_g = self.vtx_antenna.weight_delta_g() as f32;
+        let base_old = (p.dry_mass_g + old_g + ant_g).round() as i32;
+        let base_new = (p.dry_mass_g + new_g + ant_g).round() as i32;
+        let user_offset = self.weight_g as i32 - base_old;
         self.battery_pack = new_pack;
-        self.weight_g = (self.weight_g as i32 + delta).clamp(15, 1500) as u16;
+        self.weight_g = (base_new + user_offset).clamp(15, 1500) as u16;
     }
 
     /// Switch VTX antenna and adjust total `weight_g` by the real antenna mass delta.
@@ -3291,5 +3294,26 @@ mod tests {
         assert!(!parsed.osd_vtx_channel);
         assert_eq!(parsed.aux_respawn, AuxBinding::Axis { code: 6, invert: false });
     }
-}
 
+    #[test]
+    fn test_battery_pack_cycle_exact_weights_without_rounding_drift() {
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Air75II);
+        cfg.set_battery_pack(BatteryPack::Stock);
+        assert_eq!(cfg.weight_g, 33);
+        cfg.set_battery_pack(BatteryPack::LavaII480);
+        assert_eq!(cfg.weight_g, 34);
+        cfg.set_battery_pack(BatteryPack::LavaII580);
+        assert_eq!(cfg.weight_g, 35);
+        cfg.set_battery_pack(BatteryPack::LavaII680);
+        assert_eq!(cfg.weight_g, 38);
+
+        // Repeated full cycles across all 5 battery options never drift weight_g
+        for _ in 0..10 {
+            let next = cfg.battery_pack.next();
+            cfg.set_battery_pack(next);
+        }
+        assert_eq!(cfg.battery_pack, BatteryPack::LavaII680);
+        assert_eq!(cfg.weight_g, 38);
+    }
+}

@@ -2206,7 +2206,7 @@ impl InputManager {
         if self.kb_l_up != 0 {
             self.kb_throttle = (self.kb_throttle + 1.1 * dt).min(1.0);
         } else if self.kb_l_down != 0 {
-            self.kb_throttle = (self.kb_throttle - 1.3 * dt).max(0.0);
+            self.kb_throttle = (self.kb_throttle - 1.75 * dt).max(0.0);
         }
     }
 

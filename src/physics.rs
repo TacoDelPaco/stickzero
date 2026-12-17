@@ -13,8 +13,8 @@ use crate::tracks::{
 
 pub const PHYSICS_HZ: f32 = 240.0;
 pub const PHYSICS_DT: f32 = 1.0 / PHYSICS_HZ;
-/// ~1.20g planted FPV gravity feel (compensates for wide FPV FOV so throttle cuts never feel floaty)
-const GRAVITY: f32 = 11.8;
+/// ~1.30g planted FPV gravity feel (matched to 3.6m gate scale & wide FPV FOV)
+const GRAVITY: f32 = 12.7;
 /// Per-second drag applied while brushing tree canopy tops/upper sides (branch snag feel).
 const CANOPY_SNAG_DRAG: f32 = 7.0;
 
@@ -34,6 +34,13 @@ const WHOOP_CLIMB_INFLOW: f32 = 0.026;
 const WHOOP_PITCH_KNEE_MPS: f32 = 5.5;
 const WHOOP_PITCH_SPEED_K: f32 = 0.018;
 const WHOOP_YAW_RESP_SCALE: f32 = 0.72;
+
+// Sideways / banked / knife-edge flight aerodynamic & rotor lift tuning (active only under throttle)
+const SIDE_THR_LIFT_WHOOP: f32 = 0.52;
+const SIDE_THR_LIFT_OPEN: f32 = 0.48;
+const SIDE_AERO_LIFT_WHOOP: f32 = 0.52;
+const SIDE_AERO_LIFT_OPEN: f32 = 0.44;
+const FLARE_RAM_LIFT_K: f32 = 0.060;
 
 /// Normalized RC stick inputs.
 #[derive(Copy, Clone, Debug, Default)]
@@ -527,21 +534,30 @@ impl QuadState {
         }
     }
 
-    /// Betaflight throttle mid + expo curve (flattens sensitivity around `thr_mid`).
+    /// Betaflight throttle mid + expo curve (flattens sensitivity around `thr_mid`)
+    /// with a clean bottom-stop taper so low-stick throttle cuts never spike phantom lift.
     #[inline]
     pub fn apply_throttle_expo(raw: f32, mid_pct: u8, expo_pct: u8) -> f32 {
         let x = clampf(raw, 0.0, 1.0);
-        let e = (expo_pct as f32 / 100.0).clamp(0.0, 0.80);
-        if e < 1e-3 {
-            return x;
+        if x <= 0.008 {
+            return 0.0;
         }
+        let e = (expo_pct as f32 / 100.0).clamp(0.0, 0.80);
         let mid = (mid_pct as f32 / 100.0).clamp(0.20, 0.70);
-        if x < mid {
+        let curved = if e < 1e-3 {
+            x
+        } else if x < mid {
             let u = (x - mid) / mid; // -1..0
             mid + mid * ((1.0 - e) * u + e * u * u * u)
         } else {
             let u = (x - mid) / (1.0 - mid); // 0..1
             mid + (1.0 - mid) * ((1.0 - e) * u + e * u * u * u)
+        };
+        if x < 0.08 {
+            let t = ((x - 0.008) / 0.072).clamp(0.0, 1.0);
+            curved * (0.35 * t + 0.65 * t * t)
+        } else {
+            curved
         }
     }
 
@@ -968,7 +984,9 @@ impl QuadState {
             } else if !self.on_ground && climb < -0.1 && self.pos.y <= r_y + 0.28 && self.vel.y <= 0.25 {
                 0.0
             } else {
-                let up_y_eff = up.y.clamp(0.55, 1.0);
+                let roll_sin_sq_imu = (right.y * right.y) / (right.y * right.y + up.y * up.y + 0.08);
+                let side_thr_k = if is_whoop { SIDE_THR_LIFT_WHOOP } else { SIDE_THR_LIFT_OPEN };
+                let up_y_eff = (up.y + roll_sin_sq_imu * side_thr_k).clamp(0.55, 1.15);
                 let sag_est = if batt_on {
                     (self.cell_voltage / 4.0).clamp(0.72, 1.05)
                 } else {
@@ -999,9 +1017,17 @@ impl QuadState {
             (clampf(input.throttle, 0.0, 1.0) * 100.0).round() as u8
         };
 
-        let alpha = dt / (eff_motor_tau + dt);
+        // DShot Damped Light active regenerative braking spools props down crisply on throttle chop
+        let eff_tau = if target_thr < self.motor_thr {
+            eff_motor_tau * 0.65
+        } else {
+            eff_motor_tau
+        };
+        let alpha = dt / (eff_tau + dt);
         self.motor_thr += (target_thr - self.motor_thr) * alpha;
-        if (!self.armed || (self.turtle_active && !turtle_flipping)) && self.motor_thr < 0.01 {
+        if (target_thr <= 0.005 || !self.armed || (self.turtle_active && !turtle_flipping))
+            && self.motor_thr < 0.012
+        {
             self.motor_thr = 0.0;
         }
 
@@ -1011,7 +1037,13 @@ impl QuadState {
         //      naturally reduces motor thrust & rotational authority as cell voltage sags).
         //    - Thrust Linearization: Disabled / non-linear (`thr_curve = motor_thr.powf(thr_exp)` with
         //      `WHOOP_THR_EXP = 1.22`, `OPEN_THR_EXP = 1.18` on top of Betaflight throttle mid + expo).
-        let active_prop_est = (self.motor_thr * 4.0).clamp(0.0, 1.0);
+        let twr_est = (thrust_g / weight_g).max(1.5);
+        let hover_motor_est = (1.0 / twr_est).powf(1.0 / thr_exp).clamp(0.14, 0.40);
+        let cut_floor = 0.04;
+        let active_span = (hover_motor_est * 0.85 - cut_floor).max(0.08);
+        let raw_prop = ((self.motor_thr - cut_floor) / active_span).clamp(0.0, 1.0);
+        let active_prop = raw_prop * raw_prop * (3.0 - 2.0 * raw_prop);
+        let active_prop_est = active_prop;
         let airflow_cool = if self.on_ground {
             active_prop_est * 2.5
         } else {
@@ -1141,14 +1173,13 @@ impl QuadState {
             1.0
         };
         // Betaflight airmode idle: props only produce static idle lift once the pilot is actually
-        // feeding throttle. At 0% stick the props freewheel in the oncoming airflow (near-zero net
+        // feeding throttle. At 0% stick the props freewheel in the oncoming airflow (zero net
         // lift), so zero-throttle drops & throws fall with the quad's full weight instead of
-        // hanging on ~6% of phantom idle thrust (or being pushed sideways when banked/inverted).
-        let idle_prop = (self.motor_thr * 4.0).clamp(0.0, 1.0);
+        // hanging on phantom idle thrust (or being pushed sideways when banked/inverted).
         let idle_thrust_est = if !self.armed || self.turtle_active {
             0.0
         } else {
-            (params.idle_accel / mass_ratio) * sag_factor * ge * (0.03 + 0.97 * idle_prop * idle_prop)
+            (params.idle_accel / mass_ratio) * sag_factor * ge * active_prop
         };
         let thermal_thrust_mult = 1.0 - 0.18 * ((self.core_temp_c - 88.0) / 22.0).clamp(0.0, 1.0);
         let base_thrust = if !self.armed || self.turtle_active {
@@ -1159,32 +1190,40 @@ impl QuadState {
 
         // Scale axial inflow damping & translational lift with active prop throttle so
         // 0% throttle drops, powerloop coasts, and zero-throttle dives fall freely with no cushion.
-        let active_prop = (self.motor_thr * 4.0).clamp(0.0, 1.0);
+        // Separate true vertical climb work from horizontal oblique crossflow so high-speed banked
+        // sideways flight never triggers vertical-climb pitch-speed thrust collapse and always
+        // receives vertical sink catch support whenever `vel.y < 0`.
         let climb_inflow = if is_whoop { WHOOP_CLIMB_INFLOW } else { 0.028 };
         let pitch_sat = if is_whoop { WHOOP_PITCH_SPEED_K } else { 0.0 };
         let catch_gain = if is_whoop { 0.06 } else { 0.04 };
-        let raw_inflow = if v_up > 0.0 {
-            // Climbing/accelerating through air reduces effective prop angle of attack;
-            // small 31-45mm tinywhoop props stay punchy at low-to-mid inflow speeds and
-            // saturate smoothly above their pitch-speed knee (~5.5 m/s axial inflow).
-            let knee = (v_up - WHOOP_PITCH_KNEE_MPS).max(0.0);
-            1.0 / (1.0 + v_up * climb_inflow + knee * knee * pitch_sat)
+        let v_vert_up = self.vel.y * up.y.max(0.0);
+        let v_horiz_up = (self.vel.x * up.x + self.vel.z * up.z).max(0.0);
+        let roll_sin_sq_pre = (right.y * right.y) / (right.y * right.y + up.y * up.y + 0.08);
+        let horiz_inflow_weight = 1.0 - 0.72 * roll_sin_sq_pre;
+        let eff_climb_v = v_vert_up + horiz_inflow_weight * v_horiz_up;
+        let climb_loss = if eff_climb_v > 0.0 {
+            let knee = (eff_climb_v - WHOOP_PITCH_KNEE_MPS).max(0.0);
+            1.0 / (1.0 + eff_climb_v * climb_inflow + knee * knee * pitch_sat)
         } else {
-            // Active-throttle dive catch / descent cushion (fades in very fast dives)
-            let sink = -v_up;
-            let x = (sink / 5.5).min(1.8);
-            let cushion = 1.0 + catch_gain * (2.0 * x - x * x).max(-0.12);
-            cushion.clamp(0.88, 1.12)
+            1.0
         };
+        let sink_cushion = if self.vel.y < 0.0 && up.y > 0.05 {
+            let sink = -self.vel.y * up.y.clamp(0.35, 1.0);
+            let x = (sink / 5.5).min(1.8);
+            (1.0 + catch_gain * (2.0 * x - x * x).max(-0.10)).clamp(0.90, 1.10)
+        } else {
+            1.0
+        };
+        let raw_inflow = climb_loss * sink_cushion;
         let inflow_factor = 1.0 + active_prop * (raw_inflow - 1.0);
         // Translational lift when flying forward/edgewise under active throttle
         // (boosted during high-edgewise banked flight so sideways throws & trippy spins sustain lift)
-        let bank_factor = 1.0 + 0.65 * (1.0 - up.y.abs()).clamp(0.0, 1.0);
+        let bank_factor = 1.0 + 0.75 * (1.0 - up.y.abs()).clamp(0.0, 1.0);
         let trans_lift = 1.0
             + active_prop
-                * 0.13
+                * 0.14
                 * bank_factor
-                * (edge_sq / (edge_sq + 28.0))
+                * (edge_sq / (edge_sq + 26.0))
                 * (1.0 - 0.25 * self.motor_thr.powi(3));
 
         // Smooth prop wash buildup: vertical descent into own wake + opposing-underside braking washout
@@ -1511,12 +1550,59 @@ impl QuadState {
                     thrust_accel = thrust_accel.sub(self.wall_normal.scale(tn));
                 }
             }
+
+            // Pitch-invariant lateral roll measure: sin²(roll) = r_y² / (r_y² + u_y² + eps),
+            // immune to FPV camera-uptilt forward pitch and zero when inverted (180° roll) or purely pitched.
+            let r_y_now = right_now.y;
+            let u_y_now = up_now.y;
+            let roll_sin_sq = (r_y_now * r_y_now) / (r_y_now * r_y_now + u_y_now * u_y_now + 0.08);
+            let side_upright = ((u_y_now + 0.28) / 0.48).clamp(0.0, 1.0);
+            let horiz_sq = self.vel.x * self.vel.x + self.vel.z * self.vel.z;
+            let horiz_spd = horiz_sq.sqrt();
+
+            // Powered sideways & knife-edge aerodynamic lift (strictly 0 when throttle is cut!):
+            // 1) Banked lateral rotor / duct-lip lift compensation prevents dropping when rolling
+            //    into sideways flight from hover or out of pitched-forward camera-uptilt cruise.
+            // 2) Momentum-driven translational / shroud / airframe crossflow lift carries sideways
+            //    slides, high-bank carves, yawed 90° orbits, and knife-edge passes on horizontal inertia.
+            // 3) Positive-AoA underside flare cushion catches horizontal slides when banking opposite.
+            let side_lift_y = if pinned_on_ground || active_prop <= 1e-4 {
+                0.0
+            } else {
+                let side_thr_k = if is_whoop { SIDE_THR_LIFT_WHOOP } else { SIDE_THR_LIFT_OPEN };
+                let side_aero_k = if is_whoop { SIDE_AERO_LIFT_WHOOP } else { SIDE_AERO_LIFT_OPEN };
+                let thr_support = thrust_mag * active_prop * side_upright * roll_sin_sq * side_thr_k;
+
+                let lat_slip = if horiz_spd > 0.4 {
+                    (self.vel.dot(right_now).abs() / horiz_spd).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let side_exposure = roll_sin_sq.sqrt().max(lat_slip * u_y_now.clamp(0.0, 1.0));
+                let dyn_q = horiz_sq / (horiz_sq + 36.0);
+                let momentum_lift =
+                    GRAVITY * active_prop * side_upright * side_exposure * dyn_q * side_aero_k;
+
+                let oppose_horiz = (-(self.vel.x * up_now.x + self.vel.z * up_now.z)).max(0.0);
+                let flare_lift = if u_y_now > 0.10 {
+                    (oppose_horiz * FLARE_RAM_LIFT_K * active_prop * u_y_now.clamp(0.0, 1.0))
+                        .min(GRAVITY * 0.42)
+                } else {
+                    0.0
+                };
+                thr_support + momentum_lift + flare_lift
+            };
+            thrust_accel.y += side_lift_y;
+
             let v_axial = up_now.scale(self.vel.dot(up_now));
             let v_plane = right_now
                 .scale(self.vel.dot(right_now))
                 .add(fwd_now.scale(self.vel.dot(fwd_now)));
             let plane_speed = v_plane.len();
-            let speed = self.vel.len();
+            // Decouple off-throttle horizontal drag from vertical freefall speed so fast drops
+            // never act as an artificial horizontal airbrake, while keeping full 3D intake drag under power.
+            let horiz_flow_spd =
+                (horiz_sq + (0.22 + 0.78 * active_prop) * self.vel.y * self.vel.y).sqrt();
 
             // Aerodynamic drag:
             // - Passive frame bluff drag on throttle cut (`WHOOP_EDGE_IDLE_K`) stays clean so chopping
@@ -1556,33 +1642,51 @@ impl QuadState {
             } else {
                 0.0
             };
-            let mut plane_drag = v_plane.scale(-(k_edge * speed + duct_lin));
-            // Weighted throw & fall authority for ducted whoops: relieve duct drag during falls,
-            // upward ballistic throws, and banked/sideways lateral throws so flicks, trippy spins,
-            // powerloop tops, and sharp corner chops carry realistic lateral & vertical momentum,
-            // while keeping vertical drag/lift completely smooth during powered sideways flight.
+            let mut plane_drag = v_plane.scale(-(k_edge * horiz_flow_spd + duct_lin));
             if is_whoop {
                 let throw_relief = WHOOP_FALL_DRAG + (1.0 - WHOOP_FALL_DRAG) * active_prop;
                 let bank_throw = ((1.0 - up_now.y.abs()) * 1.45).clamp(0.0, 1.0).max(lat_orbit);
                 let horiz_relief = 1.0 - bank_throw * (1.0 - throw_relief);
                 plane_drag.x *= horiz_relief;
                 plane_drag.z *= horiz_relief;
-                if self.vel.y < 0.0 && plane_drag.y > 0.0 {
-                    let fall_blend = ((-self.vel.y) / 2.5).clamp(0.0, 1.0);
-                    plane_drag.y *= 1.0 - fall_blend * (1.0 - throw_relief);
-                } else if self.vel.y > 0.0 && plane_drag.y < 0.0 {
-                    let climb_blend = (self.vel.y / 2.5).clamp(0.0, 1.0);
-                    plane_drag.y *= 1.0 - climb_blend * (1.0 - throw_relief);
-                }
             }
-            let drag_accel = plane_drag.add(v_axial.scale(-k_axial * speed));
+            let axial_drag = v_axial.scale(-k_axial * horiz_flow_spd);
+
+            // Vertical air drag opposes actual vertical velocity `vel.y` ONLY:
+            // - Eliminates fake nose-down upward glider float when cutting throttle after forward flight.
+            // - Eliminates fake downward anti-wing suction when sliding/rolling sideways (`vel . up < 0`).
+            // - Scales with attitude flat-plate exposure & mass-to-area ratio for authentic terminal dives.
+            let flat_exposure = 0.45 + 0.55 * up_now.y.abs();
+            let climb_flow_boost = if self.vel.y > 0.0 {
+                active_prop * 0.55 * horiz_spd * (self.vel.y / (self.vel.y + 2.0))
+            } else {
+                0.0
+            };
+            let eff_vert_spd = self.vel.y.abs() + climb_flow_boost;
+            let k_vert = drag_coeff
+                * flat_exposure
+                * if is_whoop {
+                    0.88 + 0.82 * active_prop
+                } else {
+                    0.52 + 0.75 * active_prop
+                };
+            let vert_lin = if is_whoop {
+                duct_lin * active_prop * 0.50
+            } else {
+                0.0
+            };
+            let drag_y = -self.vel.y * (k_vert * eff_vert_spd + vert_lin);
+            let drag_accel = Vec3::new(
+                plane_drag.x + axial_drag.x,
+                drag_y,
+                plane_drag.z + axial_drag.z,
+            );
 
             // In-plane rotor H-force & sharp-turn duct lip washout:
             // - Near stationary 1g hover (`plane_speed < 2.4 m/s`), recirculating wake reduces viscous
             //   rotor bite (`hover_bite`) so the quad floats & drifts organically on its air cushion.
-            // - In sharp high-speed turns and coordinated sideways orbital flight (`lat_orbit`),
-            //   horizontal H-force relief allows sideways throws & trippy spins to carry clean momentum
-            //   without abruptly dropping vertical aerodynamic support.
+            // - Vertical component damps only actual vertical velocity `vel.y` through tilted disc area,
+            //   never injecting downward suction into horizontal sideways slides.
             let active_g = ((thrust_mag - idle_thrust_est).max(0.0) / GRAVITY).clamp(0.0, 10.0);
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
             let base_grip = if is_whoop { WHOOP_BASE_GRIP } else { OPEN_BASE_GRIP };
@@ -1595,15 +1699,17 @@ impl QuadState {
             let grip_mass_div = inertia_mult * if is_whoop { disc_loading.powf(0.45) } else { 1.0 };
             let grip_coeff = eff_grip * base_grip * active_g.sqrt() * hover_bite * slip_sat / grip_mass_div;
             let horiz_grip_scale = 1.0 - 0.48 * lat_orbit;
-            let mut grip_accel = v_plane.scale(-grip_coeff);
-            grip_accel.x *= horiz_grip_scale;
-            grip_accel.z *= horiz_grip_scale;
+            let sin_tilt_sq = (1.0 - up_now.y * up_now.y).clamp(0.0, 1.0);
+            let grip_accel = Vec3::new(
+                -v_plane.x * grip_coeff * horiz_grip_scale,
+                -self.vel.y * grip_coeff * sin_tilt_sq * 0.40,
+                -v_plane.z * grip_coeff * horiz_grip_scale,
+            );
 
             // Realistic hover drift: self-induced downwash recirculation, ground-effect air-cushion
             // lateral slip near the floor, and gentle multi-frequency room/field air currents.
             let hover_drift_accel = if !pinned_on_ground && !self.on_ground && self.armed && !self.turtle_active {
                 self.hover_drift_phase += dt * (0.85 + 0.45 * active_prop);
-                let horiz_spd = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
                 let hover_env =
                     (1.0 - (horiz_spd / 4.2).min(1.0)).powi(2) * active_prop * up_now.y.clamp(0.0, 1.0);
                 if hover_env > 1e-3 {
@@ -1632,9 +1738,16 @@ impl QuadState {
                 Vec3::ZERO
             };
 
-            // Heavier battery packs carry extra downward sink weight when cutting throttle
-            let batt_sink_mult = 1.0 + 0.28 * batt_over * (1.0 - active_prop);
-            let gravity_accel = Vec3::new(0.0, -GRAVITY * batt_sink_mult, 0.0);
+            // Off-throttle freefall weight authority:
+            // - Even 65mm/75mm tinywhoops drop decisively with zero float on throttle cut after flying.
+            // - Added battery weight (`batt_over`: Stock -> Lava480 -> Lava580 -> Lava680) and larger
+            //   drone classes (`weight_g`: 27g Whoop65 -> 48g Meteor75 -> 104g 3" -> 530g/630g 5")
+            //   pull downward monotonically harder on throttle cut while preserving hover throttle & TWR.
+            let abs_mass_sink = 0.165 * (weight_g / 27.0).max(1.0).ln();
+            let batt_mass_sink = 0.45 * batt_over;
+            let cut_sink_bonus = (0.17 + abs_mass_sink + batt_mass_sink).min(0.76);
+            let sink_mult = 1.0 + cut_sink_bonus * (1.0 - active_prop);
+            let gravity_accel = Vec3::new(0.0, -GRAVITY * sink_mult, 0.0);
 
             let total_accel = thrust_accel
                 .add(drag_accel)
@@ -3954,6 +4067,222 @@ mod tests {
             "Powered banked sideways flight should sustain altitude, got y={:.2}m vy={:.2}m/s",
             q.pos.y,
             q.vel.y
+        );
+    }
+
+    #[test]
+    fn test_sideways_flight_with_and_without_momentum_and_opposite_flare() {
+        use crate::config::QuadClass;
+        let track = &TRACKS[0];
+
+        // 1. Zero-momentum hover -> full-roll sideways strafe in Angle mode (55 deg cap)
+        //    at normal 40% cruise throttle holds altitude while building clean sideways speed.
+        let mut cfg_ang = Config::default();
+        cfg_ang.flight_mode = FlightMode::Angle;
+        let mut q_hover_roll = QuadState::spawn(track, &cfg_ang);
+        q_hover_roll.armed = true;
+        q_hover_roll.on_ground = false;
+        q_hover_roll.pos = Vec3::new(0.0, 20.0, 0.0);
+        q_hover_roll.motor_thr = 0.36;
+        let strafe_stick = StickInput { throttle: 0.40, yaw: 0.0, pitch: 0.0, roll: 1.0 };
+        for _ in 0..360 {
+            q_hover_roll.step(strafe_stick, &mut cfg_ang, track);
+        }
+        assert!(
+            q_hover_roll.pos.y > 18.5 && q_hover_roll.vel.x > 6.0,
+            "Angle-mode sideways strafe from hover at 40% throttle must not fall out of the sky: y={:.2}m vx={:.2}m/s vy={:.2}m/s",
+            q_hover_roll.pos.y,
+            q_hover_roll.vel.x,
+            q_hover_roll.vel.y
+        );
+
+        // 2. Pitched-forward camera-uptilt cruise (28 deg pitch + 13 m/s forward momentum)
+        //    -> rolling 72 deg sideways at 45% cruise throttle carries altitude on momentum.
+        let mut cfg_acro = Config::default();
+        cfg_acro.flight_mode = FlightMode::Acro;
+        let cam_pitch_plus_roll = Quat::from_axis_angle(Vec3::RIGHT, 28.0_f32.to_radians())
+            .mul(Quat::from_axis_angle(Vec3::FORWARD, -72.0_f32.to_radians()));
+        let mut q_cam_roll = QuadState::spawn(track, &cfg_acro);
+        q_cam_roll.armed = true;
+        q_cam_roll.on_ground = false;
+        q_cam_roll.pos = Vec3::new(0.0, 20.0, 0.0);
+        q_cam_roll.rot = cam_pitch_plus_roll;
+        q_cam_roll.vel = Vec3::new(0.0, 0.0, 13.0);
+        q_cam_roll.motor_thr = 0.43;
+        let cruise_stick = StickInput { throttle: 0.45, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..240 {
+            q_cam_roll.rot = cam_pitch_plus_roll;
+            q_cam_roll.step(cruise_stick, &mut cfg_acro, track);
+        }
+        assert!(
+            q_cam_roll.pos.y > 18.8 && q_cam_roll.vel.y > -2.0,
+            "Rolling 72 deg sideways out of 28-deg pitched forward cruise must carry altitude: y={:.2}m vy={:.2}m/s",
+            q_cam_roll.pos.y,
+            q_cam_roll.vel.y
+        );
+
+        // 3. Opposite-bank sideways slide flare (`vel = (+13, 0, 0)` while banked LEFT 48 deg
+        //    with Stock propwash): must cushion & brake cleanly without downward anti-wing suction!
+        let mut cfg_flare = Config::default();
+        cfg_flare.prop_wash = PropWashLevel::Stock;
+        let left_bank = Quat::from_axis_angle(Vec3::FORWARD, 48.0_f32.to_radians());
+        let mut q_flare = QuadState::spawn(track, &cfg_flare);
+        q_flare.armed = true;
+        q_flare.on_ground = false;
+        q_flare.pos = Vec3::new(0.0, 20.0, 0.0);
+        q_flare.rot = left_bank;
+        q_flare.vel = Vec3::new(13.0, 0.0, 0.0);
+        q_flare.motor_thr = 0.44;
+        let flare_stick = StickInput { throttle: 0.45, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..144 {
+            q_flare.rot = left_bank;
+            q_flare.step(flare_stick, &mut cfg_flare, track);
+        }
+        assert!(
+            q_flare.pos.y >= 19.6 && q_flare.vel.y > -0.8 && q_flare.vel.x < 9.0,
+            "Opposite-bank sideways slide flare must brake +X without dropping out of the sky: y={:.2}m vy={:.2}m/s vx={:.2}m/s",
+            q_flare.pos.y,
+            q_flare.vel.y,
+            q_flare.vel.x
+        );
+
+        // 4. Steep 84-deg knife-edge sideways pass with 14 m/s momentum holds line across 0.75s pass
+        let knife_rot = Quat::from_axis_angle(Vec3::FORWARD, -84.0_f32.to_radians());
+        let mut q_knife = QuadState::spawn(track, &cfg_acro);
+        q_knife.armed = true;
+        q_knife.on_ground = false;
+        q_knife.pos = Vec3::new(0.0, 20.0, 0.0);
+        q_knife.rot = knife_rot;
+        q_knife.vel = Vec3::new(14.0, 0.0, 0.0);
+        q_knife.motor_thr = 0.56;
+        let knife_stick = StickInput { throttle: 0.58, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..180 {
+            q_knife.rot = knife_rot;
+            q_knife.step(knife_stick, &mut cfg_acro, track);
+        }
+        assert!(
+            q_knife.pos.y > 18.8 && q_knife.vel.y > -2.4,
+            "84-deg knife-edge pass with momentum must not abruptly drop: y={:.2}m vy={:.2}m/s",
+            q_knife.pos.y,
+            q_knife.vel.y
+        );
+
+        // 5. 5-inch Freestyle (630g) banked 62 deg sideways at normal 27% 5-inch cruise throttle sustains altitude
+        let mut cfg_5 = Config::default();
+        cfg_5.set_quad(QuadClass::Freestyle5);
+        let bank_62 = Quat::from_axis_angle(Vec3::FORWARD, -62.0_f32.to_radians());
+        let mut q5_side = QuadState::spawn(track, &cfg_5);
+        q5_side.armed = true;
+        q5_side.on_ground = false;
+        q5_side.pos = Vec3::new(0.0, 25.0, 0.0);
+        q5_side.rot = bank_62;
+        q5_side.vel = Vec3::new(16.0, 0.0, 0.0);
+        q5_side.motor_thr = 0.27;
+        let stick_5 = StickInput { throttle: 0.27, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..240 {
+            q5_side.rot = bank_62;
+            q5_side.step(stick_5, &mut cfg_5, track);
+        }
+        assert!(
+            q5_side.pos.y > 23.8 && q5_side.vel.y > -2.0,
+            "5-inch Freestyle sideways flight at 27% cruise throttle must hold altitude: y={:.2}m vy={:.2}m/s",
+            q5_side.pos.y,
+            q5_side.vel.y
+        );
+    }
+
+    #[test]
+    fn test_throttle_cut_after_flying_drops_fast_across_whoops_batteries_and_big_drones() {
+        use crate::config::QuadClass;
+        let track = &TRACKS[0];
+        let zero = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+
+        // Measure 1.0s vertical drop (in meters) and instantaneous initial downward accel when
+        // cutting throttle AFTER cruising forward pitched nose-down 32 deg (normal FPV camera uptilt!).
+        let measure_post_flight_drop = |quad_cls: QuadClass, pack: Option<BatteryPack>, fwd_mps: f32| -> (f32, f32) {
+            let mut cfg = Config::default();
+            cfg.set_quad(quad_cls);
+            if let Some(p) = pack {
+                cfg.set_battery_pack(p);
+            }
+            let mut q = QuadState::spawn(track, &cfg);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 50.0, 0.0);
+            q.rot = Quat::from_axis_angle(Vec3::RIGHT, 32.0_f32.to_radians());
+            q.vel = Vec3::new(0.0, 0.0, fwd_mps);
+            q.motor_thr = 0.0; // Verify zero fake nose-down glider lift immediately on cut
+            q.step(zero, &mut cfg, track);
+            let ay0 = q.vel.y / PHYSICS_DT;
+
+            let mut q_fly = QuadState::spawn(track, &cfg);
+            q_fly.armed = true;
+            q_fly.on_ground = false;
+            q_fly.pos = Vec3::new(0.0, 50.0, 0.0);
+            q_fly.rot = Quat::from_axis_angle(Vec3::RIGHT, 32.0_f32.to_radians());
+            q_fly.vel = Vec3::new(0.0, 0.0, fwd_mps);
+            q_fly.motor_thr = 0.42; // Spooling down from real powered flight!
+            for _ in 0..240 {
+                q_fly.step(zero, &mut cfg, track);
+            }
+            (50.0 - q_fly.pos.y, ay0)
+        };
+
+        let (drop_w65, ay_w65) = measure_post_flight_drop(QuadClass::Whoop65, Some(BatteryPack::Stock), 12.0);
+        let (drop_air_stock, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::Stock), 13.0);
+        let (drop_air_480, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::LavaII480), 13.0);
+        let (drop_air_580, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::LavaII580), 13.0);
+        let (drop_air_680, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::LavaII680), 13.0);
+        let (drop_m75_680, _) = measure_post_flight_drop(QuadClass::Meteor75ProII, Some(BatteryPack::LavaII680), 13.0);
+        let (drop_tp3, _) = measure_post_flight_drop(QuadClass::Toothpick3, None, 18.0);
+        let (drop_r5, ay_r5) = measure_post_flight_drop(QuadClass::Racer5, None, 22.0);
+        let (drop_f5, ay_f5) = measure_post_flight_drop(QuadClass::Freestyle5, None, 22.0);
+
+        // 1. Zero nose-down upward glider float: even 27g Whoop65 accelerates downward >14.5 m/s² immediately
+        assert!(
+            ay_w65 < -14.5 && drop_w65 > 6.5,
+            "Even 27g 65mm Whoop must drop fast without float on throttle cut after flying: ay0={ay_w65:.2} m/s², drop_1s={drop_w65:.2}m"
+        );
+
+        // 2. Added battery weight strictly increases post-flight throttle-cut drop speed
+        assert!(
+            drop_air_stock < drop_air_480
+                && drop_air_480 < drop_air_580
+                && drop_air_580 < drop_air_680,
+            "Heavier batteries on Air75 II must fall faster on throttle cut: Stock={drop_air_stock:.2}m < 480={drop_air_480:.2}m < 580={drop_air_580:.2}m < 680={drop_air_680:.2}m"
+        );
+
+        // 3. Bigger / heavier drones fall substantially faster on throttle cut
+        assert!(
+            drop_w65 < drop_air_stock
+                && drop_air_680 < drop_m75_680
+                && drop_m75_680 < drop_tp3
+                && drop_tp3 < drop_r5
+                && drop_r5 < drop_f5
+                && drop_f5 > 9.8
+                && ay_r5 < -20.8
+                && ay_f5 < -21.2,
+            "Bigger drones must fall progressively faster on throttle cut: w65={drop_w65:.2}m < air={drop_air_stock:.2}m < m75_680={drop_m75_680:.2}m < tp3={drop_tp3:.2}m < r5={drop_r5:.2}m < f5={drop_f5:.2}m (ay_f5={ay_f5:.2})"
+        );
+
+        // 4. Physical gimbal resting near bottom stop (4% stick) on a high-TWR 5-inch Racer still drops hard
+        let mut cfg_r5 = Config::default();
+        cfg_r5.set_quad(QuadClass::Racer5);
+        let mut qr5 = QuadState::spawn(track, &cfg_r5);
+        qr5.armed = true;
+        qr5.on_ground = false;
+        qr5.pos = Vec3::new(0.0, 50.0, 0.0);
+        qr5.rot = Quat::from_axis_angle(Vec3::RIGHT, 30.0_f32.to_radians());
+        qr5.vel = Vec3::new(0.0, 0.0, 22.0);
+        qr5.motor_thr = 0.30;
+        let near_zero = StickInput { throttle: 0.04, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..240 {
+            qr5.step(near_zero, &mut cfg_r5, track);
+        }
+        assert!(
+            50.0 - qr5.pos.y > 8.8,
+            "5-inch Racer at 4% bottom-gimbal cut must still drop fast (>8.8m in 1s), got {:.2}m",
+            50.0 - qr5.pos.y
         );
     }
 }
