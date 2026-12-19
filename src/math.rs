@@ -128,12 +128,6 @@ impl Quat {
         v.add(t.scale(self.w)).add(qv.cross(t))
     }
 
-    /// Rotate a vector from world space into body space.
-    #[inline(always)]
-    pub fn inv_rotate(self, v: Vec3) -> Vec3 {
-        self.conjugate().rotate(v)
-    }
-
     /// Integrate body-frame angular velocity omega (rad/s) over dt.
     #[inline(always)]
     pub fn integrate_body_omega(self, omega: Vec3, dt: f32) -> Self {

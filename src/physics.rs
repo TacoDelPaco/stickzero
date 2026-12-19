@@ -226,12 +226,6 @@ impl QuadState {
         self.core_temp_c.round().clamp(20.0, 125.0) as u8
     }
 
-    /// Read-only rounded battery pack temperature in °C.
-    #[inline]
-    pub fn battery_temp_c(&self) -> u8 {
-        self.batt_temp_c.round().clamp(15.0, 110.0) as u8
-    }
-
     /// Read-only thermal overheat flag.
     #[inline]
     pub fn is_overheated(&self) -> bool {
@@ -249,6 +243,7 @@ impl QuadState {
 
     /// Returns true if the quad is upside down, tilted over, crashed, or in turtle mode.
     /// Used to suppress the post-flight / disarm stats card during crash recovery.
+    #[cfg(test)]
     #[inline]
     pub fn is_upside_down_or_crashed(&self) -> bool {
         self.inverted
@@ -751,68 +746,6 @@ impl QuadState {
                 self.pos = self.pos.add(n.scale(pz));
                 n
             };
-            self.resolve_object_contact(
-                normal,
-                r_y,
-                weight_g,
-                flying_away,
-                was_wall_sliding,
-                substep_wall_norm,
-                substep_wall_hits,
-                had_object_hit,
-                max_impact_speed,
-            );
-        }
-    }
-
-    /// Collide oblate quad envelope against a 3D line segment (race flags).
-    #[allow(clippy::too_many_arguments)]
-    fn collide_segment(
-        &mut self,
-        a: Vec3,
-        b: Vec3,
-        tube_radius: f32,
-        r_xy: f32,
-        r_y: f32,
-        weight_g: f32,
-        flying_away: bool,
-        was_wall_sliding: bool,
-        substep_wall_norm: &mut Vec3,
-        substep_wall_hits: &mut u32,
-        had_object_hit: &mut bool,
-        max_impact_speed: &mut f32,
-    ) {
-        let ab = b.sub(a);
-        let len_sq = ab.len_sq();
-        if len_sq < 1e-6 {
-            return;
-        }
-        let t = clampf(self.pos.sub(a).dot(ab) / len_sq, 0.0, 1.0);
-        let closest = a.add(ab.scale(t));
-        let diff = self.pos.sub(closest);
-        let min_xy = r_xy + tube_radius;
-        let min_y = r_y + tube_radius;
-        let nx = diff.x / min_xy;
-        let ny = diff.y / min_y;
-        let nz = diff.z / min_xy;
-        let norm_sq = nx * nx + ny * ny + nz * nz;
-        if norm_sq < 1.0 {
-            let norm_len = norm_sq.sqrt();
-            let normal = if norm_len > 1e-4 {
-                Vec3::new(nx / min_xy, ny / min_y, nz / min_xy).normalized()
-            } else {
-                Vec3::UP
-            };
-            if norm_len > 1e-4 {
-                let scale = 1.0 / norm_len;
-                self.pos = Vec3::new(
-                    closest.x + diff.x * scale,
-                    closest.y + diff.y * scale,
-                    closest.z + diff.z * scale,
-                );
-            } else {
-                self.pos.y = closest.y + min_y;
-            }
             self.resolve_object_contact(
                 normal,
                 r_y,
@@ -2109,23 +2042,6 @@ impl QuadState {
                         GATE_DIVE_HW,
                         GATE_DIVE_HW,
                         inner_hw,
-                        r_xy,
-                        r_y,
-                        weight_g,
-                        flying_away,
-                        was_wall_sliding,
-                        &mut substep_wall_norm,
-                        &mut substep_wall_hits,
-                        &mut had_object_hit,
-                        &mut max_impact_speed,
-                    );
-                }
-                GateKind::Flag => {
-                    let top = Vec3::new(g.pos.x, g.height, g.pos.z);
-                    self.collide_segment(
-                        g.pos,
-                        top,
-                        0.14,
                         r_xy,
                         r_y,
                         weight_g,

@@ -18,8 +18,6 @@ pub enum GateKind {
     Box,
     /// Horizontal dive gate (fly down through it).
     Dive,
-    /// Tall race flag (pass to either side within radius).
-    Flag,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -53,22 +51,12 @@ impl Gate {
         }
     }
 
-    pub const fn flag(x: f32, z: f32, height: f32) -> Self {
-        Self {
-            pos: Vec3::new(x, 0.0, z),
-            yaw: 0.0,
-            width: 1.2,
-            height,
-            kind: GateKind::Flag,
-        }
-    }
-
     /// Forward normal of the gate plane.
     #[inline]
     pub fn forward(&self) -> Vec3 {
         match self.kind {
             GateKind::Dive => Vec3::new(0.0, -1.0, 0.0),
-            _ => Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos()),
+            GateKind::Box => Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos()),
         }
     }
 
@@ -95,7 +83,6 @@ impl Gate {
         match self.kind {
             GateKind::Dive => self.pos,
             GateKind::Box => Vec3::new(self.pos.x, self.pos.y + self.height * 0.5, self.pos.z),
-            GateKind::Flag => Vec3::new(self.pos.x, self.height * 0.5, self.pos.z),
         }
     }
 
@@ -138,12 +125,6 @@ impl Gate {
                 } else {
                     false
                 }
-            }
-            GateKind::Flag => {
-                let dx = curr.x - self.pos.x;
-                let dz = curr.z - self.pos.z;
-                let dist_sq = dx * dx + dz * dz;
-                dist_sq < 6.5 * 6.5 && curr.y <= self.height + 3.0
             }
         }
     }

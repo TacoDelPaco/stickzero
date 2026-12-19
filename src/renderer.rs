@@ -359,8 +359,6 @@ struct ThemePalette {
     horizon_line: Option<u16>,
     grid_line: u16,
     active_gate: u16,
-    active_gate_hi: u16,
-    idle_gate: u16,
     wireframe: bool,
 }
 
@@ -374,8 +372,6 @@ fn palette(theme: VisualTheme) -> ThemePalette {
             horizon_line: None,
             grid_line: rgb565(118, 200, 108),
             active_gate: rgb565(255, 110, 20),
-            active_gate_hi: rgb565(255, 224, 65),
-            idle_gate: rgb565(180, 192, 208),
             wireframe: false,
         },
         VisualTheme::Evening => ThemePalette {
@@ -386,8 +382,6 @@ fn palette(theme: VisualTheme) -> ThemePalette {
             horizon_line: Some(rgb565(245, 155, 88)),
             grid_line: rgb565(140, 150, 96),
             active_gate: rgb565(255, 210, 40),
-            active_gate_hi: rgb565(255, 255, 185),
-            idle_gate: rgb565(160, 145, 168),
             wireframe: false,
         },
         VisualTheme::Night => ThemePalette {
@@ -398,8 +392,6 @@ fn palette(theme: VisualTheme) -> ThemePalette {
             horizon_line: Some(rgb565(80, 128, 225)),
             grid_line: rgb565(52, 168, 140),
             active_gate: rgb565(0, 255, 180),
-            active_gate_hi: rgb565(170, 255, 245),
-            idle_gate: rgb565(90, 125, 225),
             wireframe: false,
         },
         // Redesigned Vector Wireframe:
@@ -412,8 +404,6 @@ fn palette(theme: VisualTheme) -> ThemePalette {
             horizon_line: Some(rgb565(95, 255, 185)),
             grid_line: rgb565(48, 215, 105),
             active_gate: rgb565(255, 115, 20),
-            active_gate_hi: rgb565(255, 242, 75),
-            idle_gate: rgb565(235, 165, 45),
             wireframe: true,
         },
     }
@@ -435,10 +425,6 @@ struct CelPalette {
     cloud_lit: u16,
     cloud_shade: u16,
     cloud_ink: u16,
-    active_gate: u16,
-    active_gate_hi: u16,
-    idle_gate: u16,
-    idle_gate_hi: u16,
 }
 
 fn cel_palette(theme: VisualTheme) -> CelPalette {
@@ -464,10 +450,6 @@ fn cel_palette(theme: VisualTheme) -> CelPalette {
             cloud_lit: rgb565(252, 252, 246),
             cloud_shade: rgb565(172, 204, 232),
             cloud_ink: rgb565(34, 52, 82),
-            active_gate: rgb565(255, 112, 16),
-            active_gate_hi: rgb565(255, 232, 54),
-            idle_gate: rgb565(224, 234, 246),
-            idle_gate_hi: rgb565(126, 206, 248),
         },
         VisualTheme::Evening => CelPalette {
             sun_dir: Vec3::new(0.40, 0.34, 0.85),
@@ -490,10 +472,6 @@ fn cel_palette(theme: VisualTheme) -> CelPalette {
             cloud_lit: rgb565(255, 206, 128),
             cloud_shade: rgb565(162, 82, 108),
             cloud_ink: rgb565(42, 24, 52),
-            active_gate: rgb565(255, 204, 24),
-            active_gate_hi: rgb565(255, 250, 178),
-            idle_gate: rgb565(198, 174, 208),
-            idle_gate_hi: rgb565(244, 184, 152),
         },
         VisualTheme::Night => CelPalette {
             sun_dir: Vec3::new(-0.44, 0.58, 0.68),
@@ -516,10 +494,6 @@ fn cel_palette(theme: VisualTheme) -> CelPalette {
             cloud_lit: rgb565(74, 106, 166),
             cloud_shade: rgb565(30, 46, 90),
             cloud_ink: rgb565(10, 16, 36),
-            active_gate: rgb565(0, 255, 176),
-            active_gate_hi: rgb565(184, 255, 246),
-            idle_gate: rgb565(106, 150, 242),
-            idle_gate_hi: rgb565(168, 208, 255),
         },
     }
 }
@@ -1599,31 +1573,6 @@ impl Renderer {
         let sb = self.project_sv(cb);
         if let Some((x0, y0, _, x1, y1, _)) = self.clip_line_2d_z(sa.x, sa.y, sa.iz, sb.x, sb.y, sb.iz) {
             self.draw_line(x0, y0, x1, y1, color);
-        }
-    }
-
-    /// Draw a Z-buffered 3D line (optional 2px thickness for flags/stilts).
-    fn draw_3d_line_z(&mut self, a: Vec3, b: Vec3, cam_pos: Vec3, cam_inv: Quat, color: u16, thick: bool) {
-        let mut ca = Self::world_to_cam(a, cam_pos, cam_inv);
-        let mut cb = Self::world_to_cam(b, cam_pos, cam_inv);
-        if ca.z < NEAR_Z && cb.z < NEAR_Z {
-            return;
-        }
-        if ca.z < NEAR_Z {
-            let t = (NEAR_Z - ca.z) / (cb.z - ca.z);
-            ca = ca.add(cb.sub(ca).scale(t));
-        } else if cb.z < NEAR_Z {
-            let t = (NEAR_Z - cb.z) / (ca.z - cb.z);
-            cb = cb.add(ca.sub(cb).scale(t));
-        }
-        let sa = self.project_sv(ca);
-        let sb = self.project_sv(cb);
-        if let Some((x0, y0, iz0, x1, y1, iz1)) = self.clip_line_2d_z(sa.x, sa.y, sa.iz, sb.x, sb.y, sb.iz) {
-            self.draw_line_z(x0, y0, iz0, x1, y1, iz1, color, true);
-            if thick {
-                self.draw_line_z(x0 + 1, y0, iz0, x1 + 1, y1, iz1, color, false);
-                self.draw_line_z(x0, y0 + 1, iz0, x1, y1 + 1, iz1, color, false);
-            }
         }
     }
 
@@ -3222,12 +3171,6 @@ impl Renderer {
                         main_side,
                         beam_edge,
                     );
-                }
-                GateKind::Flag => {
-                    let top = Vec3::new(g.pos.x, g.height, g.pos.z);
-                    let tip = Vec3::new(g.pos.x + 1.2, g.height - 0.8, g.pos.z);
-                    self.draw_3d_line_z(g.pos, top, cam_pos, cam_inv, hi_col, true);
-                    self.draw_3d_line_z(top, tip, cam_pos, cam_inv, main_col, true);
                 }
             }
         }

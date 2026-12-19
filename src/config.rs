@@ -1243,33 +1243,11 @@ impl HdmiOutputMode {
         }
     }
 
-    pub const fn short_name(self) -> &'static str {
-        match self {
-            Self::Fhd1080p => "1080p",
-            Self::Hd720p => "720p",
-        }
-    }
-
-    pub const fn target_dimensions(self) -> (u16, u16) {
-        match self {
-            Self::Fhd1080p => (1920, 1080),
-            Self::Hd720p => (1280, 720),
-        }
-    }
-
     pub const fn toggle(self) -> Self {
         match self {
             Self::Fhd1080p => Self::Hd720p,
             Self::Hd720p => Self::Fhd1080p,
         }
-    }
-
-    pub const fn next(self) -> Self {
-        self.toggle()
-    }
-
-    pub const fn prev(self) -> Self {
-        self.toggle()
     }
 
     pub const fn serialize(self) -> &'static str {
@@ -1299,6 +1277,7 @@ pub enum VtxPower {
 }
 
 impl VtxPower {
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [
         Self::Pit,
         Self::Mw25,
@@ -1307,16 +1286,6 @@ impl VtxPower {
         Self::Mw400,
     ];
 
-    pub const fn mw(self) -> u16 {
-        match self {
-            Self::Pit => 0,
-            Self::Mw25 => 25,
-            Self::Mw100 => 100,
-            Self::Mw200 => 200,
-            Self::Mw400 => 400,
-        }
-    }
-
     pub const fn name(self) -> &'static str {
         match self {
             Self::Pit => "Pit (0mW)",
@@ -1324,16 +1293,6 @@ impl VtxPower {
             Self::Mw100 => "100 mW",
             Self::Mw200 => "200 mW",
             Self::Mw400 => "400 mW",
-        }
-    }
-
-    pub const fn short_name(self) -> &'static str {
-        match self {
-            Self::Pit => "PIT",
-            Self::Mw25 => "25mW",
-            Self::Mw100 => "100mW",
-            Self::Mw200 => "200mW",
-            Self::Mw400 => "400mW",
         }
     }
 
@@ -1801,6 +1760,7 @@ pub enum CameraProfile {
 }
 
 impl CameraProfile {
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [
         Self::Auto,
         Self::C03,
