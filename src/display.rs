@@ -13,8 +13,9 @@
 use crate::config::{DisplayOutput, HdmiLcdBacklight, HdmiOutputMode, HdmiResolution};
 use crate::drm::DrmDisplay;
 use crate::linux_sys::{
-    close, ioctl, mmap, munmap, open, FbFixScreenInfo, FbVarScreenInfo, FBIOGET_FSCREENINFO,
-    FBIOGET_VSCREENINFO, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE,
+    close, ioctl, mmap, munmap, open, FbFixScreenInfo, FbVarScreenInfo, FBIOBLANK,
+    FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPUT_VSCREENINFO, FB_ACTIVATE_FORCE,
+    FB_ACTIVATE_NOW, FB_BLANK_UNBLANK, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE,
 };
 use crate::wayland::WaylandDisplay;
 use std::ffi::CString;
@@ -516,10 +517,29 @@ pub struct FbDisplay {
 
 impl FbDisplay {
     pub fn open(path: &str) -> Result<Self, String> {
+        Self::open_inner(path, false)
+    }
+
+    /// Open an HDMI framebuffer (`vc4drmfb` / `simpledrm` / `BCM2708 FB`) and explicitly
+    /// unblank + force-activate the CRTC so HDMI outputs a live signal even when the
+    /// kernel booted with `fbcon=map:off` (stock CardputerZero OS).
+    pub fn open_hdmi(path: &str) -> Result<Self, String> {
+        Self::open_inner(path, true)
+    }
+
+    fn open_inner(path: &str, activate_hdmi: bool) -> Result<Self, String> {
         let cpath = CString::new(path).map_err(|_| "invalid fb path".to_string())?;
         let fd = unsafe { open(cpath.as_ptr(), O_RDWR) };
         if fd < 0 {
-            return Err(format!("failed to open framebuffer {path}"));
+            return Err(format!(
+                "failed to open framebuffer {path}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        if activate_hdmi {
+            // Wake HDMI output if fbcon blanked it or never bound (`fbcon=map:off`).
+            unsafe { ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK) };
         }
 
         let mut vinfo = FbVarScreenInfo::default();
@@ -529,6 +549,15 @@ impl FbDisplay {
         if r1 < 0 || r2 < 0 {
             unsafe { close(fd) };
             return Err(format!("fbdev ioctl failed on {path}"));
+        }
+
+        if activate_hdmi {
+            let mut forced = vinfo;
+            forced.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+            if unsafe { ioctl(fd, FBIOPUT_VSCREENINFO, &mut forced) } == 0 {
+                let _ = unsafe { ioctl(fd, FBIOGET_VSCREENINFO, &mut vinfo) };
+                let _ = unsafe { ioctl(fd, FBIOGET_FSCREENINFO, &mut finfo) };
+            }
         }
 
         let len = finfo.smem_len as usize;
@@ -770,6 +799,7 @@ pub struct DisplayManager {
     last_lcd_backlight_mode: HdmiLcdBacklight,
     last_hotplug_check: Instant,
     last_hdmi_connected: bool,
+    last_hdmi_error: Option<String>,
 }
 
 impl DisplayManager {
@@ -795,6 +825,7 @@ impl DisplayManager {
                     last_lcd_backlight_mode: lcd_backlight_mode,
                     last_hotplug_check: Instant::now(),
                     last_hdmi_connected: false,
+                    last_hdmi_error: None,
                 });
             }
         }
@@ -803,9 +834,23 @@ impl DisplayManager {
         let lcd = lcd_path.as_deref().and_then(|p| FbDisplay::open(p).ok());
         let lcd_canonical = lcd_path.as_deref().map(canonicalize_path);
 
-        let connected = is_hdmi_connected(lcd_canonical.as_deref());
+        let forced_backend = has_forced_hdmi_backend();
+        let connected =
+            forced_backend || is_hdmi_connected_ex(lcd_canonical.as_deref(), output_mode != DisplayOutput::LcdOnly);
+        let mut last_hdmi_error: Option<String> = None;
         let hdmi = if output_mode != DisplayOutput::LcdOnly && connected {
-            open_hdmi_backend(lcd_canonical.as_deref(), hdmi_output_mode).ok()
+            match open_hdmi_backend(lcd_canonical.as_deref(), hdmi_output_mode) {
+                Ok(h) => {
+                    let (w, height) = h.dimensions();
+                    eprintln!("[stickzero/hdmi] active: {w}x{height} {}", h.backend_tag());
+                    Some(h)
+                }
+                Err(e) => {
+                    eprintln!("[stickzero/hdmi] open failed: {e}");
+                    last_hdmi_error = Some(e);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -824,6 +869,7 @@ impl DisplayManager {
                     last_lcd_backlight_mode: lcd_backlight_mode,
                     last_hotplug_check: Instant::now(),
                     last_hdmi_connected: false,
+                    last_hdmi_error,
                 });
             }
             return Err("no LCD framebuffer or HDMI display found".to_string());
@@ -849,6 +895,7 @@ impl DisplayManager {
             last_lcd_backlight_mode: lcd_backlight_mode,
             last_hotplug_check: Instant::now(),
             last_hdmi_connected: connected,
+            last_hdmi_error,
         })
     }
 
@@ -940,7 +987,9 @@ impl DisplayManager {
             return was_active != self.hdmi.is_some();
         }
 
-        let connected = is_hdmi_connected(self.lcd_canonical.as_deref());
+        let probe_drm = force || (output_mode == DisplayOutput::HdmiOnly && self.hdmi.is_none());
+        let connected = has_forced_hdmi_backend()
+            || is_hdmi_connected_ex(self.lcd_canonical.as_deref(), probe_drm);
         self.last_hdmi_connected = connected;
 
         if !connected {
@@ -948,6 +997,7 @@ impl DisplayManager {
                 self.hdmi = None;
                 self.lcd_showing_hdmi_notice = false;
             }
+            self.last_hdmi_error = None;
             self.sync_backlight(lcd_backlight_mode);
             return was_active != self.hdmi.is_some();
         }
@@ -961,9 +1011,20 @@ impl DisplayManager {
         }
 
         if self.hdmi.is_none() {
-            if let Ok(h) = open_hdmi_backend(self.lcd_canonical.as_deref(), hdmi_output_mode) {
-                self.hdmi = Some(h);
-                self.lcd_showing_hdmi_notice = false;
+            match open_hdmi_backend(self.lcd_canonical.as_deref(), hdmi_output_mode) {
+                Ok(h) => {
+                    let (w, height) = h.dimensions();
+                    eprintln!("[stickzero/hdmi] active: {w}x{height} {}", h.backend_tag());
+                    self.hdmi = Some(h);
+                    self.last_hdmi_error = None;
+                    self.lcd_showing_hdmi_notice = false;
+                }
+                Err(e) => {
+                    if self.last_hdmi_error.as_deref() != Some(e.as_str()) {
+                        eprintln!("[stickzero/hdmi] open failed: {e}");
+                        self.last_hdmi_error = Some(e);
+                    }
+                }
             }
         }
 
@@ -1039,6 +1100,13 @@ fn canonicalize_path(p: &str) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))
 }
 
+fn has_forced_hdmi_backend() -> bool {
+    std::env::var("STICKZERO_HDMI_BACKEND")
+        .ok()
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
 fn open_hdmi_backend(
     lcd_canonical: Option<&Path>,
     hdmi_output_mode: HdmiOutputMode,
@@ -1050,36 +1118,48 @@ fn open_hdmi_backend(
             "fb" | "fbdev" => {
                 let path = detect_hdmi_fb(lcd_canonical)
                     .ok_or_else(|| "no HDMI framebuffer found".to_string())?;
-                return FbDisplay::open(&path).map(HdmiOutput::Fb);
+                return FbDisplay::open_hdmi(&path).map(HdmiOutput::Fb);
             }
             _ => {}
         }
     }
 
     // 1. Wayland (`labwc-pi` on stock CardputerZero OS owns /dev/dri/card0 when running)
-    match WaylandDisplay::open_hdmi() {
+    let mut wl_noop = false;
+    let wl_err = match WaylandDisplay::open_hdmi() {
         Ok(wl) => return Ok(HdmiOutput::Wayland(wl)),
-        Err(ref e) if e.contains("NOOP") => {
-            // Live Wayland compositor is running on /dev/dri/card0 and still bringing up HDMI-A-1;
-            // retry on next hotplug tick instead of writing invisibly into vc4drmfb.
-            return Err(e.clone());
+        Err(e) => {
+            if e.contains("NOOP") {
+                wl_noop = true;
+            }
+            e
         }
-        Err(_) => {}
-    }
+    };
 
-    // 2. Direct DRM/KMS (headless / Pi OS Lite / `lightdm` disabled / hotplugged after boot)
-    if let Ok(drm) = DrmDisplay::open_hdmi(hdmi_output_mode) {
-        return Ok(HdmiOutput::Drm(drm));
-    }
+    // 2. Direct DRM/KMS (headless / Pi OS Lite / `lightdm` disabled / hotplugged after boot).
+    // Even if Wayland reported NOOP, still try DRM in case the compositor is headless and does
+    // not hold DRM master on the HDMI card; if it does hold master, SETCRTC fails cleanly.
+    let drm_err = match DrmDisplay::open_hdmi(hdmi_output_mode) {
+        Ok(drm) => return Ok(HdmiOutput::Drm(drm)),
+        Err(e) => e,
+    };
 
-    // 3. HDMI fbdev (`vc4drmfb`, `BCM2708 FB`, `simpledrm`)
-    if let Some(fb_path) = detect_hdmi_fb(lcd_canonical) {
-        if let Ok(fb) = FbDisplay::open(&fb_path) {
-            return Ok(HdmiOutput::Fb(fb));
+    // 3. HDMI fbdev (`vc4drmfb`, `BCM2708 FB`, `simpledrm`).
+    // Skip fbdev if a live Wayland compositor owns DRM master (NOOP + Permission denied),
+    // otherwise writing to vc4drmfb would succeed invisibly and prevent retrying Wayland/DRM.
+    let drm_master_busy = drm_err.contains("Permission denied") || drm_err.contains("Operation not permitted");
+    if !(wl_noop && drm_master_busy) {
+        if let Some(fb_path) = detect_hdmi_fb(lcd_canonical) {
+            match FbDisplay::open_hdmi(&fb_path) {
+                Ok(fb) => return Ok(HdmiOutput::Fb(fb)),
+                Err(fb_err) => {
+                    return Err(format!("wl=({wl_err}); drm=({drm_err}); fb=({fb_err})"));
+                }
+            }
         }
     }
 
-    Err("no usable HDMI backend available".to_string())
+    Err(format!("wl=({wl_err}); drm=({drm_err})"))
 }
 
 /// Detect CardputerZero's built-in 320x170 ST7789v3 LCD framebuffer path.
@@ -1166,9 +1246,14 @@ fn detect_hdmi_fb(lcd_canonical: Option<&Path>) -> Option<String> {
 
 /// Check physical HDMI connection state via `/sys/class/drm/card*-HDMI-*/status`.
 ///
-/// Falls back to checking for a distinct non-LCD HDMI framebuffer only if no DRM HDMI
-/// connector sysfs entries exist (e.g., legacy non-KMS firmware fbdev).
+/// Treats `"connected"` and `"unknown"` (common on passive adapters / goggles before EDID probe)
+/// as potentially connected. Falls back to checking for a distinct non-LCD HDMI framebuffer only
+/// if no DRM HDMI connector sysfs entries exist.
 pub fn is_hdmi_connected(lcd_canonical: Option<&Path>) -> bool {
+    is_hdmi_connected_ex(lcd_canonical, false)
+}
+
+fn is_hdmi_connected_ex(lcd_canonical: Option<&Path>, probe_drm_if_disconnected: bool) -> bool {
     let mut saw_drm_hdmi_connector = false;
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
         for entry in entries.flatten() {
@@ -1178,7 +1263,8 @@ pub fn is_hdmi_connected(lcd_canonical: Option<&Path>) -> bool {
                 saw_drm_hdmi_connector = true;
                 let status_path = entry.path().join("status");
                 if let Ok(status) = fs::read_to_string(status_path) {
-                    if status.trim().eq_ignore_ascii_case("connected") {
+                    let s = status.trim();
+                    if s.eq_ignore_ascii_case("connected") || s.eq_ignore_ascii_case("unknown") {
                         return true;
                     }
                 }
@@ -1186,9 +1272,69 @@ pub fn is_hdmi_connected(lcd_canonical: Option<&Path>) -> bool {
         }
     }
     if saw_drm_hdmi_connector {
+        if probe_drm_if_disconnected && DrmDisplay::probe_hdmi_connected() {
+            return true;
+        }
         return false;
     }
     detect_hdmi_fb(lcd_canonical).is_some()
+}
+
+/// Print a comprehensive HDMI / display diagnostic report for troubleshooting on hardware
+/// (`stickzero --hdmi-diag`).
+pub fn run_hdmi_diagnostics() {
+    println!("=== StickZero HDMI Diagnostics ===");
+    let lcd = detect_lcd_fb();
+    let lcd_canon = lcd.as_deref().map(canonicalize_path);
+    println!("LCD fbdev: {:?}", lcd);
+    println!("HDMI fbdev: {:?}", detect_hdmi_fb(lcd_canon.as_deref()));
+    if let Ok(proc_fb) = fs::read_to_string("/proc/fb") {
+        println!("/proc/fb:\n{}", proc_fb.trim_end());
+    }
+    println!("/sys/class/drm HDMI connectors:");
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains("-HDMI-") {
+                let status = fs::read_to_string(entry.path().join("status"))
+                    .unwrap_or_else(|_| "?".into());
+                let enabled = fs::read_to_string(entry.path().join("enabled"))
+                    .unwrap_or_else(|_| "?".into());
+                let dpms = fs::read_to_string(entry.path().join("dpms"))
+                    .unwrap_or_else(|_| "?".into());
+                let modes = fs::read_to_string(entry.path().join("modes"))
+                    .unwrap_or_default();
+                let mode_count = modes.lines().filter(|l| !l.trim().is_empty()).count();
+                let first_mode = modes.lines().next().unwrap_or("(none)");
+                println!(
+                    "  {name}: status={} enabled={} dpms={} modes={} (first={first_mode})",
+                    status.trim(),
+                    enabled.trim(),
+                    dpms.trim(),
+                    mode_count
+                );
+            }
+        }
+    }
+    println!("Wayland socket: {:?}", WaylandDisplay::find_socket());
+    println!("DRM cards:\n{}", DrmDisplay::diagnose().trim_end());
+    println!(
+        "is_hdmi_connected (sysfs): {}",
+        is_hdmi_connected(lcd_canon.as_deref())
+    );
+    println!(
+        "is_hdmi_connected (with DRM probe): {}",
+        is_hdmi_connected_ex(lcd_canon.as_deref(), true)
+    );
+    match open_hdmi_backend(lcd_canon.as_deref(), HdmiOutputMode::Fhd1080p) {
+        Ok(h) => {
+            let (w, height) = h.dimensions();
+            println!("open_hdmi_backend(1080p): OK -> {w}x{height} {}", h.backend_tag());
+        }
+        Err(e) => {
+            println!("open_hdmi_backend(1080p): ERR -> {e}");
+        }
+    }
 }
 
 #[cfg(test)]

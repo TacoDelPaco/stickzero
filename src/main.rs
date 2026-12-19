@@ -518,6 +518,10 @@ fn main() {
         run_benchmark();
         return;
     }
+    if args.iter().any(|a| a == "--hdmi-diag") {
+        display::run_hdmi_diagnostics();
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--screenshot") {
         let dir = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("screenshots");
         if let Err(e) = generate_screenshots(Path::new(dir)) {

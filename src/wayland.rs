@@ -87,6 +87,7 @@ impl WaylandDisplay {
     /// Discover a running Wayland compositor socket even when launched from `APPLaunch.service`
     /// (which may not inherit `WAYLAND_DISPLAY` or `XDG_RUNTIME_DIR`).
     pub fn find_socket() -> Option<PathBuf> {
+        use std::os::unix::fs::FileTypeExt;
         let mut candidates: Vec<PathBuf> = Vec::new();
         let xdg = std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty());
 
@@ -102,19 +103,25 @@ impl WaylandDisplay {
             }
         }
         if let Some(ref dir) = xdg {
-            candidates.push(Path::new(dir).join("wayland-0"));
-            candidates.push(Path::new(dir).join("wayland-1"));
+            for idx in 0..4 {
+                candidates.push(Path::new(dir).join(format!("wayland-{idx}")));
+            }
         }
         let uid = unsafe { getuid() };
-        candidates.push(PathBuf::from(format!("/run/user/{uid}/wayland-0")));
-        candidates.push(PathBuf::from(format!("/run/user/{uid}/wayland-1")));
+        for idx in 0..4 {
+            candidates.push(PathBuf::from(format!("/run/user/{uid}/wayland-{idx}")));
+        }
         if uid != 1000 {
-            candidates.push(PathBuf::from("/run/user/1000/wayland-0"));
+            for idx in 0..4 {
+                candidates.push(PathBuf::from(format!("/run/user/1000/wayland-{idx}")));
+            }
         }
 
         for path in candidates {
-            if path.exists() {
-                return Some(path);
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.file_type().is_socket() {
+                    return Some(path);
+                }
             }
         }
         None
@@ -807,6 +814,9 @@ fn select_hdmi_output(
     require_non_noop: bool,
 ) -> Result<Option<OutputInfo>, String> {
     if outputs.is_empty() {
+        if require_non_noop {
+            return Err("Wayland compositor has no active outputs (NOOP)".to_string());
+        }
         return Ok(None);
     }
     // Prefer an explicitly named HDMI output (e.g. "HDMI-A-1" on labwc / wlroots).

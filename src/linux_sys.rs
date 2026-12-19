@@ -21,15 +21,23 @@ pub const SIGTERM: i32 = 15;
 
 // Linux fbdev ioctls
 pub const FBIOGET_VSCREENINFO: u64 = 0x4600;
+pub const FBIOPUT_VSCREENINFO: u64 = 0x4601;
 pub const FBIOGET_FSCREENINFO: u64 = 0x4602;
 pub const FBIOPAN_DISPLAY: u64 = 0x4606;
+pub const FBIOBLANK: u64 = 0x4611;
+pub const FB_BLANK_UNBLANK: usize = 0;
+pub const FB_ACTIVATE_NOW: u32 = 0;
+pub const FB_ACTIVATE_FORCE: u32 = 128;
 
 // Linux DRM/KMS ioctls (verified against linux/drm/drm.h & drm_mode.h)
+pub const DRM_IOCTL_SET_MASTER: u64 = 0x641e;
 pub const DRM_IOCTL_MODE_GETRESOURCES: u64 = 0xc040_64a0;
 pub const DRM_IOCTL_MODE_GETCRTC: u64 = 0xc068_64a1;
 pub const DRM_IOCTL_MODE_SETCRTC: u64 = 0xc068_64a2;
 pub const DRM_IOCTL_MODE_GETENCODER: u64 = 0xc014_64a6;
 pub const DRM_IOCTL_MODE_GETCONNECTOR: u64 = 0xc050_64a7;
+pub const DRM_IOCTL_MODE_GETPROPERTY: u64 = 0xc040_64aa;
+pub const DRM_IOCTL_MODE_SETPROPERTY: u64 = 0xc010_64ab;
 pub const DRM_IOCTL_MODE_ADDFB: u64 = 0xc01c_64ae;
 pub const DRM_IOCTL_MODE_RMFB: u64 = 0xc004_64af;
 pub const DRM_IOCTL_MODE_DIRTYFB: u64 = 0xc018_64b1;
@@ -39,9 +47,13 @@ pub const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = 0xc004_64b4;
 pub const DRM_IOCTL_MODE_ADDFB2: u64 = 0xc068_64b8;
 
 pub const DRM_MODE_CONNECTED: u32 = 1;
+pub const DRM_MODE_UNKNOWNCONNECTION: u32 = 3;
 pub const DRM_MODE_CONNECTOR_HDMIA: u32 = 11;
 pub const DRM_MODE_CONNECTOR_HDMIB: u32 = 12;
 pub const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
+pub const DRM_MODE_FLAG_INTERLACE: u32 = 1 << 4;
+pub const DRM_MODE_FLAG_DBLSCAN: u32 = 1 << 5;
+pub const DRM_MODE_DPMS_ON: u64 = 0;
 pub const DRM_FORMAT_RGB565: u32 = 0x3631_4752; // 'R','G','1','6'
 pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'X','R','2','4'
 
@@ -519,6 +531,32 @@ pub struct DrmModeFbDirtyCmd {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct DrmModeGetProperty {
+    pub values_ptr: u64,
+    pub enum_blob_ptr: u64,
+    pub prop_id: u32,
+    pub flags: u32,
+    pub name: [u8; 32],
+    pub count_values: u32,
+    pub count_enum_blobs: u32,
+}
+
+impl Default for DrmModeGetProperty {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct DrmModeConnectorSetProperty {
+    pub value: u64,
+    pub prop_id: u32,
+    pub connector_id: u32,
+}
+
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Iovec {
     pub iov_base: *mut c_void,
@@ -591,6 +629,8 @@ mod tests {
         assert_eq!(size_of::<DrmModeMapDumb>(), 16);
         assert_eq!(size_of::<DrmModeDestroyDumb>(), 4);
         assert_eq!(size_of::<DrmModeFbDirtyCmd>(), 24);
+        assert_eq!(size_of::<DrmModeGetProperty>(), 64);
+        assert_eq!(size_of::<DrmModeConnectorSetProperty>(), 16);
         assert_eq!(size_of::<Iovec>(), 16);
         assert_eq!(size_of::<Msghdr>(), 56);
         assert_eq!(size_of::<Cmsghdr>(), 16);
