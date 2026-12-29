@@ -69,8 +69,6 @@ impl AxisCal {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ControllerKind {
-    #[allow(dead_code)]
-    None,
     RcRadio, // EdgeTX / OpenTX / ExpressLRS
     Gamepad, // Xbox / PS / Switch / 8BitDo / Generic
 }
@@ -103,9 +101,9 @@ fn set_key_bit(keys_down: &mut [u64; MAX_KEY_CODE / 64], code: u16, down: bool) 
 
 #[inline]
 fn unpack_key_bitmap(key_bits: &[u8; MAX_KEY_CODE / 8], keys_down: &mut [u64; MAX_KEY_CODE / 64]) {
-    for word in 0..(MAX_KEY_CODE / 64) {
+    for (word, slot) in keys_down.iter_mut().enumerate() {
         let base = word * 8;
-        keys_down[word] = u64::from_le_bytes([
+        *slot = u64::from_le_bytes([
             key_bits[base],
             key_bits[base + 1],
             key_bits[base + 2],
@@ -128,18 +126,18 @@ fn resync_device_state(
     keys_down: &mut [u64; MAX_KEY_CODE / 64],
     hidraw_axis_mask: u64,
 ) {
-    for code in 0..=ABS_MAX {
+    for (code, ax) in axes.iter_mut().enumerate() {
         if (hidraw_axis_mask & (1u64 << code)) != 0 {
             continue;
         }
-        if axes[code].present {
+        if ax.present {
             let mut info = InputAbsInfo::default();
             if unsafe { ioctl(fd, eviocgabs(code as u32), &mut info) } >= 0
                 && info.maximum > info.minimum
             {
-                axes[code].value = info.value;
-                axes[code].min = info.minimum;
-                axes[code].max = info.maximum;
+                ax.value = info.value;
+                ax.min = info.minimum;
+                ax.max = info.maximum;
             }
         }
     }
@@ -156,8 +154,8 @@ fn resync_device_state(
 fn clear_evdev_fuzz(fd: i32, axes: &[AxisCal; ABS_MAX + 1]) -> bool {
     let mut touched = 0usize;
     let mut all_ok = true;
-    for code in 0..=ABS_MAX {
-        if !axes[code].present || is_hat_axis(code) {
+    for (code, ax) in axes.iter().enumerate() {
+        if !ax.present || is_hat_axis(code) {
             continue;
         }
         let mut info = InputAbsInfo::default();
@@ -643,6 +641,7 @@ fn gamepad_reader_thread(
 
 /// Apply one Linux `joydev` (`/dev/input/js*`) event into local axis/button state.
 /// Maps `js` axis indices through `axmap` so evdev `ABS_*` codes match 1-to-1.
+#[allow(clippy::too_many_arguments)]
 fn apply_joydev_event(
     ev: JsEvent,
     axmap: &[u8; 64],
@@ -1384,7 +1383,6 @@ impl InputManager {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn has_imu(&self) -> bool {
         self.imu.is_available()
     }
@@ -1487,14 +1485,6 @@ impl InputManager {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn controller_kind(&self) -> ControllerKind {
-        match &self.gamepad {
-            Some(g) => g.kind,
-            None => ControllerKind::None,
-        }
-    }
-
     /// Compact transport badge (`USB-C`, `BLUETOOTH`, or `CTRL OK`) for the Controller screen header.
     pub fn controller_bus_tag(&self) -> &'static str {
         match &self.gamepad {
@@ -1574,7 +1564,7 @@ impl InputManager {
             if !gp.axes[code].present || is_hat_axis(code) {
                 continue;
             }
-            if wiz.used_axes.iter().any(|&u| u == Some(code as u16)) {
+            if wiz.used_axes.contains(&Some(code as u16)) {
                 continue;
             }
             let delta = gp.axes[code].raw_norm() - wiz.baseline[code];
@@ -1734,9 +1724,9 @@ impl InputManager {
             return "No evdev ABS axes".to_string();
         };
         let mut active: Vec<(usize, f32)> = Vec::new();
-        for code in 0..=ABS_MAX {
-            if gp.axes[code].present && !is_hat_axis(code) {
-                active.push((code, gp.axes[code].raw_norm()));
+        for (code, ax) in gp.axes.iter().enumerate() {
+            if ax.present && !is_hat_axis(code) {
+                active.push((code, ax.raw_norm()));
                 if active.len() >= 8 {
                     break;
                 }
@@ -1909,11 +1899,9 @@ impl InputManager {
                 }
             }
 
-            if has_key && self.keyboards.is_empty() {
-                if lower.contains("keyboard") || lower.contains("keypad") || lower.contains("tca8418") {
-                    self.keyboards.push((fd, path));
-                    continue;
-                }
+            if has_key && self.keyboards.is_empty() && (lower.contains("keyboard") || lower.contains("keypad") || lower.contains("tca8418")) {
+                self.keyboards.push((fd, path));
+                continue;
             }
 
             unsafe { close(fd) };
@@ -1964,8 +1952,8 @@ impl InputManager {
 
             let mut axes = [AxisCal::default(); ABS_MAX + 1];
             let mut stick_axes = 0i32;
-            for idx in 0..(num_axes as usize).min(axmap.len()) {
-                let code = axmap[idx] as usize;
+            for &raw_code in axmap.iter().take((num_axes as usize).min(axmap.len())) {
+                let code = raw_code as usize;
                 if code <= ABS_MAX {
                     axes[code] = AxisCal {
                         present: true,
@@ -2127,7 +2115,7 @@ impl InputManager {
                 gp.axes = st.axes;
                 gp.keys_down = st.keys_down;
                 gp.bt_stats = st.bt_stats;
-                gp.frame_btns_pressed.extend(st.pressed_buttons.drain(..));
+                gp.frame_btns_pressed.append(&mut st.pressed_buttons);
                 disconnect = st.disconnected;
                 // Drain hat edges without driving menu navigation (menus are keyboard-only).
                 st.hat_up = false;
@@ -2369,8 +2357,8 @@ impl InputManager {
                     self.pending.delete = true;
                 }
             }
-            KEY_T => {
-                if pressed && !in_menu { self.kb_turtle_toggle = true; }
+            KEY_T if pressed && !in_menu => {
+                self.kb_turtle_toggle = true;
             }
             _ => {}
         }
@@ -2525,8 +2513,8 @@ impl InputManager {
 
         let mut found = [0usize; 4];
         let mut count = 0usize;
-        for c in 0..=ABS_MAX {
-            if gp.axes[c].present && !is_hat_axis(c) {
+        for (c, ax) in gp.axes.iter().enumerate() {
+            if ax.present && !is_hat_axis(c) {
                 found[count] = c;
                 count += 1;
                 if count == 4 {

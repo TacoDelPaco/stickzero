@@ -35,6 +35,45 @@ pub const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
 }
 
+/// Fixed-capacity stack string buffer implementing `core::fmt::Write` so the
+/// 60 FPS OSD formats telemetry without heap allocations. Truncates safely on
+/// UTF-8 character boundaries when full.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let avail = N.saturating_sub(self.len);
+        if avail == 0 {
+            return Ok(());
+        }
+        let mut take = s.len().min(avail);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        if take > 0 {
+            self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+            self.len += take;
+        }
+        Ok(())
+    }
+}
+
 #[inline(always)]
 fn lerp_rgb565(a: u16, b: u16, t: f32) -> u16 {
     let t = clampf(t, 0.0, 1.0);
@@ -140,6 +179,7 @@ pub struct VtxRfParams {
 }
 
 impl VtxRfParams {
+    #[cfg(test)]
     pub const fn from_power(power: VtxPower) -> Self {
         Self {
             power,
@@ -964,6 +1004,7 @@ impl Renderer {
         self.fill_rect_alpha(ox + vx * s, oy + vy * s, vw * s, vh * s, color, alpha_8);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ui_draw_panel(&mut self, vx: i32, vy: i32, vw: i32, vh: i32, bg: u16, border: u16, alpha_8: u16) {
         self.ui_fill_rect_alpha(vx, vy, vw, vh, bg, alpha_8);
         self.ui_draw_rect(vx, vy, vw, vh, border);
@@ -1103,6 +1144,7 @@ impl Renderer {
 
     /// Z-buffered Bresenham line with linear `1/z` interpolation and proportional Z-bias
     /// so foreground outlines never Z-fight their own face and distant back edges NEVER bleed through nearer walls.
+    #[allow(clippy::too_many_arguments)]
     fn draw_line_z(
         &mut self,
         mut x0: i32,
@@ -1182,69 +1224,117 @@ impl Renderer {
         }
 
         let inv_total_h = 1.0 / total_h;
+        let dxa_dy = (v[2].x - v[0].x) * inv_total_h;
+        let diza_dy = (v[2].iz - v[0].iz) * inv_total_h;
+        let dy0 = y_start as f32 - v[0].y;
+        let mut xa_l = v[0].x + dxa_dy * dy0;
+        let mut iza_l = v[0].iz + diza_dy * dy0;
+
         let h_top = v[1].y - v[0].y;
         let h_bot = v[2].y - v[1].y;
-        let inv_h_top = if h_top > 1e-4 { 1.0 / h_top } else { 0.0 };
-        let inv_h_bot = if h_bot > 1e-4 { 1.0 / h_bot } else { 0.0 };
+        // Split scanlines so `fy < v[1].y` is evaluated once per triangle instead of per row.
+        let y_mid = ((v[1].y.ceil() as i32) - 1).min(y_end);
 
-        for y in y_start..=y_end {
-            let fy = y as f32;
-            let alpha = (fy - v[0].y) * inv_total_h;
-            let mut xa = v[0].x + (v[2].x - v[0].x) * alpha;
-            let mut iza = v[0].iz + (v[2].iz - v[0].iz) * alpha;
+        if h_top > 1e-4 && y_start <= y_mid {
+            let inv_h_top = 1.0 / h_top;
+            let dxb_dy = (v[1].x - v[0].x) * inv_h_top;
+            let dizb_dy = (v[1].iz - v[0].iz) * inv_h_top;
+            let mut xb_l = v[0].x + dxb_dy * dy0;
+            let mut izb_l = v[0].iz + dizb_dy * dy0;
 
-            let (mut xb, mut izb) = if fy < v[1].y && h_top > 1e-4 {
-                let beta = (fy - v[0].y) * inv_h_top;
-                (
-                    v[0].x + (v[1].x - v[0].x) * beta,
-                    v[0].iz + (v[1].iz - v[0].iz) * beta,
-                )
-            } else if h_bot > 1e-4 {
-                let beta = (fy - v[1].y) * inv_h_bot;
-                (
-                    v[1].x + (v[2].x - v[1].x) * beta,
-                    v[1].iz + (v[2].iz - v[1].iz) * beta,
-                )
-            } else {
-                continue;
-            };
+            for y in y_start..=y_mid {
+                let (xa, xb, iza, izb) = if xa_l <= xb_l {
+                    (xa_l, xb_l, iza_l, izb_l)
+                } else {
+                    (xb_l, xa_l, izb_l, iza_l)
+                };
+                let x_start = (xa.ceil() as i32).max(0);
+                let x_end = (xb.floor() as i32).min(w - 1);
+                if x_start <= x_end {
+                    let dx = xb - xa;
+                    let diz_dx = if dx > 1e-4 { (izb - iza) / dx } else { 0.0 };
+                    let span = (x_end - x_start) as usize;
+                    let iz0 = (iza + diz_dx * (x_start as f32 - xa)).clamp(1.0, 65000.0);
+                    let iz1 = (iz0 + diz_dx * span as f32).clamp(1.0, 65000.0);
+                    let mut iz_fp = (iz0 * 32768.0) as i32;
+                    let diz_fp = if span > 0 {
+                        (((iz1 - iz0) * 32768.0) / span as f32) as i32
+                    } else {
+                        0
+                    };
 
-            if xa > xb {
-                std::mem::swap(&mut xa, &mut xb);
-                std::mem::swap(&mut iza, &mut izb);
-            }
-
-            let x_start = (xa.ceil() as i32).max(0);
-            let x_end = (xb.floor() as i32).min(w - 1);
-            if x_start > x_end {
-                continue;
-            }
-
-            let dx = xb - xa;
-            let diz_dx = if dx > 1e-4 { (izb - iza) / dx } else { 0.0 };
-            let span = (x_end - x_start) as usize;
-            let iz0 = (iza + diz_dx * (x_start as f32 - xa)).clamp(1.0, 65000.0);
-            let iz1 = (iz0 + diz_dx * span as f32).clamp(1.0, 65000.0);
-            let mut iz_fp = (iz0 * 32768.0) as i32;
-            let diz_fp = if span > 0 {
-                (((iz1 - iz0) * 32768.0) / span as f32) as i32
-            } else {
-                0
-            };
-
-            let row = (y as usize) * stride;
-            let xs = row + (x_start as usize);
-            let xe = row + (x_end as usize);
-            let z_slice = &mut self.zbuf[xs..=xe];
-            let f_slice = &mut self.fb[xs..=xe];
-
-            for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
-                let zu = (iz_fp >> 15) as u16;
-                if zu > *zb {
-                    *zb = zu;
-                    *fb = color;
+                    let row = (y as usize) * stride;
+                    let xs = row + (x_start as usize);
+                    let xe = row + (x_end as usize);
+                    let z_slice = &mut self.zbuf[xs..=xe];
+                    let f_slice = &mut self.fb[xs..=xe];
+                    for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                        let zu = (iz_fp >> 15) as u16;
+                        if zu > *zb {
+                            *zb = zu;
+                            *fb = color;
+                        }
+                        iz_fp += diz_fp;
+                    }
                 }
-                iz_fp += diz_fp;
+                xa_l += dxa_dy;
+                iza_l += diza_dy;
+                xb_l += dxb_dy;
+                izb_l += dizb_dy;
+            }
+        }
+
+        let y_bot_start = (y_mid + 1).max(y_start);
+        if h_bot > 1e-4 && y_bot_start <= y_end {
+            let dy_a = y_bot_start as f32 - v[0].y;
+            xa_l = v[0].x + dxa_dy * dy_a;
+            iza_l = v[0].iz + diza_dy * dy_a;
+            let inv_h_bot = 1.0 / h_bot;
+            let dxb_dy = (v[2].x - v[1].x) * inv_h_bot;
+            let dizb_dy = (v[2].iz - v[1].iz) * inv_h_bot;
+            let dy_b = y_bot_start as f32 - v[1].y;
+            let mut xb_l = v[1].x + dxb_dy * dy_b;
+            let mut izb_l = v[1].iz + dizb_dy * dy_b;
+
+            for y in y_bot_start..=y_end {
+                let (xa, xb, iza, izb) = if xa_l <= xb_l {
+                    (xa_l, xb_l, iza_l, izb_l)
+                } else {
+                    (xb_l, xa_l, izb_l, iza_l)
+                };
+                let x_start = (xa.ceil() as i32).max(0);
+                let x_end = (xb.floor() as i32).min(w - 1);
+                if x_start <= x_end {
+                    let dx = xb - xa;
+                    let diz_dx = if dx > 1e-4 { (izb - iza) / dx } else { 0.0 };
+                    let span = (x_end - x_start) as usize;
+                    let iz0 = (iza + diz_dx * (x_start as f32 - xa)).clamp(1.0, 65000.0);
+                    let iz1 = (iz0 + diz_dx * span as f32).clamp(1.0, 65000.0);
+                    let mut iz_fp = (iz0 * 32768.0) as i32;
+                    let diz_fp = if span > 0 {
+                        (((iz1 - iz0) * 32768.0) / span as f32) as i32
+                    } else {
+                        0
+                    };
+
+                    let row = (y as usize) * stride;
+                    let xs = row + (x_start as usize);
+                    let xe = row + (x_end as usize);
+                    let z_slice = &mut self.zbuf[xs..=xe];
+                    let f_slice = &mut self.fb[xs..=xe];
+                    for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                        let zu = (iz_fp >> 15) as u16;
+                        if zu > *zb {
+                            *zb = zu;
+                            *fb = color;
+                        }
+                        iz_fp += diz_fp;
+                    }
+                }
+                xa_l += dxa_dy;
+                iza_l += diza_dy;
+                xb_l += dxb_dy;
+                izb_l += dizb_dy;
             }
         }
     }
@@ -1271,36 +1361,47 @@ impl Renderer {
         }
 
         let inv_total_h = 1.0 / total_h;
+        let dxa_dy = (v[2].x - v[0].x) * inv_total_h;
+        let dy0 = y_start as f32 - v[0].y;
+        let mut xa_l = v[0].x + dxa_dy * dy0;
+
         let h_top = v[1].y - v[0].y;
         let h_bot = v[2].y - v[1].y;
-        let inv_h_top = if h_top > 1e-4 { 1.0 / h_top } else { 0.0 };
-        let inv_h_bot = if h_bot > 1e-4 { 1.0 / h_bot } else { 0.0 };
+        let y_mid = ((v[1].y.ceil() as i32) - 1).min(y_end);
 
-        for y in y_start..=y_end {
-            let fy = y as f32;
-            let alpha = (fy - v[0].y) * inv_total_h;
-            let mut xa = v[0].x + (v[2].x - v[0].x) * alpha;
-            let mut xb = if fy < v[1].y && h_top > 1e-4 {
-                let beta = (fy - v[0].y) * inv_h_top;
-                v[0].x + (v[1].x - v[0].x) * beta
-            } else if h_bot > 1e-4 {
-                let beta = (fy - v[1].y) * inv_h_bot;
-                v[1].x + (v[2].x - v[1].x) * beta
-            } else {
-                continue;
-            };
-
-            if xa > xb {
-                std::mem::swap(&mut xa, &mut xb);
+        if h_top > 1e-4 && y_start <= y_mid {
+            let dxb_dy = (v[1].x - v[0].x) / h_top;
+            let mut xb_l = v[0].x + dxb_dy * dy0;
+            for y in y_start..=y_mid {
+                let (xa, xb) = if xa_l <= xb_l { (xa_l, xb_l) } else { (xb_l, xa_l) };
+                let x_start = (xa.ceil() as i32).max(0);
+                let x_end = (xb.floor() as i32).min(w - 1);
+                if x_start <= x_end {
+                    let row = (y as usize) * stride;
+                    self.fb[row + (x_start as usize)..=row + (x_end as usize)].fill(color);
+                }
+                xa_l += dxa_dy;
+                xb_l += dxb_dy;
             }
+        }
 
-            let x_start = (xa.ceil() as i32).max(0);
-            let x_end = (xb.floor() as i32).min(w - 1);
-            if x_start > x_end {
-                continue;
+        let y_bot_start = (y_mid + 1).max(y_start);
+        if h_bot > 1e-4 && y_bot_start <= y_end {
+            let dy_a = y_bot_start as f32 - v[0].y;
+            xa_l = v[0].x + dxa_dy * dy_a;
+            let dxb_dy = (v[2].x - v[1].x) / h_bot;
+            let mut xb_l = v[1].x + dxb_dy * (y_bot_start as f32 - v[1].y);
+            for y in y_bot_start..=y_end {
+                let (xa, xb) = if xa_l <= xb_l { (xa_l, xb_l) } else { (xb_l, xa_l) };
+                let x_start = (xa.ceil() as i32).max(0);
+                let x_end = (xb.floor() as i32).min(w - 1);
+                if x_start <= x_end {
+                    let row = (y as usize) * stride;
+                    self.fb[row + (x_start as usize)..=row + (x_end as usize)].fill(color);
+                }
+                xa_l += dxa_dy;
+                xb_l += dxb_dy;
             }
-            let row = (y as usize) * stride;
-            self.fb[row + (x_start as usize)..=row + (x_end as usize)].fill(color);
         }
     }
 
@@ -1408,8 +1509,7 @@ impl Renderer {
                     iz_fp += diz_fp;
                 }
             } else if cross {
-                let mut x = x_start;
-                for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                for (x, (zb, fb)) in (x_start..).zip(z_slice.iter_mut().zip(f_slice.iter_mut())) {
                     let zu = (iz_fp >> 15) as u16;
                     if zu > *zb {
                         *zb = zu;
@@ -1417,11 +1517,9 @@ impl Renderer {
                         *fb = if is_stroke { hatch_color } else { color };
                     }
                     iz_fp += diz_fp;
-                    x += 1;
                 }
             } else {
-                let mut x = x_start;
-                for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                for (x, (zb, fb)) in (x_start..).zip(z_slice.iter_mut().zip(f_slice.iter_mut())) {
                     let zu = (iz_fp >> 15) as u16;
                     if zu > *zb {
                         *zb = zu;
@@ -1429,7 +1527,6 @@ impl Renderer {
                         *fb = if is_stroke { hatch_color } else { color };
                     }
                     iz_fp += diz_fp;
-                    x += 1;
                 }
             }
         }
@@ -1840,15 +1937,15 @@ impl Renderer {
         // Index 64 corresponds to elev == 0.0 (horizon): [0..64) = ground gradient, [64..128) = sky gradient.
         const LUT_SCALE: f32 = 112.0;
         let mut lut = [0u16; 128];
-        for i in 0..64 {
+        for (i, slot) in lut.iter_mut().enumerate().take(64) {
             let elev = (i as f32 - 64.0) / LUT_SCALE; // negative (below horizon)
             let t = (-elev * 2.2).min(1.0);
-            lut[i] = lerp_rgb565(pal.ground_far, pal.ground_near, t);
+            *slot = lerp_rgb565(pal.ground_far, pal.ground_near, t);
         }
-        for i in 64..128 {
+        for (i, slot) in lut.iter_mut().enumerate().skip(64) {
             let elev = (i as f32 - 64.0) / LUT_SCALE; // >= 0 (above horizon)
             let t = (elev * 1.8).min(1.0);
-            lut[i] = lerp_rgb565(pal.sky_horizon, pal.sky_top, t);
+            *slot = lerp_rgb565(pal.sky_horizon, pal.sky_top, t);
         }
 
         // 16.16 fixed-point horizontal elevation step across each scanline
@@ -2047,10 +2144,10 @@ impl Renderer {
 
         const LUT_SCALE: f32 = 112.0;
         let mut lut = [0u16; 128];
-        for i in 0..64 {
+        for (i, slot) in lut.iter_mut().enumerate().take(64) {
             let elev = (i as f32 - 64.0) / LUT_SCALE;
             let t = (-elev * 2.2).min(1.0);
-            lut[i] = if t < 0.24 {
+            *slot = if t < 0.24 {
                 cp.ground_bands[0]
             } else if t < 0.58 {
                 cp.ground_bands[1]
@@ -2058,10 +2155,10 @@ impl Renderer {
                 cp.ground_bands[2]
             };
         }
-        for i in 64..128 {
+        for (i, slot) in lut.iter_mut().enumerate().skip(64) {
             let elev = (i as f32 - 64.0) / LUT_SCALE;
             let t = (elev * 1.8).min(1.0);
-            lut[i] = if t < 0.16 {
+            *slot = if t < 0.16 {
                 cp.sky_bands[0]
             } else if t < 0.42 {
                 cp.sky_bands[1]
@@ -2393,49 +2490,49 @@ impl Renderer {
         let zbuf = &self.zbuf;
         let fb = &mut self.fb;
 
-        // Combined single-pass horizontal + vertical depth discontinuities (reads z0 once per pixel)
-        for y in 0..h {
+        // Interior pixels (0..h-1, 0..w-1): both right and down neighbors are always in-bounds.
+        for y in 0..(h - 1) {
             let row = y * w;
-            let has_next_row = y + 1 < h;
             let next_row = row + w;
             let z_cur = &zbuf[row..row + w];
-            for x in 0..w {
+            let z_next = &zbuf[next_row..next_row + w];
+            for x in 0..(w - 1) {
                 let z0 = z_cur[x];
+                let z_r = z_cur[x + 1];
+                let z_d = z_next[x];
+                if (z0 | z_r | z_d) == 0 {
+                    continue;
+                }
                 let i = row + x;
 
                 // Horizontal neighbor (x, x+1)
-                if x + 1 < w {
-                    let z1 = z_cur[x + 1];
-                    if (z0 | z1) != 0 {
-                        if z0 > z1 {
-                            let diff = z0 - z1;
-                            let thr = (z0 >> 2).max(min_thr);
-                            if z1 == 0 || diff > thr {
-                                fb[i + 1] = ink_col;
-                                if extra_px > 0 && z0 >= near_z {
-                                    for k in 1..=extra_px {
-                                        let nx = x + 1 + k;
-                                        if nx < w && z_cur[nx] <= z1 {
-                                            fb[row + nx] = ink_col;
-                                        } else {
-                                            break;
-                                        }
-                                    }
+                if z0 > z_r {
+                    let diff = z0 - z_r;
+                    let thr = (z0 >> 2).max(min_thr);
+                    if z_r == 0 || diff > thr {
+                        fb[i + 1] = ink_col;
+                        if extra_px > 0 && z0 >= near_z {
+                            for k in 1..=extra_px {
+                                let nx = x + 1 + k;
+                                if nx < w && z_cur[nx] <= z_r {
+                                    fb[row + nx] = ink_col;
+                                } else {
+                                    break;
                                 }
                             }
-                        } else if z1 > z0 {
-                            let diff = z1 - z0;
-                            let thr = (z1 >> 2).max(min_thr);
-                            if z0 == 0 || diff > thr {
-                                fb[i] = ink_col;
-                                if extra_px > 0 && z1 >= near_z {
-                                    for k in 1..=extra_px {
-                                        if x >= k && z_cur[x - k] <= z0 {
-                                            fb[i - k] = ink_col;
-                                        } else {
-                                            break;
-                                        }
-                                    }
+                        }
+                    }
+                } else if z_r > z0 {
+                    let diff = z_r - z0;
+                    let thr = (z_r >> 2).max(min_thr);
+                    if z0 == 0 || diff > thr {
+                        fb[i] = ink_col;
+                        if extra_px > 0 && z_r >= near_z {
+                            for k in 1..=extra_px {
+                                if x >= k && z_cur[x - k] <= z0 {
+                                    fb[i - k] = ink_col;
+                                } else {
+                                    break;
                                 }
                             }
                         }
@@ -2443,40 +2540,118 @@ impl Renderer {
                 }
 
                 // Vertical neighbor (y, y+1)
-                if has_next_row {
-                    let i1 = next_row + x;
-                    let z1 = zbuf[i1];
-                    if (z0 | z1) != 0 {
-                        if z0 > z1 {
-                            let diff = z0 - z1;
-                            let thr = (z0 >> 2).max(min_thr);
-                            if z1 == 0 || diff > thr {
-                                fb[i1] = ink_col;
-                                if extra_px > 0 && z0 >= near_z {
-                                    for k in 1..=extra_px {
-                                        let ny = y + 1 + k;
-                                        if ny < h && zbuf[ny * w + x] <= z1 {
-                                            fb[ny * w + x] = ink_col;
-                                        } else {
-                                            break;
-                                        }
-                                    }
+                if z0 > z_d {
+                    let diff = z0 - z_d;
+                    let thr = (z0 >> 2).max(min_thr);
+                    if z_d == 0 || diff > thr {
+                        fb[next_row + x] = ink_col;
+                        if extra_px > 0 && z0 >= near_z {
+                            for k in 1..=extra_px {
+                                let ny = y + 1 + k;
+                                if ny < h && zbuf[ny * w + x] <= z_d {
+                                    fb[ny * w + x] = ink_col;
+                                } else {
+                                    break;
                                 }
                             }
-                        } else if z1 > z0 {
-                            let diff = z1 - z0;
-                            let thr = (z1 >> 2).max(min_thr);
-                            if z0 == 0 || diff > thr {
-                                fb[i] = ink_col;
-                                if extra_px > 0 && z1 >= near_z {
-                                    for k in 1..=extra_px {
-                                        if y >= k && zbuf[(y - k) * w + x] <= z0 {
-                                            fb[(y - k) * w + x] = ink_col;
-                                        } else {
-                                            break;
-                                        }
-                                    }
+                        }
+                    }
+                } else if z_d > z0 {
+                    let diff = z_d - z0;
+                    let thr = (z_d >> 2).max(min_thr);
+                    if z0 == 0 || diff > thr {
+                        fb[i] = ink_col;
+                        if extra_px > 0 && z_d >= near_z {
+                            for k in 1..=extra_px {
+                                if y >= k && zbuf[(y - k) * w + x] <= z0 {
+                                    fb[(y - k) * w + x] = ink_col;
+                                } else {
+                                    break;
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right border column (x = w - 1): vertical neighbor only
+            let rx = w - 1;
+            let z0 = z_cur[rx];
+            let z_d = z_next[rx];
+            if (z0 | z_d) != 0 {
+                let i = row + rx;
+                if z0 > z_d {
+                    let diff = z0 - z_d;
+                    let thr = (z0 >> 2).max(min_thr);
+                    if z_d == 0 || diff > thr {
+                        fb[next_row + rx] = ink_col;
+                        if extra_px > 0 && z0 >= near_z {
+                            for k in 1..=extra_px {
+                                let ny = y + 1 + k;
+                                if ny < h && zbuf[ny * w + rx] <= z_d {
+                                    fb[ny * w + rx] = ink_col;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else if z_d > z0 {
+                    let diff = z_d - z0;
+                    let thr = (z_d >> 2).max(min_thr);
+                    if z0 == 0 || diff > thr {
+                        fb[i] = ink_col;
+                        if extra_px > 0 && z_d >= near_z {
+                            for k in 1..=extra_px {
+                                if y >= k && zbuf[(y - k) * w + rx] <= z0 {
+                                    fb[(y - k) * w + rx] = ink_col;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom border row (y = h - 1): horizontal neighbor only
+        let row = (h - 1) * w;
+        let z_cur = &zbuf[row..row + w];
+        for x in 0..(w - 1) {
+            let z0 = z_cur[x];
+            let z_r = z_cur[x + 1];
+            if (z0 | z_r) == 0 {
+                continue;
+            }
+            let i = row + x;
+            if z0 > z_r {
+                let diff = z0 - z_r;
+                let thr = (z0 >> 2).max(min_thr);
+                if z_r == 0 || diff > thr {
+                    fb[i + 1] = ink_col;
+                    if extra_px > 0 && z0 >= near_z {
+                        for k in 1..=extra_px {
+                            let nx = x + 1 + k;
+                            if nx < w && z_cur[nx] <= z_r {
+                                fb[row + nx] = ink_col;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if z_r > z0 {
+                let diff = z_r - z0;
+                let thr = (z_r >> 2).max(min_thr);
+                if z0 == 0 || diff > thr {
+                    fb[i] = ink_col;
+                    if extra_px > 0 && z_r >= near_z {
+                        for k in 1..=extra_px {
+                            if x >= k && z_cur[x - k] <= z0 {
+                                fb[i - k] = ink_col;
+                            } else {
+                                break;
                             }
                         }
                     }
@@ -2946,7 +3121,7 @@ impl Renderer {
 
         // 4. Solid 3D Racing Gates (Z-buffered volume posts & beams so they never disappear!)
         for (idx, g) in track.gates.iter().enumerate() {
-            // Role-aware palette (Workstream C): Active gate pops (neon lime + banner in Wireframe),
+            // Role-aware palette: Active gate pops (neon lime + banner in Wireframe),
             // the UpNext gate glows subtly, and remaining gates recede.
             let gs = crate::gate_style::resolve_gate_style(
                 idx,
@@ -3513,7 +3688,7 @@ impl Renderer {
                     let rs_phase = base_phase + ((y - y0) as f32) * 0.048 * side;
                     let a0 = rs_phase;
                     let a1 = rs_phase + 2.094_395;
-                    let a2 = rs_phase + 4.188_790;
+                    let a2 = rs_phase + 4.188_79;
                     [(a0.cos(), a0.sin()), (a1.cos(), a1.sin()), (a2.cos(), a2.sin())]
                 } else {
                     static_blades
@@ -3728,7 +3903,7 @@ impl Renderer {
                             b += (13 - b) >> 2;
                         }
                         // Crisp neutral-cool daylight balance
-                        if b >= 6 && b < 31 {
+                        if (6..31).contains(&b) {
                             b += 1;
                         }
                         let mut out = (r << 11) | (g << 5) | b;
@@ -3750,17 +3925,17 @@ impl Renderer {
                     let mut g = (c >> 5) & 63;
                     let mut b = c & 31;
 
-                    if r >= 18 && r < 31 {
+                    if (18..31).contains(&r) {
                         r += 1;
                     } else if r <= 2 && r > 0 {
                         r -= 1;
                     }
-                    if g >= 34 && g < 63 {
+                    if (34..63).contains(&g) {
                         g += 1;
                     } else if g <= 4 && g > 0 {
                         g -= 1;
                     }
-                    if b >= 14 && b < 31 {
+                    if (14..31).contains(&b) {
                         b += 1;
                     }
                     *px = (r << 11) | (g << 5) | b;
@@ -3985,26 +4160,6 @@ impl Renderer {
         Self::vtx_link_quality(self.analog_noise)
     }
 
-    /// Raw instantaneous 5.8 GHz RF attenuation components `(rf_loss, hit_loss, horiz_dist)`
-    /// at the 200 mW reference baseline.
-    #[allow(dead_code)]
-    fn compute_raw_rf_loss(quad: &QuadState, track: &Track) -> (f32, f32, f32) {
-        Self::compute_raw_rf_loss_with_vtx(quad, track, VtxPower::Mw200)
-    }
-
-    /// Raw instantaneous 5.8 GHz RF attenuation components `(rf_loss, hit_loss, horiz_dist)`
-    /// scaled by VTX RF output power (`Pit`, `25mW`, `100mW`, `200mW`, `400mW`).
-    #[allow(dead_code)]
-    pub fn compute_raw_rf_loss_with_vtx(
-        quad: &QuadState,
-        track: &Track,
-        vtx_power: VtxPower,
-    ) -> (f32, f32, f32) {
-        let (rf, hit, hdist, _) =
-            Self::compute_raw_rf_loss_full(quad, track, VtxRfParams::from_power(vtx_power));
-        (rf, hit, hdist)
-    }
-
     /// Full zero-allocation 5.8 GHz RF attenuation model returning
     /// `(rf_loss, hit_loss, horiz_dist, max_allowed_noise)`.
     ///
@@ -4224,14 +4379,14 @@ impl Renderer {
 
     /// Computes instantaneous 5.8 GHz analog FPV RF interference baseline in `0.0..=1.0`
     /// at the 200 mW reference VTX power (zero allocations).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn compute_analog_interference(quad: &QuadState, track: &Track) -> f32 {
         Self::compute_analog_interference_with_vtx(quad, track, VtxPower::Mw200)
     }
 
     /// Computes instantaneous 5.8 GHz analog FPV RF interference baseline in `0.0..=1.0`
     /// scaled by `vtx_power` (zero allocations).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn compute_analog_interference_with_vtx(
         quad: &QuadState,
         track: &Track,
@@ -4242,6 +4397,7 @@ impl Renderer {
 
     /// Computes instantaneous 5.8 GHz RF interference baseline in `0.0..=1.0` using full
     /// `VtxRfParams` (power, antenna, optional realistic channel sim, altitude & map bounds).
+    #[cfg(test)]
     pub fn compute_analog_interference_full(
         quad: &QuadState,
         track: &Track,
@@ -4264,13 +4420,13 @@ impl Renderer {
     }
 
     /// Advances stateful 5.8 GHz analog RF interference at the 200 mW reference VTX power.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn step_analog_interference(&mut self, quad: &QuadState, track: &Track, dt: f32) -> f32 {
         self.step_analog_interference_with_vtx(quad, track, dt, VtxPower::Mw200)
     }
 
     /// Advances stateful 5.8 GHz analog RF interference scaled by `vtx_power` (zero allocations).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn step_analog_interference_with_vtx(
         &mut self,
         quad: &QuadState,
@@ -5190,16 +5346,16 @@ impl Renderer {
         };
 
         // Compute 4 independent patch/omni antenna RSSI levels from live link quality + heading
-        let yaw_phase = quad_rot.y * 6.283_185 + (self.analog_frame as f32) * 0.04;
+        let yaw_phase = quad_rot.y * std::f32::consts::TAU + (self.analog_frame as f32) * 0.04;
         let spread = if vtx_lq >= 98 { 4.0 } else { 14.0 };
         let mut ant_lq = [0u8; 4];
         let mut best_idx = 0usize;
         let mut best_val = 0u8;
-        for i in 0..4 {
-            let ang = yaw_phase + (i as f32) * 1.570_796;
+        for (i, slot) in ant_lq.iter_mut().enumerate() {
+            let ang = yaw_phase + (i as f32) * std::f32::consts::FRAC_PI_2;
             let delta = ang.sin() * spread;
             let v = ((vtx_lq as f32 + delta).round() as i32).clamp(0, 100) as u8;
-            ant_lq[i] = v;
+            *slot = v;
             if v > best_val {
                 best_val = v;
                 best_idx = i;
@@ -5207,14 +5363,14 @@ impl Renderer {
         }
 
         // 4 vertical diversity bars (2*s wide, 7*s tall each, exact same 11*s x 7*s footprint)
-        for i in 0..4 {
+        for (i, &lq) in ant_lq.iter().enumerate() {
             let bx = x + (i as i32) * 3 * s;
             self.fill_rect(bx - s, y - s, 4 * s, 9 * s, black);
             self.fill_rect(bx, y, 2 * s, 7 * s, dim);
             let fill_h = if critical_blink_off {
                 0
             } else {
-                (((ant_lq[i] as i32) * 7 + 50) / 100).clamp(0, 7)
+                (((lq as i32) * 7 + 50) / 100).clamp(0, 7)
             };
             if fill_h > 0 {
                 let bcol = if i == best_idx && vtx_lq >= 50 { hdz_cyan } else { base_col };
@@ -5335,6 +5491,7 @@ impl Renderer {
         // Top-left: Mode (IMU MODE / ACRO / HORIZON / ANGLE / TURTLE) + Gate / Points
         let imu_mode = quad.control_source == FlightControlSource::ImuSimplified;
         if cfg.osd_mode_score {
+            use std::fmt::Write as _;
             let (mode_str, mode_col) = if quad.turtle_mode {
                 ("TURTLE", yellow)
             } else if imu_mode {
@@ -5344,23 +5501,26 @@ impl Renderer {
             };
             self.draw_text(lx, top + 3 * s, mode_str, mode_col, s, true);
             if cfg.game_mode == GameMode::Race {
-                let g_str = if cfg.race_laps > 0 {
+                let mut g_buf = StackBuf::<32>::new();
+                if cfg.race_laps > 0 {
                     let cur_lap = quad.lap.min(cfg.race_laps as u32);
-                    format!("G {}/{} L{}/{}", quad.next_gate + 1, track.gates.len(), cur_lap, cfg.race_laps)
+                    let _ = write!(g_buf, "G {}/{} L{}/{}", quad.next_gate + 1, track.gates.len(), cur_lap, cfg.race_laps);
                 } else {
-                    format!("G {}/{} L{}", quad.next_gate + 1, track.gates.len(), quad.lap)
-                };
-                self.draw_text(lx, top + 13 * s, &g_str, yellow, s, true);
-                let s_str = if let Some(swarm) = bots.filter(|b| b.is_active(cfg)) {
+                    let _ = write!(g_buf, "G {}/{} L{}", quad.next_gate + 1, track.gates.len(), quad.lap);
+                }
+                self.draw_text(lx, top + 13 * s, g_buf.as_str(), yellow, s, true);
+                let mut s_buf = StackBuf::<32>::new();
+                if let Some(swarm) = bots.filter(|b| b.is_active(cfg)) {
                     let rank = swarm.player_rank(quad, track);
-                    format!("PTS {} P{}/3", quad.score, rank)
+                    let _ = write!(s_buf, "PTS {} P{}/3", quad.score, rank);
                 } else {
-                    format!("PTS {}", quad.score)
-                };
-                self.draw_text(lx, top + 23 * s, &s_str, green, s, true);
+                    let _ = write!(s_buf, "PTS {}", quad.score);
+                }
+                self.draw_text(lx, top + 23 * s, s_buf.as_str(), green, s, true);
             } else {
-                let s_str = format!("PTS {}", quad.score);
-                self.draw_text(lx, top + 13 * s, &s_str, yellow, s, true);
+                let mut s_buf = StackBuf::<24>::new();
+                let _ = write!(s_buf, "PTS {}", quad.score);
+                self.draw_text(lx, top + 13 * s, s_buf.as_str(), yellow, s, true);
             }
         }
 
@@ -5382,6 +5542,7 @@ impl Renderer {
                     self.draw_text(cx - (b_str.len() as i32) * 3 * s, top + 23 * s, b_str, green, s, true);
                 }
             } else {
+                use std::fmt::Write as _;
                 let ft = quad.flight_time.max(0.0) as u32;
                 let mins = (ft / 60).min(99) as u8;
                 let secs = (ft % 60) as u8;
@@ -5396,8 +5557,10 @@ impl Renderer {
                 self.draw_text(cx - 15 * s, top + 3 * s, t_str, white, s, true);
                 let top_sc = cfg.top_score(cfg.track_index, GameMode::Freestyle);
                 if top_sc > 0 {
-                    let b_str = format!("TOP {top_sc}");
-                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, top + 13 * s, &b_str, green, s, true);
+                    let mut b_buf = StackBuf::<24>::new();
+                    let _ = write!(b_buf, "TOP {top_sc}");
+                    let b_str = b_buf.as_str();
+                    self.draw_text(cx - (b_str.len() as i32) * 3 * s, top + 13 * s, b_str, green, s, true);
                 }
             }
         }
@@ -5405,17 +5568,24 @@ impl Renderer {
         // Top-right: Betaflight Throttle % + mAh used (+ optional Debug FPS/ms)
         let batt_osd = batt_on && cfg.osd_battery;
         if cfg.osd_throttle {
-            let thr_str = format!("THR {:3}%", quad.throttle_pct);
-            self.draw_text(rx - 52 * s, top + 3 * s, &thr_str, white, s, true);
+            use std::fmt::Write as _;
+            let mut thr_buf = StackBuf::<16>::new();
+            let _ = write!(thr_buf, "THR {:3}%", quad.throttle_pct);
+            self.draw_text(rx - 52 * s, top + 3 * s, thr_buf.as_str(), white, s, true);
         }
         if batt_osd {
-            let mah_str = format!("{:3.0}mAh", quad.mah_used);
-            self.draw_text(rx - 40 * s, top + 13 * s, &mah_str, cyan, s, true);
+            use std::fmt::Write as _;
+            let mut mah_buf = StackBuf::<16>::new();
+            let _ = write!(mah_buf, "{:3.0}mAh", quad.mah_used);
+            self.draw_text(rx - 40 * s, top + 13 * s, mah_buf.as_str(), cyan, s, true);
         }
         if cfg.debug_osd {
-            let perf_str = format!("{}F {:.1}ms", fps, frame_ms);
+            use std::fmt::Write as _;
+            let mut perf_buf = StackBuf::<24>::new();
+            let _ = write!(perf_buf, "{}F {:.1}ms", fps, frame_ms);
+            let perf_str = perf_buf.as_str();
             let pw = (perf_str.len() as i32) * 6 * s;
-            self.draw_text(rx - pw - 4 * s, top + 23 * s, &perf_str, col(rgb565(180, 195, 210)), s, true);
+            self.draw_text(rx - pw - 4 * s, top + 23 * s, perf_str, col(rgb565(180, 195, 210)), s, true);
         }
 
         // Bottom-left: HDZero 4-Antenna Diversity / Analog VTX Link Quality + Betaflight Cell Voltage
@@ -5428,6 +5598,7 @@ impl Renderer {
             self.draw_vtx_signal_osd(lx, vtx_y, vtx_lq, s);
         }
         if batt_osd {
+            use std::fmt::Write as _;
             let v_col = if quad.cell_voltage < 3.38 {
                 red
             } else if quad.cell_voltage < 3.55 {
@@ -5435,8 +5606,9 @@ impl Renderer {
             } else {
                 green
             };
-            let v_str = format!("{:.2}V", quad.cell_voltage);
-            self.draw_text(lx, batt_y, &v_str, v_col, s, true);
+            let mut v_buf = StackBuf::<16>::new();
+            let _ = write!(v_buf, "{:.2}V", quad.cell_voltage);
+            self.draw_text(lx, batt_y, v_buf.as_str(), v_col, s, true);
         }
 
         // Bottom-right: subtle blinking red REC dot while Auto DVR records.
@@ -5451,11 +5623,14 @@ impl Renderer {
 
         // Bottom-center: Betaflight Craft Name + Speed / Altitude
         if cfg.osd_craft_speed {
+            use std::fmt::Write as _;
             let craft = cfg.quad.craft_name();
             let craft_col = col(if is_hdzero { rgb565(180, 240, 255) } else { rgb565(215, 225, 235) });
             self.draw_text(cx - (craft.len() as i32) * 3 * s, bot - 20 * s, craft, craft_col, s, true);
-            let spd = format!("{:3.0}KPH {:2.0}M", quad.speed_kmh(), (quad.pos.y - cfg.quad.collision_half_height()).max(0.0));
-            self.draw_text(cx - (spd.len() as i32) * 3 * s, bot - 10 * s, &spd, white, s, true);
+            let mut spd_buf = StackBuf::<24>::new();
+            let _ = write!(spd_buf, "{:3.0}KPH {:2.0}M", quad.speed_kmh(), (quad.pos.y - cfg.quad.collision_half_height()).max(0.0));
+            let spd = spd_buf.as_str();
+            self.draw_text(cx - (spd.len() as i32) * 3 * s, bot - 10 * s, spd, white, s, true);
         }
 
         // Center Betaflight Warnings & Score Popups
@@ -5681,6 +5856,7 @@ impl Renderer {
     }
 
     /// Zero-allocation fading stick-trail gimbal box (~0.002 ms per frame).
+    #[allow(clippy::too_many_arguments)]
     fn draw_stick_box_trails(&mut self, x: i32, y: i32, size: i32, sx: f32, sy: f32, left_stick: bool, s: i32) {
         let border = rgb565(150, 165, 185);
         let bg = rgb565(18, 22, 30);
@@ -5727,6 +5903,7 @@ impl Renderer {
     }
 
     /// Simplified vertical throttle/altitude gauge for CardputerZero IMU flight (replaces left 2D gimbal).
+    #[allow(clippy::too_many_arguments)]
     fn draw_imu_throttle_bar(
         &mut self,
         x: i32,
@@ -5773,6 +5950,7 @@ impl Renderer {
     }
 
     /// Simplified 2D IMU tilt reticle box (replaces right gimbal with an attitude/tilt horizon pad).
+    #[allow(clippy::too_many_arguments)]
     fn draw_imu_tilt_box(&mut self, x: i32, y: i32, size: i32, roll: f32, pitch: f32, trails: bool, s: i32) {
         let border = rgb565(102, 217, 239);
         let bg = rgb565(18, 22, 30);
@@ -5925,6 +6103,7 @@ impl Renderer {
         self.ui_draw_text(tx, UI_H - 10, hint, ui.muted, 1, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_slider_bar(
         &mut self,
         x: i32,
@@ -6073,6 +6252,7 @@ impl Renderer {
     }
 
     /// Live 3-axis Betaflight Actual Rates response curve (`0..100%` stick -> `deg/s`).
+    #[allow(clippy::too_many_arguments)]
     fn draw_rates_curve(
         &mut self,
         x: i32,
@@ -6204,6 +6384,7 @@ impl Renderer {
     }
 
     /// Live side-view quad camera tilt & FOV cone diagram.
+    #[allow(clippy::too_many_arguments)]
     fn draw_camera_preview(
         &mut self,
         x: i32,
@@ -7094,6 +7275,7 @@ impl Renderer {
         self.ui_draw_text(mx + 27, my + mh - 10, "[Esc] Resume | [Ent] Select", ui.muted, 1, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_settings_menu(
         &mut self,
         cfg: &Config,
@@ -8366,6 +8548,7 @@ impl Renderer {
     }
 
     /// Overlay drawn on top of `render_flight` during 60 FPS Blackbox DVR playback.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_dvr_player_overlay(
         &mut self,
         cfg: &Config,
@@ -9563,5 +9746,31 @@ mod tests {
             assert_ne!(r_on.fb, r_off.fb, "osd_vtx_channel toggle must show/hide channel on {quad_class:?}");
             assert_ne!(r_on.fb, r_r8.fb, "switching VTX channel R1->R8 must update OSD on {quad_class:?}");
         }
+    }
+
+    #[test]
+    fn test_stack_buf_formats_and_truncates_safely() {
+        use std::fmt::Write as _;
+
+        let mut b = StackBuf::<24>::new();
+        let _ = write!(b, "G {}/{} L{}/{}", 3, 8, 2, 5);
+        assert_eq!(b.as_str(), "G 3/8 L2/5");
+
+        let mut perf = StackBuf::<24>::new();
+        let _ = write!(perf, "{}F {:.1}ms", 60, 1.25_f32);
+        assert_eq!(perf.as_str(), "60F 1.2ms");
+
+        let mut spd = StackBuf::<24>::new();
+        let _ = write!(spd, "{:3.0}KPH {:2.0}M", 42.0_f32, 7.0_f32);
+        assert_eq!(spd.as_str(), " 42KPH  7M");
+
+        // Overflow truncates cleanly without panicking and preserves UTF-8 boundaries.
+        let mut tiny = StackBuf::<5>::new();
+        let _ = write!(tiny, "123456789");
+        assert_eq!(tiny.as_str(), "12345");
+
+        let mut utf8 = StackBuf::<4>::new();
+        let _ = write!(utf8, "abécd");
+        assert_eq!(utf8.as_str(), "abé");
     }
 }

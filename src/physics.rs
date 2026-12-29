@@ -915,9 +915,9 @@ impl QuadState {
             0.32 * turtle_strength
         } else if imu_simplified {
             let climb = clampf(self.imu_climb_cmd, -1.0, 1.0);
-            if self.on_ground && climb <= 0.05 {
-                0.0
-            } else if !self.on_ground && climb < -0.1 && self.pos.y <= r_y + 0.28 && self.vel.y <= 0.25 {
+            if (self.on_ground && climb <= 0.05)
+                || (!self.on_ground && climb < -0.1 && self.pos.y <= r_y + 0.28 && self.vel.y <= 0.25)
+            {
                 0.0
             } else {
                 let roll_sin_sq_imu = (right.y * right.y) / (right.y * right.y + up.y * up.y + 0.08);

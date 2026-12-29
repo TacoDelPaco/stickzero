@@ -775,7 +775,7 @@ impl WaylandDisplay {
         true
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn debug_info(&self) -> (bool, bool, usize, usize) {
         (self.use_viewporter, self.use_rgb565, self.buf_w, self.buf_h)
     }
@@ -884,7 +884,7 @@ fn push_wl_string(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&len_with_nul.to_ne_bytes());
     buf.extend_from_slice(bytes);
     buf.push(0);
-    while buf.len() % 4 != 0 {
+    while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
 }

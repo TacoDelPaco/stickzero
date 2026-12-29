@@ -1,37 +1,29 @@
 //! Freestyle collision point penalties and persistent per-map high-score tracking.
 //!
-//! Owned by Workstream D (Game Modes & Scoring Persistence) and called from [`crate::physics`]
-//! and UI renderers.
+//! Called from [`crate::physics`] during flight and from UI renderers for best-score display.
 
 use crate::config::{Config, GameMode};
 use crate::tracks::NUM_TRACKS;
+#[cfg(test)]
 use std::path::Path;
 
 /// Points deducted in Freestyle mode for a hard ground crash or high-speed object slam (`>= 6.5 m/s`).
-#[allow(dead_code)]
 pub const FREESTYLE_CRASH_PENALTY: u32 = 100;
 /// Points deducted in Freestyle mode for a solid object collision (`2.2..6.5 m/s`).
-#[allow(dead_code)]
 pub const FREESTYLE_HIT_PENALTY: u32 = 50;
 /// Points deducted in Freestyle mode for a light grazing object tap or scrape (`< 2.2 m/s`).
-#[allow(dead_code)]
 pub const FREESTYLE_SCRAPE_PENALTY: u32 = 25;
 
 /// Inward impact speed (m/s) at or above which a structure/gate hit counts as a hard slam (`-100`).
-#[allow(dead_code)]
 pub const HARD_SLAM_SPEED_MPS: f32 = 6.5;
 /// Inward impact speed (m/s) at or above which a structure/gate hit counts as a solid hit (`-50`).
-#[allow(dead_code)]
 pub const SOLID_HIT_SPEED_MPS: f32 = 2.2;
 
 /// Cooldown (seconds) applied after a `-100` hard slam / ground crash deduction.
-#[allow(dead_code)]
 pub const CRASH_PENALTY_COOLDOWN_S: f32 = 0.75;
 /// Cooldown (seconds) applied after a `-50` solid object collision deduction.
-#[allow(dead_code)]
 pub const HIT_PENALTY_COOLDOWN_S: f32 = 0.65;
 /// Cooldown (seconds) applied after a `-25` grazing object scrape deduction.
-#[allow(dead_code)]
 pub const SCRAPE_PENALTY_COOLDOWN_S: f32 = 0.55;
 
 /// Snapshot of a collision event evaluated once per physics step for Freestyle penalty deduction.
@@ -87,7 +79,8 @@ pub fn apply_freestyle_collision_penalty(
     if mode != GameMode::Freestyle
         || ev.turtle_active
         || !ev.airborne_or_moving
-        || !(*cooldown <= 0.0)
+        || *cooldown > 0.0
+        || cooldown.is_nan()
         || (!ev.hard_ground_crash && !ev.object_hit)
     {
         return 0;
@@ -156,8 +149,8 @@ pub fn record_and_persist_map_high_score(
 /// Records `score` for `(track_index, mode)` and persists directly to `path` if a new map high score was achieved.
 ///
 /// Zero-allocation fast path: returns `false` with no disk I/O whenever `score <= cfg.top_score(track_index, mode)`.
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub fn record_and_persist_to_path(
     cfg: &mut Config,
     track_index: usize,
@@ -177,15 +170,15 @@ pub fn record_and_persist_to_path(
 }
 
 /// Returns the stored maximum points achieved on `track_index` in `mode`.
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub fn map_high_score(cfg: &Config, track_index: usize, mode: GameMode) -> u32 {
     cfg.top_score(clamp_track_index(track_index), mode)
 }
 
 /// Returns the overall highest points achieved on `track_index` across all game modes.
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub fn map_overall_best_score(cfg: &Config, track_index: usize) -> u32 {
     cfg.max_map_score(clamp_track_index(track_index))
 }
@@ -194,8 +187,8 @@ pub fn map_overall_best_score(cfg: &Config, track_index: usize) -> u32 {
 ///
 /// Returns `"BEST --"` when `best == 0` (no score recorded yet), or `"BEST <score>"` (e.g. `"BEST 750"`).
 /// Maximum output length is 15 bytes (`"BEST 4294967295"`), guaranteed to fit inside `[u8; 16]`.
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub fn format_map_best_badge(best: u32, buf: &mut [u8; 16]) -> &str {
     buf[..5].copy_from_slice(b"BEST ");
     if best == 0 {
@@ -221,7 +214,7 @@ pub fn format_map_best_badge(best: u32, buf: &mut [u8; 16]) -> &str {
 
 /// Resets stored Freestyle and Race high scores for a single map (`Some(track_index)`)
 /// or across all `NUM_TRACKS` maps (`None`), persisting to disk if any non-zero score was cleared.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn reset_map_high_scores(cfg: &mut Config, track_index: Option<usize>) {
     let changed = match track_index {
         Some(raw_idx) => {

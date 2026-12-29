@@ -1,6 +1,6 @@
 //! Gate role classification and theme/style-aware 3D gate color palettes.
 //!
-//! Owned by Workstream C (Maps, Gates & Level Geometry) and consumed read-only by [`crate::renderer`].
+//! Consumed read-only by [`crate::renderer`] when drawing race and freestyle gates.
 
 use crate::config::{RenderStyle, VisualTheme};
 

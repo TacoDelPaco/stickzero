@@ -532,8 +532,10 @@ pub fn probe_hidraw_sidecar(
         return None;
     }
 
-    let mut desc = HidrawReportDescriptor::default();
-    desc.size = desc_size as u32;
+    let mut desc = HidrawReportDescriptor {
+        size: desc_size as u32,
+        ..Default::default()
+    };
     if unsafe { ioctl(fd, hidiocgrdesc(), &mut desc) } < 0 {
         unsafe { close(fd) };
         return None;

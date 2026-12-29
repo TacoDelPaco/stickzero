@@ -5,13 +5,13 @@
 //!   (`/sys/bus/iio/devices/iio:device*`, typically `iio:device0`, `name = "bmi270"`).
 //! - CardputerZero Lite omits the BMI270 IMU (and IMX219 camera).
 //! - BMI270 raw axes in device body frame:
-//!     +raw_x -> bottom edge (keyboard side)
-//!     +raw_y -> right edge
-//!     +raw_z -> out of the LCD screen
+//!   +raw_x -> bottom edge (keyboard side)
+//!   +raw_y -> right edge
+//!   +raw_z -> out of the LCD screen
 //!   Mapped to screen coordinates:
-//!     screen_x = +raw_y  (right)
-//!     screen_y = -raw_x  (up / top edge)
-//!     screen_z = +raw_z  (out of screen; +9.81 m/s^2 when lying flat face-up)
+//!   screen_x = +raw_y  (right)
+//!   screen_y = -raw_x  (up / top edge)
+//!   screen_z = +raw_z  (out of screen; +9.81 m/s^2 when lying flat face-up)
 //!
 //! Each sample opens and reads the IIO sysfs attributes fresh on a dedicated background
 //! thread (matching CardputerZero Compass / zeroSDR / ZeroSky) so Linux `kernfs` always
@@ -369,8 +369,6 @@ pub struct ImuSensor {
     reader: Option<JoinHandle<()>>,
     pub is_lite: bool,
     pub device_name: String,
-    #[allow(dead_code)]
-    pub device_path: String,
     pub latest: ImuSample,
     pub zero_pitch_rad: f32,
     pub zero_roll_rad: f32,
@@ -430,7 +428,6 @@ impl ImuSensor {
                 reader: Some(reader),
                 is_lite,
                 device_name: info.name,
-                device_path: info.dir.to_string_lossy().to_string(),
                 latest: initial,
                 zero_pitch_rad: 0.0,
                 zero_roll_rad: 0.0,
@@ -448,7 +445,6 @@ impl ImuSensor {
                 reader: None,
                 is_lite,
                 device_name: "None".to_string(),
-                device_path: String::new(),
                 latest: ImuSample::default(),
                 zero_pitch_rad: 0.0,
                 zero_roll_rad: 0.0,

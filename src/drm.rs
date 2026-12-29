@@ -836,7 +836,7 @@ pub fn select_candidate_modes(
 /// - `HdmiOutputMode::Hd720p` (Performance): prefers progressive `1280x720@>=50Hz` (2.25x lower
 ///   scanout memory bandwidth), then progressive `PREFERRED@>=50Hz`, then progressive
 ///   `1920x1080@>=50Hz`, then `PREFERRED`, then highest-refresh progressive `<=1920x1080`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn select_best_mode(modes: &[DrmModeModeInfo], hdmi_mode: HdmiOutputMode) -> DrmModeModeInfo {
     select_candidate_modes(modes, hdmi_mode)
         .into_iter()

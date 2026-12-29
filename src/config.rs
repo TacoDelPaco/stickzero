@@ -439,7 +439,7 @@ impl AxisRates {
                 self.expo = if increase {
                     self.expo.saturating_add(10).min(Self::EXPO_MAX)
                 } else {
-                    self.expo.saturating_sub(10).max(Self::EXPO_MIN)
+                    self.expo.saturating_sub(10)
                 };
             }
         }
@@ -1123,7 +1123,7 @@ pub enum DisplayOutput {
 }
 
 impl DisplayOutput {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn name(self) -> &'static str {
         match self {
             Self::Auto => "Auto (Mirror)",
@@ -1415,7 +1415,7 @@ pub enum VtxAntenna {
 }
 
 impl VtxAntenna {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const ALL: [Self; 6] = [
         Self::LinearDipole,
         Self::TrueRcSingularity,
@@ -2128,6 +2128,7 @@ impl Config {
     }
 
     /// Returns the highest score achieved on the given map across all game modes.
+    #[cfg(test)]
     #[inline]
     pub fn max_map_score(&self, track_index: usize) -> u32 {
         let idx = track_index.min(NUM_TRACKS - 1);

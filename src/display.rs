@@ -380,22 +380,52 @@ impl Blitter {
         let x_bytes = self.x_off * 2;
         let mut last_sy = usize::MAX;
 
+        if self.int_scale == Some(1) {
+            for dy in 0..self.out_h {
+                let sy = self.y_lut[dy] as usize;
+                let src_row = &rgb565[sy * src_w..(sy + 1) * src_w];
+                let off = self.origin_byte_offset + (self.y_off + dy) * self.stride + x_bytes;
+                if off + row_bytes <= dst_len {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            src_row.as_ptr() as *const u8,
+                            dst_ptr.add(off),
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
         for dy in 0..self.out_h {
             let sy = self.y_lut[dy] as usize;
             if sy != last_sy {
                 let src_row = &rgb565[sy * src_w..(sy + 1) * src_w];
                 match self.int_scale {
-                    Some(1) => self.row16.copy_from_slice(src_row),
+                    Some(2) => {
+                        for (dst, &px) in self.row16.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
+                            *dst = [px, px];
+                        }
+                    }
+                    Some(3) => {
+                        for (dst, &px) in self.row16.as_chunks_mut::<3>().0.iter_mut().zip(src_row.iter()) {
+                            *dst = [px, px, px];
+                        }
+                    }
+                    Some(4) => {
+                        for (dst, &px) in self.row16.as_chunks_mut::<4>().0.iter_mut().zip(src_row.iter()) {
+                            *dst = [px, px, px, px];
+                        }
+                    }
                     Some(scale) => {
-                        let mut dx = 0;
-                        for &px in src_row {
-                            self.row16[dx..dx + scale].fill(px);
-                            dx += scale;
+                        for (dst, &px) in self.row16.chunks_exact_mut(scale).zip(src_row.iter()) {
+                            dst.fill(px);
                         }
                     }
                     None => {
-                        for (dx, &sx) in self.x_lut.iter().enumerate() {
-                            self.row16[dx] = src_row[sx as usize];
+                        for (dst, &sx) in self.row16.iter_mut().zip(self.x_lut.iter()) {
+                            *dst = src_row[sx as usize];
                         }
                     }
                 }
@@ -433,17 +463,32 @@ impl Blitter {
                             *dst = lut[c as usize];
                         }
                     }
-                    Some(scale) => {
-                        let mut dx = 0;
-                        for &c in src_row {
+                    Some(2) => {
+                        for (dst, &c) in self.row32.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
                             let px = lut[c as usize];
-                            self.row32[dx..dx + scale].fill(px);
-                            dx += scale;
+                            *dst = [px, px];
+                        }
+                    }
+                    Some(3) => {
+                        for (dst, &c) in self.row32.as_chunks_mut::<3>().0.iter_mut().zip(src_row.iter()) {
+                            let px = lut[c as usize];
+                            *dst = [px, px, px];
+                        }
+                    }
+                    Some(4) => {
+                        for (dst, &c) in self.row32.as_chunks_mut::<4>().0.iter_mut().zip(src_row.iter()) {
+                            let px = lut[c as usize];
+                            *dst = [px, px, px, px];
+                        }
+                    }
+                    Some(scale) => {
+                        for (dst, &c) in self.row32.chunks_exact_mut(scale).zip(src_row.iter()) {
+                            dst.fill(lut[c as usize]);
                         }
                     }
                     None => {
-                        for (dx, &sx) in self.x_lut.iter().enumerate() {
-                            self.row32[dx] = lut[src_row[sx as usize] as usize];
+                        for (dst, &sx) in self.row32.iter_mut().zip(self.x_lut.iter()) {
+                            *dst = lut[src_row[sx as usize] as usize];
                         }
                     }
                 }
@@ -508,10 +553,6 @@ pub struct FbDisplay {
     len: usize,
     pub width: usize,
     pub height: usize,
-    #[allow(dead_code)]
-    pub bpp: usize,
-    #[allow(dead_code)]
-    pub device_path: String,
     blitter: Blitter,
 }
 
@@ -600,8 +641,6 @@ impl FbDisplay {
             len,
             width,
             height,
-            bpp,
-            device_path: path.to_string(),
             blitter,
         };
         // Clear letterbox borders on larger HDMI framebuffers.
@@ -897,16 +936,6 @@ impl DisplayManager {
             last_hdmi_connected: connected,
             last_hdmi_error,
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn has_lcd(&self) -> bool {
-        self.lcd.is_some()
-    }
-
-    #[allow(dead_code)]
-    pub fn hdmi_active(&self) -> bool {
-        self.hdmi.is_some()
     }
 
     /// Active software render resolution: uses `hdmi_res` whenever HDMI is active,

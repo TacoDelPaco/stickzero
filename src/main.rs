@@ -138,7 +138,7 @@ fn generate_screenshots(dir: &Path) -> Result<(), String> {
 
     // 1. Main Menu (Monokai default — Steam-sim split-pane over live 3D Meadow Loop)
     renderer.render_main_menu(&cfg, 0, &input, None, 0.8);
-    png::save_rgb565_png(&dir.join("01-main-menu.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("01-main-menu.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 2. Summer Meadow Race Flight (with Analog FX + Betaflight OSD + Trailing Sticks)
     cfg.theme = VisualTheme::Summer;
@@ -158,7 +158,7 @@ fn generate_screenshots(dir: &Path) -> Result<(), String> {
     let sticks = StickInput { throttle: 0.54, yaw: 0.12, pitch: 0.28, roll: 0.22 };
     seed_demo_stick_trail(&mut renderer, sticks);
     renderer.render_flight(&quad, &cfg, track, sticks, 60, 0.9);
-    png::save_rgb565_png(&dir.join("02-meadow-summer.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("02-meadow-summer.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 3. Night Bando Freestyle (Z-buffered concrete ruin + high-contrast night horizon)
     cfg.theme = VisualTheme::Night;
@@ -180,7 +180,7 @@ fn generate_screenshots(dir: &Path) -> Result<(), String> {
     let sticks2 = StickInput { throttle: 0.62, yaw: -0.14, pitch: 0.36, roll: -0.32 };
     seed_demo_stick_trail(&mut renderer, sticks2);
     renderer.render_flight(&q2, &cfg, bando, sticks2, 60, 1.1);
-    png::save_rgb565_png(&dir.join("03-bando-night.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("03-bando-night.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 4. Controller Setup screen (Monokai, connected ELRS radio preview)
     cfg.throttle_mode = ThrottleMode::RcFull;
@@ -189,7 +189,7 @@ fn generate_screenshots(dir: &Path) -> Result<(), String> {
     cfg.aux_turtle = AuxBinding::Axis { code: 7, invert: false };
     let demo_radio = InputManager::demo_radio_for_preview();
     renderer.render_controller_screen(&cfg, &demo_radio, 0, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("04-controller.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("04-controller.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     println!("Saved 4 CardputerZero 320x170 screenshots to {}", dir.display());
     Ok(())
@@ -204,90 +204,90 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     // 1. Monokai Main Menu (Default — stylized STICKZERO logo + Fly Briefing)
     cfg.ui_theme = UiTheme::Monokai;
     renderer.render_main_menu(&cfg, 0, &input, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-main-menu.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-main-menu.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 2. StickTime Main Menu (Track Selector + Minimap)
     cfg.ui_theme = UiTheme::StickTime;
     renderer.render_main_menu(&cfg, 1, &input, None, 0.8);
-    png::save_rgb565_png(&dir.join("sticktime-main-menu.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("sticktime-main-menu.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 3. Monokai Drone Workbench (Telemetry + Live Throttle Curve)
     cfg.ui_theme = UiTheme::Monokai;
     cfg.set_battery_pack(BatteryPack::LavaII680);
     renderer.render_drone_tuning_menu(&cfg, 3, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-drone-tuning.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-drone-tuning.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 4. Monokai Settings — Rates Tab (ALL + independent YAW + manual typing box)
     cfg.flight_mode = FlightMode::Horizon;
     cfg.stick_overlay = StickOverlay::Trails;
     cfg.apply_rate_preset_for(RateAxisTab::All, config::RatesPreset::Normal);
     renderer.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, RateAxisTab::All, None, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-settings-rates.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-settings-rates.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     cfg.set_rate_manual(RateAxisTab::Roll, RateField::Max, "720");
     cfg.set_rate_manual(RateAxisTab::Yaw, RateField::Max, "480");
     renderer.render_settings_menu(&cfg, SettingsTab::Rates, 0, false, RateAxisTab::Yaw, None, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-settings-rates-yaw.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-settings-rates-yaw.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     renderer.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, RateAxisTab::Roll, Some("720"), false, None, 0.0);
-    png::save_rgb565_png(&dir.join("monokai-settings-rates-typing.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-settings-rates-typing.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 5. Monokai Settings — Camera Tab (Live Camera Tilt & FOV Preset Cone)
     let saved_fov = cfg.fov_deg;
     cfg.fov_deg = FovPreset::C03_160.deg();
     renderer.render_settings_menu(&cfg, SettingsTab::Camera, 1, false, RateAxisTab::All, None, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-settings-camera.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-settings-camera.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
     cfg.fov_deg = saved_fov;
 
     // 6. Monokai Settings — System Tab (Display, HDMI Res, LCD on HDMI)
     renderer.render_settings_menu(&cfg, SettingsTab::System, 5, false, RateAxisTab::All, None, false, Some("720p"), 0.8);
-    png::save_rgb565_png(&dir.join("monokai-settings-system.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-settings-system.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 7. Monokai Settings — Flight Tab
     renderer.render_settings_menu(&cfg, SettingsTab::Flight, 1, false, RateAxisTab::All, None, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-settings.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-settings.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 8. Controller Setup — No Controller connected (clean onboarding, zero debug clutter)
     renderer.render_controller_screen(&cfg, &input, 0, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-controller-none.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-controller-none.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 9. Controller Setup — Connected BT/USB Radio (clean gimbals + AUX badges)
     cfg.aux_arm = AuxBinding::Axis { code: 4, invert: false };
     cfg.aux_mode = AuxBinding::Axis { code: 5, invert: false };
     cfg.aux_turtle = AuxBinding::None;
     renderer.render_controller_screen(&cfg, &demo_radio, 0, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-controller-radio.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-controller-radio.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 10. Controller Setup — Connected BT/USB Radio (DEBUG ON: channel bars + raw evdev ABS)
     renderer.render_controller_screen(&cfg, &demo_radio, 4, true, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-controller-debug.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-controller-debug.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 10a. Controller Setup — BT radio with Wi-Fi toggle selected (Wi-Fi OFF = BT lag-free)
     renderer.set_wifi_ui(WifiUi { state: Some(false), auto_paused: false, busy: false });
     renderer.render_controller_screen(&cfg, &demo_radio, 4, false, Some("Wi-Fi OFF: BT lag-free"), 0.8);
-    png::save_rgb565_png(&dir.join("monokai-controller-wifi.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-controller-wifi.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 10a2. Settings — System Tab scrolled to Wi-Fi + BT Auto-WiFi rows
     renderer.set_wifi_ui(WifiUi { state: Some(true), auto_paused: false, busy: false });
     renderer.render_settings_menu(&cfg, SettingsTab::System, 9, false, RateAxisTab::All, None, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-settings-system-wifi.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-settings-system-wifi.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
     renderer.set_wifi_ui(WifiUi { state: Some(false), auto_paused: true, busy: false });
     renderer.render_settings_menu(&cfg, SettingsTab::System, 10, false, RateAxisTab::All, None, false, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-settings-system-autowifi.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-settings-system-autowifi.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 10b. First-time ExpressLRS Bluetooth Setup Briefing modal (320x170 LCD & 640x360 HDMI)
     cfg.bt_briefing_seen = false;
     renderer.render_bt_briefing(&cfg, &demo_radio, true, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-bt-briefing.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-bt-briefing.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
     renderer.set_size(640, 360);
     renderer.render_bt_briefing(&cfg, &demo_radio, false, Some("720p"), 0.8);
-    png::save_rgb565_png(&dir.join("monokai-bt-briefing-640.png"), 640, 360, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-bt-briefing-640.png"), 640, 360, &renderer.fb)?;
     renderer.set_size(SCREEN_W, SCREEN_H);
 
     // 10c. Main Menu DVR card + DVR Library Browser + 60 FPS Replay Player & Export Modal
     renderer.set_dvr_status(false, 4);
     renderer.render_main_menu(&cfg, 3, &input, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-main-dvr.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-main-dvr.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
     let demo_track = &TRACKS[3];
     let mut dq = QuadState::spawn(demo_track, &cfg);
     dq.pos = Vec3::new(-1.5, 4.2, 8.5);
@@ -303,7 +303,7 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
         ReplayEntry { path: None, is_live_buffer: false, header: demo_hdr },
     ];
     renderer.render_dvr_browser(&cfg, &demo_entries, 0, None, None, 0.8);
-    png::save_rgb565_png(&dir.join("monokai-dvr-browser.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-dvr-browser.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
     let demo_clip = ReplayClip {
         header: demo_hdr,
         frames: vec![dvr::ReplayFrame::from_state(&dq, StickInput { throttle: 0.55, yaw: 0.0, pitch: 0.3, roll: -0.2 }); 1440],
@@ -313,9 +313,9 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     dvr_export::encode_rgb565_jpeg(&renderer.fb, SCREEN_W, SCREEN_H, &mut sample_jpg);
     std::fs::write(dir.join("dvr-mjpeg-frame.jpg"), &sample_jpg).map_err(|e| e.to_string())?;
     renderer.render_dvr_player_overlay(&cfg, &demo_clip, 540, false, "1.0x", true, None, None);
-    png::save_rgb565_png(&dir.join("monokai-dvr-player.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-dvr-player.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
     renderer.render_dvr_player_overlay(&cfg, &demo_clip, 540, true, "1.0x", true, Some(("MP4", 420, 720)), None);
-    png::save_rgb565_png(&dir.join("monokai-dvr-export.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("monokai-dvr-export.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 4. Clean zero-overlap Wireframe Bando + Trailing Sticks OSD
     cfg.theme = VisualTheme::Wireframe;
@@ -338,7 +338,7 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     let sticks = StickInput { throttle: 0.52, yaw: 0.25, pitch: 0.34, roll: -0.28 };
     seed_demo_stick_trail(&mut renderer, sticks);
     renderer.render_flight(&q, &cfg, bando, sticks, 60, 0.4);
-    png::save_rgb565_png(&dir.join("wireframe-bando.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("wireframe-bando.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 5. Clean zero-overlap Wireframe Dive Tower + Trailing Sticks OSD
     cfg.track_index = 2;
@@ -357,7 +357,7 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     let sticks_d = StickInput { throttle: 0.58, yaw: -0.22, pitch: 0.40, roll: 0.35 };
     seed_demo_stick_trail(&mut renderer, sticks_d);
     renderer.render_flight(&qd, &cfg, dive, sticks_d, 60, 0.4);
-    png::save_rgb565_png(&dir.join("wireframe-dive-tower.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("wireframe-dive-tower.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 6. CardputerZero IMU Simplified Flight OSD (Summer Meadow, hover-assist vertical gauge + IMU tilt pad)
     cfg.theme = VisualTheme::Summer;
@@ -382,19 +382,19 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.set_dvr_status(true, 1);
     renderer.render_flight(&qi, &cfg, meadow, sticks_i, 60, 0.9);
     renderer.set_dvr_status(false, 1);
-    png::save_rgb565_png(&dir.join("imu-simplified-osd.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("imu-simplified-osd.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 7. Launch Controller Required Warning (No IMU / CardputerZero Lite)
     cfg.ui_theme = UiTheme::Monokai;
     renderer.render_controller_warning(&cfg, &input, None);
-    png::save_rgb565_png(&dir.join("controller-required-warning.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("controller-required-warning.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 8. Settings -> System tab focused on Gfx Style (live 3D Cel-Shaded backdrop)
     cfg.theme = VisualTheme::Summer;
     cfg.render_style = RenderStyle::ComicInk;
     cfg.track_index = 0;
     renderer.render_settings_menu(&cfg, SettingsTab::System, 1, false, RateAxisTab::All, None, false, Some("720p"), 0.8);
-    png::save_rgb565_png(&dir.join("settings-system-gfx-style.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("settings-system-gfx-style.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 9. Meadow Summer comparisons (Analog FX OFF to inspect crisp shading & ink at 320x170 and 640x360)
     cfg.analog_filter = false;
@@ -420,12 +420,12 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
         renderer.set_size(SCREEN_W, SCREEN_H);
         seed_demo_stick_trail(&mut renderer, st_m);
         renderer.render_flight(&qm, &cfg, meadow, st_m, 60, 0.8);
-        png::save_rgb565_png(&dir.join(format!("meadow-summer-{tag}-320.png")), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+        png::save_rgb565_png(&dir.join(format!("meadow-summer-{tag}-320.png")), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
         renderer.set_size(640, 360);
         seed_demo_stick_trail(&mut renderer, st_m);
         renderer.render_flight(&qm, &cfg, meadow, st_m, 60, 1.4);
-        png::save_rgb565_png(&dir.join(format!("meadow-summer-{tag}-640.png")), 640, 360, &*renderer.fb)?;
+        png::save_rgb565_png(&dir.join(format!("meadow-summer-{tag}-640.png")), 640, 360, &renderer.fb)?;
     }
 
     // 10. Evening Meadow & Bando Comic Ink at 640x360
@@ -434,7 +434,7 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.set_size(640, 360);
     seed_demo_stick_trail(&mut renderer, st_m);
     renderer.render_flight(&qm, &cfg, meadow, st_m, 60, 1.4);
-    png::save_rgb565_png(&dir.join("meadow-evening-comic-640.png"), 640, 360, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("meadow-evening-comic-640.png"), 640, 360, &renderer.fb)?;
 
     cfg.theme = VisualTheme::Summer;
     cfg.track_index = 3;
@@ -454,7 +454,7 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     qb.cell_voltage = 3.84;
     seed_demo_stick_trail(&mut renderer, st_m);
     renderer.render_flight(&qb, &cfg, bando, st_m, 60, 1.4);
-    png::save_rgb565_png(&dir.join("bando-summer-comic-640.png"), 640, 360, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("bando-summer-comic-640.png"), 640, 360, &renderer.fb)?;
 
     // 11. Whoop PVC & Playground Summer Cel-Shaded previews at 640x360 + Track Selector minimaps
     cfg.render_style = RenderStyle::CelShaded;
@@ -478,11 +478,11 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.set_size(640, 360);
     seed_demo_stick_trail(&mut renderer, st_m);
     renderer.render_flight(&qpvc, &cfg, whoop_pvc, st_m, 60, 1.2);
-    png::save_rgb565_png(&dir.join("whoop-pvc-summer-640.png"), 640, 360, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("whoop-pvc-summer-640.png"), 640, 360, &renderer.fb)?;
 
     renderer.set_size(SCREEN_W, SCREEN_H);
     renderer.render_main_menu(&cfg, 1, &input, None, 1.4);
-    png::save_rgb565_png(&dir.join("whoop-pvc-menu-320.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("whoop-pvc-menu-320.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     cfg.track_index = 5;
     cfg.game_mode = config::GameMode::Freestyle;
@@ -502,11 +502,11 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     renderer.set_size(640, 360);
     seed_demo_stick_trail(&mut renderer, st_m);
     renderer.render_flight(&qpg, &cfg, playground, st_m, 60, 1.2);
-    png::save_rgb565_png(&dir.join("playground-summer-640.png"), 640, 360, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("playground-summer-640.png"), 640, 360, &renderer.fb)?;
 
     renderer.set_size(SCREEN_W, SCREEN_H);
     renderer.render_main_menu(&cfg, 1, &input, None, 2.2);
-    png::save_rgb565_png(&dir.join("playground-menu-320.png"), SCREEN_W, SCREEN_H, &*renderer.fb)?;
+    png::save_rgb565_png(&dir.join("playground-menu-320.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     println!("Saved CardputerZero preview PNGs to {}", dir.display());
     Ok(())
@@ -866,14 +866,12 @@ fn main() {
                                 dvr_note = Some((e, Instant::now()));
                             }
                         }
-                    } else if act.delete {
-                        if dvr.delete_entry(&dvr_entries[dvr_idx]) {
-                            dvr_entries = dvr.list_entries(dvr_return == AppScreen::Paused);
-                            if dvr_idx >= dvr_entries.len() && !dvr_entries.is_empty() {
-                                dvr_idx = dvr_entries.len() - 1;
-                            }
-                            dvr_note = Some(("Replay deleted".to_string(), Instant::now()));
+                    } else if act.delete && dvr.delete_entry(&dvr_entries[dvr_idx]) {
+                        dvr_entries = dvr.list_entries(dvr_return == AppScreen::Paused);
+                        if dvr_idx >= dvr_entries.len() && !dvr_entries.is_empty() {
+                            dvr_idx = dvr_entries.len() - 1;
                         }
+                        dvr_note = Some(("Replay deleted".to_string(), Instant::now()));
                     }
                 }
                 if dvr_note.as_ref().is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_secs(4)) {

@@ -94,7 +94,7 @@ impl ExportJob {
         prefer_ffmpeg: bool,
     ) -> Self {
         let step = ((clip.header.fps as usize) / (EXPORT_FPS as usize)).max(1);
-        let total = ((clip.frames.len() + step - 1) / step).max(1) as u32;
+        let total = clip.frames.len().div_ceil(step).max(1) as u32;
         let done_frames = Arc::new(AtomicU32::new(0));
         let total_frames = Arc::new(AtomicU32::new(total));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -575,11 +575,11 @@ static JPEG_TABLES: OnceLock<JpegTables> = OnceLock::new();
 fn jpeg_tables() -> &'static JpegTables {
     JPEG_TABLES.get_or_init(|| {
         let mut cos_t = [[0.0f32; 8]; 8];
-        for u in 0..8 {
+        for (u, row) in cos_t.iter_mut().enumerate() {
             let cu = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-            for x in 0..8 {
+            for (x, slot) in row.iter_mut().enumerate() {
                 let angle = ((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0;
-                cos_t[u][x] = 0.5 * cu * angle.cos();
+                *slot = 0.5 * cu * angle.cos();
             }
         }
         let mut inv_qy = [0.0f32; 64];
@@ -706,8 +706,7 @@ fn encode_block(
     }
 
     let mut zz = [0i32; 64];
-    for v in 0..8 {
-        let c = &cos_t[v];
+    for (v, c) in cos_t.iter().enumerate() {
         let vrow = v * 8;
         for u in 0..8 {
             let val = tmp[u] * c[0]
@@ -739,8 +738,7 @@ fn encode_block(
         last_nz -= 1;
     }
     let mut run = 0u8;
-    for i in 1..=last_nz {
-        let v = zz[i];
+    for &v in zz.iter().take(last_nz + 1).skip(1) {
         if v == 0 {
             run += 1;
             if run == 16 {

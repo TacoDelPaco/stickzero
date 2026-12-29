@@ -623,7 +623,7 @@ impl DvrRecorder {
             }
         }
         let mut saved = scan_replay_dir(&self.replay_dir);
-        saved.sort_by(|a, b| b.header.timestamp_secs.cmp(&a.header.timestamp_secs));
+        saved.sort_by_key(|a| std::cmp::Reverse(a.header.timestamp_secs));
         out.extend(saved);
         out
     }
@@ -703,7 +703,7 @@ fn prune_old_replays(dir: &Path, max_keep: usize) {
     if entries.len() <= max_keep {
         return;
     }
-    entries.sort_by(|a, b| b.header.timestamp_secs.cmp(&a.header.timestamp_secs));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.header.timestamp_secs));
     for old in entries.into_iter().skip(max_keep) {
         if let Some(p) = old.path {
             let _ = fs::remove_file(p);
