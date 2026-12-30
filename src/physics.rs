@@ -3817,6 +3817,68 @@ mod tests {
     }
 
     #[test]
+    fn test_mobula6_freestyle_hd_physics() {
+        use crate::config::QuadClass;
+        let track = &TRACKS[0];
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Mobula6FreestyleHD);
+        assert_eq!(cfg.weight_g, 28, "19.6g dry + 8.2g 300mAh = 28g AUW");
+
+        let mut q = QuadState::spawn(track, &cfg);
+        q.armed = true;
+        q.on_ground = false;
+        q.pos = Vec3::new(0.0, 5.0, 0.0);
+        q.vel = Vec3::ZERO;
+        q.rot = Quat::IDENTITY;
+
+        // Calm hover near 32% throttle
+        let hover_stick = StickInput { throttle: 0.32, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..240 {
+            q.step(hover_stick, &mut cfg, track);
+        }
+        assert!(
+            q.vel.y.abs() < 3.5,
+            "Mobula6 Freestyle HD should hover calmly near 32% throttle, got vy={:.2} m/s",
+            q.vel.y
+        );
+
+        // Crisp full-throttle climb
+        let y_hover = q.pos.y;
+        let punch = StickInput { throttle: 1.0, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..120 {
+            q.step(punch, &mut cfg, track);
+        }
+        assert!(q.pos.y > y_hover + 3.0, "Mobula6 HD must climb crisply on full throttle");
+
+        // Drops with weight on throttle cut
+        let vy_before_cut = q.vel.y;
+        let cut = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..360 {
+            q.step(cut, &mut cfg, track);
+        }
+        assert!(
+            q.vel.y < vy_before_cut && q.vel.y < -1.0,
+            "Throttle cut must drop Mobula6 HD cleanly (vy_before={vy_before_cut:.2}, vy_after={:.2}, y={:.2})",
+            q.vel.y,
+            q.pos.y
+        );
+
+        // Cornering bite from 65mm shrouded ducts
+        let mut c2 = Config::default();
+        c2.set_quad(QuadClass::Mobula6FreestyleHD);
+        let mut q2 = QuadState::spawn(track, &c2);
+        q2.armed = true;
+        q2.on_ground = false;
+        q2.pos = Vec3::new(0.0, 5.0, 0.0);
+        q2.vel = Vec3::new(8.0, 0.0, 0.0); // sideward slip
+        q2.rot = Quat::IDENTITY;
+        for _ in 0..60 {
+            q2.step(hover_stick, &mut c2, track);
+        }
+        assert!(q2.vel.x < 5.5, "65mm duct grip/drag should damp lateral slip quickly, got vx={:.2}", q2.vel.x);
+    }
+
+    #[test]
     fn test_crash_flip_works_on_top_of_elevated_object() {
         use crate::tracks::{Structure, StructureColor};
         let mut cfg = Config::default();

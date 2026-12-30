@@ -16,7 +16,7 @@ Inspired by [StickTime-Pi](https://github.com/juricabi/sticktime-pi), StickZero 
   - Voltage sag under load, plus idle VTX drain while disarmed.
   - Motor and ESC core temperature, with an overheat warning and thrust derate (86 °C trigger, 80 °C recovery).
   - Vbat sag compensation and thrust linearization are **not** applied, preserving realistic sag and non-linear throttle curves.
-- **7 quad presets** (Air75 II, Meteor75 Pro II, Mobula7 HD, 65 mm Whoop, 3" Toothpick, 5" Freestyle, 5" Racer), each with matched motor audio. The **Drone Workbench** (`Tab`) tunes battery pack, prop wash, weight, thrust, drag, grip, motor lag, throttle mid/expo, **VTX power**, **VTX channel**, and **FPV antenna**.
+- **8 quad presets** (Air75 II, Meteor75 Pro II, Mobula7 HD, Mobula6 HD, 65 mm Whoop, 3" Toothpick, 5" Freestyle, 5" Racer), each with matched motor audio. The **Drone Workbench** (`Tab`) tunes battery pack, prop wash, weight, thrust, drag, grip, motor lag, throttle mid/expo, **VTX power**, **VTX channel**, and **FPV antenna**.
 
 ### Game modes and scoring
 - **Race / Timed:** the OSD shows lap timing and total elapsed time. Two optional AI rival bots fly a thrust-vector model with attitude slew limits and motor lag, carrying real momentum through corners.
@@ -34,27 +34,27 @@ Inspired by [StickTime-Pi](https://github.com/juricabi/sticktime-pi), StickZero 
 - **Camera profiles** (`Settings → Camera`): Auto, C03, Pinchy Fisheye, Air Cam WDR, and HDZero 720p, with FOV presets from 90° to 173° and props visible at low camera tilt angles.
 - **End-of-flight stats:** Betaflight-style summary opens automatically when the battery pack runs empty.
 - **Render styles & themes:** Cel-Shaded (default), Comic Ink, and Classic. Flight themes: Summer, Evening, Night, and Wireframe. Menu themes: Monokai, StickTime, and **OLED Black** (`#000000`). **OLED Care** (`Settings → System`) adds ±2 px OSD/UI pixel shift, dimmed OSD, and true-black menu backdrops.
-- **Blackbox DVR:** RAM ring-buffer recording, in-app replay viewer, and one-key export (`E`) to `.mp4` via ffmpeg or the built-in pure-Rust MJPEG `.avi` encoder.
+- **Blackbox DVR:** RAM ring-buffer recording, in-app replay viewer (`[Spc]` pause, `[Z/C]` seek), and one-key export (`E`) to `.mp4` via ffmpeg or the built-in pure-Rust MJPEG `.avi` encoder.
 
 ## Controls (CardputerZero keyboard, Fn-free)
 
 | Key | Flight | Menus |
 | --- | --- | --- |
-| `F` / `X` / `Z` / `C` | Left gimbal: throttle up/down, yaw | Navigate |
-| `K` / `N` / `B` / `M` | Right gimbal: pitch fwd/back, roll L/R | — |
+| `F` / `X` / `Z` / `C` | Left gimbal: throttle up/down, yaw | Navigate (`Z/C` toggles mode on `FLY NOW`) |
+| `K` / `N` / `B` / `M` | Right gimbal: pitch fwd/back, roll L/R | `B` AUX binder, `N` next dev (Controller) |
 | `Q` | Arm / disarm | — |
 | `Tab` | Open Drone Workbench | Next tab/row |
 | `T` | Turtle mode (disarmed only) | — |
-| `E` | Cycle flight mode | — |
-| `R` | Respawn | — |
-| `Space` | Re-zero IMU | Select |
+| `E` | Cycle flight mode | Export replay (DVR) |
+| `R` | Respawn | Restart run (Pause) |
+| `Space` | Re-zero IMU | Select / Play-Pause (DVR) |
 | `Esc` short / long (0.7 s) | Pause / exit to APPLaunch | Back |
 
-Controllers: Bluetooth or USB evdev/hidraw devices are hot-plugged (RadioMaster Pocket / EdgeTX, ELRS BLE, Xbox, PlayStation, Switch Pro, 8BitDo). The controller menu includes stick calibration (`C`) and an AUX binder (`B`) for Arm, 3-position Mode, Turtle, and quick Respawn. `BT Auto-WiFi` pauses the shared 2.4 GHz Wi-Fi radio while flying over Bluetooth.
+Controllers: Bluetooth or USB evdev/hidraw devices are hot-plugged (RadioMaster Pocket / EdgeTX, ELRS BLE, Xbox, PlayStation, Switch Pro, 8BitDo). The controller menu includes stick calibration, an AUX binder (`B`) for Arm, 3-position Mode, Turtle, and quick Respawn, and device switching (`N`). `BT Auto-WiFi` pauses the shared 2.4 GHz Wi-Fi radio while flying over Bluetooth.
 
 ## Display output
-- **Modes:** `Auto (Mirror)` (default), `HDMI Only`, and `LCD Only`. HDMI hotplug is checked every 1.5 s (with live DRM connector probing on startup and settings changes).
-- **HDMI output mode** (`Settings → System → HDMI Mode`): progressive **1080p** (default) or **720p** (performance), with automatic fallback across progressive modes, CRTCs, and `RGB565` → `XRGB8888`. Render resolution can be 320×170, 640×360, or 960×540.
+- **Modes:** `Auto (Mirror)` (default, throttles secondary SPI LCD mirroring to 20 Hz while HDMI is active), `HDMI Only`, and `LCD Only`. HDMI hotplug is checked every 1.5 s (with live DRM connector probing on startup and settings changes).
+- **HDMI output mode** (`Settings → System → HDMI Mode`): progressive **1080p** (default) or **720p** (performance), with automatic fallback across progressive modes, CRTCs, and `RGB565` → `XRGB8888`. Render resolution can be 320×170, 640×360, or 960×540, accelerated across all 4 cores with an adaptive 60 FPS resolution guard (`HdmiPerfGuard`) that steps down (`960×540 → 640×360 → 480×270 → 320×170`) under sustained load to protect 60 FPS physics.
 - **Backends, tried in order:** Wayland (`labwc-pi`, `wp_viewporter`), then direct DRM/KMS (with `DPMS=ON`), then fbdev (with unblank and forced mode activation for `fbcon=map:off`). The LCD backlight can stay on, dim to 12%, or turn off while HDMI is active.
 - **Diagnostics & overrides:** run `/usr/share/APPLaunch/bin/stickzero --hdmi-diag` to inspect DRM/Wayland/fbdev HDMI state; override via `STICKZERO_FBDEV`, `STICKZERO_HDMI_BACKEND=wayland|drm|fbdev`, `STICKZERO_BACKLIGHT_DIR`, `STICKZERO_AUDIO_DEV`.
 

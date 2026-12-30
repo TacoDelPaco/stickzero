@@ -754,18 +754,24 @@ impl WaylandDisplay {
         self.blitter
             .blit_rgb565(rgb565, src_w, src_h, dst_ptr, self.buf_size);
 
-        let mut out = Vec::with_capacity(64);
-        // wl_surface::attach(buf_id, 0, 0) [opcode 1]
-        push_msg(&mut out, self.wl_surface_id, 1, &[self.buf_ids[slot], 0, 0]);
-        // wl_surface::damage(0, 0, i32::MAX, i32::MAX) [opcode 2]
-        push_msg(
-            &mut out,
-            self.wl_surface_id,
-            2,
-            &[0, 0, i32::MAX as u32, i32::MAX as u32],
-        );
-        // wl_surface::commit() [opcode 6]
-        push_msg(&mut out, self.wl_surface_id, 6, &[]);
+        let mut out = [0u8; 52];
+        // wl_surface::attach(buf_id, 0, 0) [opcode 1, size 20]
+        let attach_hdr = (20u32 << 16) | 1u32;
+        out[0..4].copy_from_slice(&self.wl_surface_id.to_ne_bytes());
+        out[4..8].copy_from_slice(&attach_hdr.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.buf_ids[slot].to_ne_bytes());
+        // offset x=0, y=0 already zeroed at [12..20]
+        // wl_surface::damage(0, 0, i32::MAX, i32::MAX) [opcode 2, size 24]
+        let damage_hdr = (24u32 << 16) | 2u32;
+        out[20..24].copy_from_slice(&self.wl_surface_id.to_ne_bytes());
+        out[24..28].copy_from_slice(&damage_hdr.to_ne_bytes());
+        // x=0, y=0 already zeroed at [28..36]
+        out[36..40].copy_from_slice(&(i32::MAX as u32).to_ne_bytes());
+        out[40..44].copy_from_slice(&(i32::MAX as u32).to_ne_bytes());
+        // wl_surface::commit() [opcode 6, size 8]
+        let commit_hdr = (8u32 << 16) | 6u32;
+        out[44..48].copy_from_slice(&self.wl_surface_id.to_ne_bytes());
+        out[48..52].copy_from_slice(&commit_hdr.to_ne_bytes());
 
         if send_bytes(self.stream.as_raw_fd(), &out, None).is_err() {
             self.alive = false;

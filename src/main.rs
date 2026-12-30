@@ -25,6 +25,7 @@ mod scoring;
 mod tracks;
 mod wayland;
 mod wifi;
+mod workers;
 
 use audio::AudioEngine;
 use bots::BotSwarm;
@@ -34,7 +35,7 @@ use config::{
     FovPreset, HdmiOutputMode, HdmiResolution, RateAxisTab, RateField, RenderStyle, StickOverlay,
     ThrottleMode, UiTheme, VisualTheme, VtxAntenna, VtxChannel, VtxPower,
 };
-use display::{DisplayManager, SCREEN_H, SCREEN_W};
+use display::{Blitter, DisplayManager, HdmiPerfGuard, PixelLayout, SCREEN_H, SCREEN_W};
 use dvr::{DvrRecorder, ReplayClip, ReplayEntry};
 use dvr_export::ExportJob;
 use input::{FlightControlSource, InputManager};
@@ -115,6 +116,65 @@ fn run_benchmark() {
         println!(
             "StickZero benchmark [{:3}x{:<3} | Style: {:10} | OSD: {:6}] ({} frames Z-buf + 240Hz): {:.3} ms/frame ({:.0} FPS)",
             w, h, style.name(), overlay.name(), FRAMES, ms_per_frame, fps
+        );
+    }
+
+    // Worst-case 960x540 full-FX benchmark (Comic Ink + high detail + sky + analog/VTX filter)
+    {
+        let (w, h) = HdmiResolution::Qhd960.dimensions();
+        renderer.set_size(w, h);
+        cfg.render_style = RenderStyle::ComicInk;
+        cfg.stick_overlay = StickOverlay::Trails;
+        cfg.detail_high = true;
+        cfg.sky_detail = true;
+        cfg.analog_filter = true;
+        cfg.vtx_channel_sim = true;
+        cfg.camera_profile = CameraProfile::HdZero;
+        renderer.reset_stick_trail();
+        let t0 = Instant::now();
+        for f in 0..FRAMES {
+            let phase = (f as f32) * 0.12;
+            let sticks = StickInput {
+                throttle: 0.52 + 0.12 * phase.sin(),
+                yaw: 0.18 * phase.cos(),
+                pitch: 0.22 * (phase * 1.3).sin(),
+                roll: 0.28 * (phase * 0.9).cos(),
+            };
+            for _ in 0..4 {
+                quad.step(sticks, &mut cfg, track);
+            }
+            renderer.render_flight(&quad, &cfg, track, sticks, 60, 1.0);
+        }
+        let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / (FRAMES as f64);
+        println!(
+            "StickZero benchmark [{:3}x{:<3} | Full-FX HDZ | Comic Ink ] ({} frames Z-buf + 240Hz): {:.3} ms/frame ({:.0} FPS)",
+            w, h, FRAMES, ms_per_frame, 1000.0 / ms_per_frame
+        );
+    }
+
+    // 1080p Blitter benchmark (960x540 -> 1920x1080 exact 2x integer scale)
+    {
+        const BLIT_FRAMES: usize = 300;
+        let (sw, sh) = HdmiResolution::Qhd960.dimensions();
+        let (dw, dh) = (1920usize, 1080usize);
+        let mut blitter16 = Blitter::new_for_source(sw, sh, dw, dh, dw * 2, PixelLayout::Rgb565);
+        let mut dst16 = vec![0u8; dw * dh * 2];
+        let t0 = Instant::now();
+        for _ in 0..BLIT_FRAMES {
+            blitter16.blit_rgb565(&renderer.fb, sw, sh, dst16.as_mut_ptr(), dst16.len());
+        }
+        let ms16 = t0.elapsed().as_secs_f64() * 1000.0 / (BLIT_FRAMES as f64);
+
+        let mut blitter32 = Blitter::new_for_source(sw, sh, dw, dh, dw * 4, PixelLayout::xrgb8888());
+        let mut dst32 = vec![0u8; dw * dh * 4];
+        let t1 = Instant::now();
+        for _ in 0..BLIT_FRAMES {
+            blitter32.blit_rgb565(&renderer.fb, sw, sh, dst32.as_mut_ptr(), dst32.len());
+        }
+        let ms32 = t1.elapsed().as_secs_f64() * 1000.0 / (BLIT_FRAMES as f64);
+        println!(
+            "StickZero benchmark [Blit 960x540 -> 1920x1080] RGB565: {:.3} ms | XRGB8888: {:.3} ms ({} frames)",
+            ms16, ms32, BLIT_FRAMES
         );
     }
 }
@@ -579,7 +639,8 @@ fn main() {
     let mut dvr_export: Option<ExportJob> = None;
     let mut dvr_note: Option<(String, Instant)> = None;
     let mut dvr_quad = QuadState::spawn(&TRACKS[cfg.track_index], &cfg);
-    let (init_w, init_h) = display.desired_render_size(cfg.hdmi_resolution);
+    let mut perf_guard = HdmiPerfGuard::new(cfg.hdmi_resolution);
+    let (init_w, init_h) = perf_guard.effective_size(cfg.hdmi_resolution, display.is_hdmi_active());
     let mut renderer = Renderer::with_size(init_w, init_h);
     let mut notice_renderer: Option<Renderer> = None;
     let mut screen = if input.needs_controller_warning() {
@@ -608,6 +669,7 @@ fn main() {
     let target_frame = Duration::from_micros(16_667); // 60 Hz target
     let mut last_frame = Instant::now();
     let mut phys_accum = 0.0_f32;
+    let mut dvr_rec_accum = 0.0_f32;
     let mut fps_counter = 0u32;
     let mut fps_display = 60u32;
     let mut fps_timer = Instant::now();
@@ -616,8 +678,9 @@ fn main() {
 
     while RUNNING.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
-        let dt = (frame_start - last_frame).as_secs_f32().min(0.05);
+        let dt = (frame_start - last_frame).as_secs_f32().min(0.10);
         last_frame = frame_start;
+        let mut flying_render_start: Option<Instant> = None;
 
         display.sync_hotplug(
             cfg.display_output,
@@ -625,7 +688,8 @@ fn main() {
             cfg.hdmi_lcd_backlight,
             false,
         );
-        let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
+        let hdmi_active = display.is_hdmi_active();
+        let (rw, rh) = perf_guard.effective_size(cfg.hdmi_resolution, hdmi_active);
         renderer.set_size(rw, rh);
         let hdmi_tag = display.hdmi_compact_tag();
 
@@ -737,6 +801,8 @@ fn main() {
                     if quad.armed {
                         audio.trigger_arm();
                     }
+                    phys_accum = 0.0;
+                    dvr_rec_accum = 0.0;
                     screen = AppScreen::Flying;
                 }
                 renderer.render_imu_briefing(
@@ -752,24 +818,31 @@ fn main() {
                 if act.down || act.tab_next { menu_idx = (menu_idx + 1) % NUM_MAIN; }
                 if act.left || act.right || act.select {
                     match menu_idx {
-                        0 if act.select => {
-                            quad = QuadState::spawn(&TRACKS[cfg.track_index], &cfg);
-                            quad.control_source = input.control_source();
-                            bots.reset(&TRACKS[cfg.track_index], &cfg);
-                            input.reset_kb_throttle();
-                            if quad.control_source == FlightControlSource::ImuSimplified {
-                                input.recenter_imu();
-                            }
-                            dvr.reset_flight();
-                            renderer.reset_stick_trail();
-                            phys_accum = 0.0;
-                            if quad.control_source == FlightControlSource::ImuSimplified && !cfg.imu_briefing_seen {
-                                screen = AppScreen::ImuBriefing;
-                            } else {
-                                if quad.armed {
-                                    audio.trigger_arm();
+                        0 => {
+                            if act.select {
+                                quad = QuadState::spawn(&TRACKS[cfg.track_index], &cfg);
+                                quad.control_source = input.control_source();
+                                bots.reset(&TRACKS[cfg.track_index], &cfg);
+                                input.reset_kb_throttle();
+                                if quad.control_source == FlightControlSource::ImuSimplified {
+                                    input.recenter_imu();
                                 }
-                                screen = AppScreen::Flying;
+                                dvr.reset_flight();
+                                renderer.reset_stick_trail();
+                                phys_accum = 0.0;
+                                dvr_rec_accum = 0.0;
+                                if quad.control_source == FlightControlSource::ImuSimplified && !cfg.imu_briefing_seen {
+                                    screen = AppScreen::ImuBriefing;
+                                } else {
+                                    if quad.armed {
+                                        audio.trigger_arm();
+                                    }
+                                    screen = AppScreen::Flying;
+                                }
+                            } else {
+                                cfg.game_mode = cfg.game_mode.toggle();
+                                bots.reset(&TRACKS[cfg.track_index], &cfg);
+                                cfg.save();
                             }
                         }
                         1 => {
@@ -987,6 +1060,10 @@ fn main() {
                 const NUM_DRONE: usize = 14;
                 if act.back {
                     cfg.save();
+                    if sub_return == AppScreen::Flying {
+                        phys_accum = 0.0;
+                        dvr_rec_accum = 0.0;
+                    }
                     screen = sub_return;
                 } else {
                     if act.up || act.tab_prev { drone_idx = (drone_idx + NUM_DRONE - 1) % NUM_DRONE; }
@@ -1179,13 +1256,41 @@ fn main() {
                     let prev_score = quad.score;
                     let prev_hit = quad.hit_flash;
                     phys_accum += dt;
-                    while phys_accum >= PHYSICS_DT {
-                        quad.step(sticks, &mut cfg, track);
+                    const MAX_SUBSTEPS: usize = 24;
+                    let mut substeps: usize = 0;
+                    let mut live_sticks = sticks;
+                    while phys_accum >= PHYSICS_DT && substeps < MAX_SUBSTEPS {
+                        if substeps > 0 && substeps.is_multiple_of(4) {
+                            input.refresh_gamepad_axes();
+                            live_sticks = input.flight_sticks(&cfg);
+                            quad.imu_climb_cmd = input.imu_climb_cmd();
+                        }
+                        quad.step(live_sticks, &mut cfg, track);
                         phys_accum -= PHYSICS_DT;
+                        substeps += 1;
                     }
-                    bots.step(dt, track, &cfg, &quad);
+                    if phys_accum >= PHYSICS_DT {
+                        // Drop excess backlog if the system stalled severely (> 100 ms) so
+                        // subsequent frames never spiral into multi-frame catch-up stalls.
+                        phys_accum = 0.0;
+                    }
+
+                    // Keep bot steering smooth by stepping in <= 1/60 s chunks.
+                    const MAX_BOT_DT: f32 = 1.0 / 60.0;
+                    let mut bot_rem = dt;
+                    while bot_rem > 0.0001 {
+                        let step_dt = bot_rem.min(MAX_BOT_DT);
+                        bots.step(step_dt, track, &cfg, &quad);
+                        bot_rem -= step_dt;
+                    }
+
                     // Zero-allocation 60 Hz Blackbox DVR snapshot (auto-saves asynchronously on disarm)
-                    dvr.record_frame(&quad, &cfg, sticks);
+                    const DVR_DT: f32 = 1.0 / 60.0;
+                    dvr_rec_accum = (dvr_rec_accum + dt).min(DVR_DT * 2.0);
+                    while dvr_rec_accum >= DVR_DT {
+                        dvr.record_frame(&quad, &cfg, live_sticks);
+                        dvr_rec_accum -= DVR_DT;
+                    }
                     renderer.set_dvr_status(dvr.is_recording(), dvr_entries.len());
 
                     if quad.score > prev_score {
@@ -1199,12 +1304,13 @@ fn main() {
                         quad.motor_thr,
                         quad.vel.len(),
                         quad.prop_wash_level,
-                        sticks.pitch,
-                        sticks.roll,
+                        live_sticks.pitch,
+                        live_sticks.roll,
                         low_batt,
                     );
                     let r0 = Instant::now();
-                    renderer.render_flight_with_bots(&quad, &cfg, track, sticks, fps_display, last_render_ms, Some(&bots));
+                    flying_render_start = Some(r0);
+                    renderer.render_flight_with_bots(&quad, &cfg, track, live_sticks, fps_display, last_render_ms, Some(&bots));
                     last_render_ms = r0.elapsed().as_secs_f32() * 1000.0;
                 }
             }
@@ -1214,6 +1320,26 @@ fn main() {
                 let sticks = input.flight_sticks(&cfg);
                 if act.back {
                     renderer.clear_pause_backdrop();
+                    phys_accum = 0.0;
+                    dvr_rec_accum = 0.0;
+                    screen = AppScreen::Flying;
+                } else if act.respawn {
+                    renderer.clear_pause_backdrop();
+                    dvr.autosave_async();
+                    dvr.reset_flight();
+                    quad.respawn_at_start(track, &cfg);
+                    quad.control_source = input.control_source();
+                    bots.reset(track, &cfg);
+                    input.reset_kb_throttle();
+                    if quad.control_source == FlightControlSource::ImuSimplified {
+                        input.recenter_imu();
+                    }
+                    renderer.reset_stick_trail();
+                    if quad.armed {
+                        audio.trigger_arm();
+                    }
+                    phys_accum = 0.0;
+                    dvr_rec_accum = 0.0;
                     screen = AppScreen::Flying;
                 } else {
                     if act.up || act.tab_prev { pause_idx = (pause_idx + NUM_PAUSE - 1) % NUM_PAUSE; }
@@ -1222,6 +1348,8 @@ fn main() {
                         match pause_idx {
                             0 => {
                                 renderer.clear_pause_backdrop();
+                                phys_accum = 0.0;
+                                dvr_rec_accum = 0.0;
                                 screen = AppScreen::Flying;
                             }
                             1 => {
@@ -1239,6 +1367,8 @@ fn main() {
                                 if quad.armed {
                                     audio.trigger_arm();
                                 }
+                                phys_accum = 0.0;
+                                dvr_rec_accum = 0.0;
                                 screen = AppScreen::Flying;
                             }
                             2 => {
@@ -1509,8 +1639,12 @@ fn main() {
                                 } else {
                                     cfg.render_style.next()
                                 };
+                                perf_guard.reset_to(cfg.hdmi_resolution);
                             }
-                            (SettingsTab::System, 2) => cfg.detail_high = !cfg.detail_high,
+                            (SettingsTab::System, 2) => {
+                                cfg.detail_high = !cfg.detail_high;
+                                perf_guard.reset_to(cfg.hdmi_resolution);
+                            }
                             (SettingsTab::System, 3) => cfg.sky_detail = !cfg.sky_detail,
                             (SettingsTab::System, 4) => {
                                 cfg.sound_on = !cfg.sound_on;
@@ -1528,7 +1662,8 @@ fn main() {
                                     cfg.hdmi_lcd_backlight,
                                     true,
                                 );
-                                let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
+                                perf_guard.reset_to(cfg.hdmi_resolution);
+                                let (rw, rh) = perf_guard.effective_size(cfg.hdmi_resolution, display.is_hdmi_active());
                                 renderer.set_size(rw, rh);
                             }
                             (SettingsTab::System, 6) => {
@@ -1540,7 +1675,8 @@ fn main() {
                                     cfg.hdmi_lcd_backlight,
                                     true,
                                 );
-                                let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
+                                perf_guard.reset_to(cfg.hdmi_resolution);
+                                let (rw, rh) = perf_guard.effective_size(cfg.hdmi_resolution, display.is_hdmi_active());
                                 renderer.set_size(rw, rh);
                             }
                             (SettingsTab::System, 7) => {
@@ -1549,7 +1685,8 @@ fn main() {
                                 } else {
                                     cfg.hdmi_resolution.next()
                                 };
-                                let (rw, rh) = display.desired_render_size(cfg.hdmi_resolution);
+                                perf_guard.reset_to(cfg.hdmi_resolution);
+                                let (rw, rh) = perf_guard.effective_size(cfg.hdmi_resolution, display.is_hdmi_active());
                                 renderer.set_size(rw, rh);
                             }
                             (SettingsTab::System, 8) => {
@@ -1668,6 +1805,11 @@ fn main() {
                 } else if act.back {
                     cfg.save();
                     screen = AppScreen::MainMenu;
+                } else if act.bind_aux && input.has_controller() {
+                    input.start_aux_wizard(&cfg);
+                } else if act.next_device && multi_dev {
+                    input.cycle_device();
+                    ctrl_note = Some(("Switched controller", Instant::now()));
                 } else {
                     if act.up || act.tab_prev {
                         ctrl_idx = (ctrl_idx + actions.len() - 1) % actions.len();
@@ -1799,6 +1941,10 @@ fn main() {
             cfg.hdmi_lcd_backlight,
             hdmi_notice_fb,
         );
+        if let Some(r0) = flying_render_start {
+            let work_ms = r0.elapsed().as_secs_f32() * 1000.0;
+            perf_guard.record_frame(work_ms, cfg.hdmi_resolution, hdmi_active);
+        }
 
         fps_counter += 1;
         if fps_timer.elapsed() >= Duration::from_secs(1) {

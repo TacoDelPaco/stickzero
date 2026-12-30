@@ -150,6 +150,7 @@ impl BotDrone {
     fn target_speed(quad: QuadClass, diff: BotDifficulty, color_idx: u8, freestyle: bool) -> f32 {
         let class_spd = match quad {
             QuadClass::Whoop65 => 10.5,
+            QuadClass::Mobula6FreestyleHD => 11.5,
             QuadClass::Air75II => 12.5,
             QuadClass::Mobula7FreestyleHD => 13.5,
             QuadClass::Meteor75ProII => 14.0,

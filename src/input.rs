@@ -1039,7 +1039,6 @@ pub struct MenuActions {
     pub tab_next: bool,
     pub open_workbench: bool,
     pub respawn: bool,
-    pub calibrate: bool,
     pub recenter_imu: bool,
     pub toggle_imu: bool,
     pub bind_aux: bool,
@@ -2091,6 +2090,17 @@ impl InputManager {
             || matches!(cfg.aux_respawn, AuxBinding::Button { code: c } if c == code)
     }
 
+    /// Zero-allocation snapshot of latest live gamepad stick axes from the background reader
+    /// thread without clearing button edges, keyboard state, or pending menu actions.
+    #[inline]
+    pub fn refresh_gamepad_axes(&mut self) {
+        if let Some(ref mut gp) = self.gamepad {
+            if let Ok(st) = gp.shared.try_lock() {
+                gp.axes = st.axes;
+            }
+        }
+    }
+
     /// Poll all input devices; call once per frame.
     pub fn poll(&mut self, dt: f32, in_menu: bool, cfg: &Config) {
         self.pending = MenuActions::default();
@@ -2252,13 +2262,10 @@ impl InputManager {
                 set_dir_bit(&mut self.kb_l_left, 1, held);
                 if repeat && in_menu { self.pending.left = true; }
             }
-            // Left Gimbal Right (Yaw Right) + Menu Right / Controller Calibrate
+            // Left Gimbal Right (Yaw Right) + Menu Right
             KEY_C => {
                 set_dir_bit(&mut self.kb_l_right, 0, held);
                 if repeat && in_menu {
-                    if pressed {
-                        self.pending.calibrate = true;
-                    }
                     self.pending.right = true;
                 }
             }
@@ -2717,8 +2724,7 @@ mod tests {
         // Left Gimbal: CardputerZero arrow keys F/X/Z/C and hardware Up/Down/Left/Right
         mgr.process_key_event(KEY_F, 1, false);
         mgr.kb_throttle = (mgr.kb_throttle + 0.5).min(1.0);
-        mgr.process_key_event(KEY_C, 1, false); // Yaw right (must NOT trigger calibrate in flight!)
-        assert!(!mgr.take_menu_actions().calibrate);
+        mgr.process_key_event(KEY_C, 1, false); // Yaw right
         let s1 = mgr.flight_sticks(&cfg);
         assert!(s1.throttle > 0.45);
         assert!(s1.yaw > 0.5, "C should yaw right, got {}", s1.yaw);

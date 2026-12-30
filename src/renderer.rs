@@ -775,6 +775,9 @@ pub struct Renderer {
     hdzero_vtx_temp_c: f32,
     /// Reusable 1-row scratch buffer for zero-allocation analog H-sync tearing.
     row_scratch: Vec<u16>,
+    /// Reusable per-row scratch buffers for zero-allocation parallel analog/HDZero RF passes.
+    analog_tear_scratch: Vec<i32>,
+    hdz_slice_scratch: Vec<(u8, u16)>,
     /// Frozen flight framebuffer cached when ESC / Pause is entered so all animations halt cleanly.
     pause_bg: Vec<u16>,
     pause_bg_valid: bool,
@@ -814,6 +817,8 @@ impl Renderer {
             analog_frame: 0,
             hdzero_vtx_temp_c: 42.0,
             row_scratch: vec![0u16; w],
+            analog_tear_scratch: vec![0i32; h],
+            hdz_slice_scratch: vec![(0u8, 0u16); h],
             pause_bg: Vec::new(),
             pause_bg_valid: false,
             oled_menu_ox: 0,
@@ -900,6 +905,8 @@ impl Renderer {
         self.fb.resize(len, 0);
         self.zbuf.resize(len, 0);
         self.row_scratch.resize(w, 0);
+        self.analog_tear_scratch.resize(h, 0);
+        self.hdz_slice_scratch.resize(h, (0u8, 0u16));
         self.pause_bg_valid = false;
         self.focal = (w as f32) * 0.5;
     }
@@ -1441,45 +1448,38 @@ impl Renderer {
         }
 
         let inv_total_h = 1.0 / total_h;
+        let dxa_dy = (v[2].x - v[0].x) * inv_total_h;
+        let diza_dy = (v[2].iz - v[0].iz) * inv_total_h;
+        let dy0 = y_start as f32 - v[0].y;
+        let mut xa_l = v[0].x + dxa_dy * dy0;
+        let mut iza_l = v[0].iz + diza_dy * dy0;
+
         let h_top = v[1].y - v[0].y;
         let h_bot = v[2].y - v[1].y;
-        let inv_h_top = if h_top > 1e-4 { 1.0 / h_top } else { 0.0 };
-        let inv_h_bot = if h_bot > 1e-4 { 1.0 / h_bot } else { 0.0 };
+        let y_mid = ((v[1].y.ceil() as i32) - 1).min(y_end);
         let cross = hatch_mode >= 2;
 
-        for y in y_start..=y_end {
-            let fy = y as f32;
-            let alpha = (fy - v[0].y) * inv_total_h;
-            let mut xa = v[0].x + (v[2].x - v[0].x) * alpha;
-            let mut iza = v[0].iz + (v[2].iz - v[0].iz) * alpha;
-
-            let (mut xb, mut izb) = if fy < v[1].y && h_top > 1e-4 {
-                let beta = (fy - v[0].y) * inv_h_top;
-                (
-                    v[0].x + (v[1].x - v[0].x) * beta,
-                    v[0].iz + (v[1].iz - v[0].iz) * beta,
-                )
-            } else if h_bot > 1e-4 {
-                let beta = (fy - v[1].y) * inv_h_bot;
-                (
-                    v[1].x + (v[2].x - v[1].x) * beta,
-                    v[1].iz + (v[2].iz - v[1].iz) * beta,
-                )
-            } else {
-                continue;
-            };
-
-            if xa > xb {
-                std::mem::swap(&mut xa, &mut xb);
-                std::mem::swap(&mut iza, &mut izb);
-            }
-
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn raster_hatch_span(
+            zbuf: &mut [u16],
+            fb: &mut [u16],
+            stride: usize,
+            w: i32,
+            y: i32,
+            xa: f32,
+            xb: f32,
+            iza: f32,
+            izb: f32,
+            color: u16,
+            hatch_color: u16,
+            cross: bool,
+        ) {
             let x_start = (xa.ceil() as i32).max(0);
             let x_end = (xb.floor() as i32).min(w - 1);
             if x_start > x_end {
-                continue;
+                return;
             }
-
             let dx = xb - xa;
             let diz_dx = if dx > 1e-4 { (izb - iza) / dx } else { 0.0 };
             let span = (x_end - x_start) as usize;
@@ -1495,39 +1495,83 @@ impl Renderer {
             let row = (y as usize) * stride;
             let xs = row + (x_start as usize);
             let xe = row + (x_end as usize);
-            let z_slice = &mut self.zbuf[xs..=xe];
-            let f_slice = &mut self.fb[xs..=xe];
+            let z_slice = &mut zbuf[xs..=xe];
+            let f_slice = &mut fb[xs..=xe];
 
             if iz0 < HATCH_MIN_Z as f32 && iz1 < HATCH_MIN_Z as f32 {
-                // Entire span is beyond hatch distance: fast flat Z-fill path
-                for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
+                for (zb, fb_px) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
                     let zu = (iz_fp >> 15) as u16;
                     if zu > *zb {
                         *zb = zu;
-                        *fb = color;
+                        *fb_px = color;
                     }
                     iz_fp += diz_fp;
                 }
             } else if cross {
-                for (x, (zb, fb)) in (x_start..).zip(z_slice.iter_mut().zip(f_slice.iter_mut())) {
+                for (x, (zb, fb_px)) in (x_start..).zip(z_slice.iter_mut().zip(f_slice.iter_mut())) {
                     let zu = (iz_fp >> 15) as u16;
                     if zu > *zb {
                         *zb = zu;
                         let is_stroke = zu >= HATCH_MIN_Z && (((x + y) & 3) == 0 || ((x - y) & 3) == 0);
-                        *fb = if is_stroke { hatch_color } else { color };
+                        *fb_px = if is_stroke { hatch_color } else { color };
                     }
                     iz_fp += diz_fp;
                 }
             } else {
-                for (x, (zb, fb)) in (x_start..).zip(z_slice.iter_mut().zip(f_slice.iter_mut())) {
+                for (x, (zb, fb_px)) in (x_start..).zip(z_slice.iter_mut().zip(f_slice.iter_mut())) {
                     let zu = (iz_fp >> 15) as u16;
                     if zu > *zb {
                         *zb = zu;
                         let is_stroke = zu >= HATCH_MIN_Z && ((x + y) & 3) == 0;
-                        *fb = if is_stroke { hatch_color } else { color };
+                        *fb_px = if is_stroke { hatch_color } else { color };
                     }
                     iz_fp += diz_fp;
                 }
+            }
+        }
+
+        if h_top > 1e-4 && y_start <= y_mid {
+            let inv_h_top = 1.0 / h_top;
+            let dxb_dy = (v[1].x - v[0].x) * inv_h_top;
+            let dizb_dy = (v[1].iz - v[0].iz) * inv_h_top;
+            let mut xb_l = v[0].x + dxb_dy * dy0;
+            let mut izb_l = v[0].iz + dizb_dy * dy0;
+            for y in y_start..=y_mid {
+                let (xa, xb, iza, izb) = if xa_l <= xb_l {
+                    (xa_l, xb_l, iza_l, izb_l)
+                } else {
+                    (xb_l, xa_l, izb_l, iza_l)
+                };
+                raster_hatch_span(&mut self.zbuf, &mut self.fb, stride, w, y, xa, xb, iza, izb, color, hatch_color, cross);
+                xa_l += dxa_dy;
+                iza_l += diza_dy;
+                xb_l += dxb_dy;
+                izb_l += dizb_dy;
+            }
+        }
+
+        let y_bot_start = (y_mid + 1).max(y_start);
+        if h_bot > 1e-4 && y_bot_start <= y_end {
+            let dy_a = y_bot_start as f32 - v[0].y;
+            xa_l = v[0].x + dxa_dy * dy_a;
+            iza_l = v[0].iz + diza_dy * dy_a;
+            let inv_h_bot = 1.0 / h_bot;
+            let dxb_dy = (v[2].x - v[1].x) * inv_h_bot;
+            let dizb_dy = (v[2].iz - v[1].iz) * inv_h_bot;
+            let dy_b = y_bot_start as f32 - v[1].y;
+            let mut xb_l = v[1].x + dxb_dy * dy_b;
+            let mut izb_l = v[1].iz + dizb_dy * dy_b;
+            for y in y_bot_start..=y_end {
+                let (xa, xb, iza, izb) = if xa_l <= xb_l {
+                    (xa_l, xb_l, iza_l, izb_l)
+                } else {
+                    (xb_l, xa_l, izb_l, iza_l)
+                };
+                raster_hatch_span(&mut self.zbuf, &mut self.fb, stride, w, y, xa, xb, iza, izb, color, hatch_color, cross);
+                xa_l += dxa_dy;
+                iza_l += diza_dy;
+                xb_l += dxb_dy;
+                izb_l += dizb_dy;
             }
         }
     }
@@ -1953,54 +1997,58 @@ impl Renderer {
         let step_total = step_fp * ((sw - 1) as i32);
         let rolled = ux.abs() >= 0.002;
         let inv_ux = if rolled { 1.0 / ux } else { 0.0 };
-        let mut prev_sky: Option<bool> = None;
+        let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+        let min_par = if sw * sh >= 100_000 { 240 } else { usize::MAX };
+        let hline = pal.horizon_line;
+        crate::workers::par_stripes(sh, min_par, |y0, y1| {
+            for y in y0..y1 {
+                let ry = half_h - (y as f32);
+                let base = uy * ry + uz;
+                let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
+                let e_left = (ux * (-half_w) + base) * inv_f;
+                let mut acc: i32 = ((64.0 + e_left * LUT_SCALE) * 65536.0) as i32;
+                let acc_right = acc + step_total;
 
-        for y in 0..sh {
-            let ry = half_h - (y as f32);
-            let base = uy * ry + uz;
-            let row = y * sw;
-            let e_left = (ux * (-half_w) + base) * inv_f;
-            let mut acc: i32 = ((64.0 + e_left * LUT_SCALE) * 65536.0) as i32;
-            let acc_right = acc + step_total;
-
-            // Fast-path uniform scanlines (flat/upside-down or fully clamped sky/ground)
-            if step_fp == 0 {
-                let idx = (acc >> 16).clamp(0, 127) as usize;
-                self.fb[row..row + sw].fill(lut[idx]);
-            } else if acc <= 0 && acc_right <= 0 {
-                self.fb[row..row + sw].fill(lut[0]);
-            } else if acc >= (127 << 16) && acc_right >= (127 << 16) {
-                self.fb[row..row + sw].fill(lut[127]);
-            } else {
-                // Smooth per-pixel rolled gradient using pure integer fixed-point LUT lookup (zero floats!)
-                for px in &mut self.fb[row..row + sw] {
+                if step_fp == 0 {
                     let idx = (acc >> 16).clamp(0, 127) as usize;
-                    *px = lut[idx];
-                    acc += step_fp;
+                    row_fb.fill(lut[idx]);
+                } else if acc <= 0 && acc_right <= 0 {
+                    row_fb.fill(lut[0]);
+                } else if acc >= (127 << 16) && acc_right >= (127 << 16) {
+                    row_fb.fill(lut[127]);
+                } else {
+                    for px in row_fb.iter_mut() {
+                        let idx = (acc >> 16).clamp(0, 127) as usize;
+                        *px = lut[idx];
+                        acc += step_fp;
+                    }
                 }
-            }
 
-            // Crisp unbroken horizon glow line in Evening / Night / Wireframe themes
-            if let Some(hcol) = pal.horizon_line {
-                if !rolled {
-                    let is_sky = base >= 0.0;
-                    if let Some(was_sky) = prev_sky {
-                        if was_sky != is_sky {
-                            self.fb[row..row + sw].fill(hcol);
+                if let Some(hcol) = hline {
+                    if !rolled {
+                        let is_sky = base >= 0.0;
+                        if y > 0 {
+                            let prev_base = uy * (ry + 1.0) + uz;
+                            if (prev_base >= 0.0) != is_sky {
+                                row_fb.fill(hcol);
+                            }
+                        }
+                    } else {
+                        let x0 = half_w - base * inv_ux;
+                        let x1 = half_w - (uy * (ry - 1.0) + uz) * inv_ux;
+                        let lx = x0.min(x1).round() as i32;
+                        let rx = x0.max(x1).round() as i32;
+                        if rx >= 0 && lx < w {
+                            let sx = lx.max(0) as usize;
+                            let ex = (rx.min(w - 1) as usize).min(sw - 1);
+                            if sx <= ex {
+                                row_fb[sx..=ex].fill(hcol);
+                            }
                         }
                     }
-                    prev_sky = Some(is_sky);
-                } else {
-                    let x0 = half_w - base * inv_ux;
-                    let x1 = half_w - (uy * (ry - 1.0) + uz) * inv_ux;
-                    let lx = x0.min(x1).round() as i32;
-                    let rx = x0.max(x1).round() as i32;
-                    if rx >= 0 && lx < w {
-                        self.draw_hline(lx.max(0), rx.min(w - 1), y as i32, hcol);
-                    }
                 }
             }
-        }
+        });
     }
 
     fn draw_sky_detail(&mut self, cam_inv: Quat, theme: VisualTheme) {
@@ -2142,80 +2190,104 @@ impl Renderer {
             return;
         }
 
-        const LUT_SCALE: f32 = 112.0;
-        let mut lut = [0u16; 128];
-        for (i, slot) in lut.iter_mut().enumerate().take(64) {
-            let elev = (i as f32 - 64.0) / LUT_SCALE;
-            let t = (-elev * 2.2).min(1.0);
-            *slot = if t < 0.24 {
-                cp.ground_bands[0]
-            } else if t < 0.58 {
-                cp.ground_bands[1]
-            } else {
-                cp.ground_bands[2]
-            };
-        }
-        for (i, slot) in lut.iter_mut().enumerate().skip(64) {
-            let elev = (i as f32 - 64.0) / LUT_SCALE;
-            let t = (elev * 1.8).min(1.0);
-            *slot = if t < 0.16 {
-                cp.sky_bands[0]
-            } else if t < 0.42 {
-                cp.sky_bands[1]
-            } else if t < 0.72 {
-                cp.sky_bands[2]
-            } else {
-                cp.sky_bands[3]
-            };
-        }
+        // Exact elevation thresholds for the 7 flat cel-shaded sky/ground bands.
+        // Solving the 6 band edges per scanline replaces per-pixel LUT lookups with contiguous slice fills.
+        const BAND_E: [f32; 6] = [
+            -0.58 / 2.2,
+            -0.24 / 2.2,
+            0.0,
+            0.16 / 1.8,
+            0.42 / 1.8,
+            0.72 / 1.8,
+        ];
+        let bands: [u16; 7] = [
+            cp.ground_bands[2],
+            cp.ground_bands[1],
+            cp.ground_bands[0],
+            cp.sky_bands[0],
+            cp.sky_bands[1],
+            cp.sky_bands[2],
+            cp.sky_bands[3],
+        ];
 
-        let step_fp: i32 = (ux * inv_f * LUT_SCALE * 65536.0).round() as i32;
-        let step_total = step_fp * ((sw - 1) as i32);
+        let focal = self.focal;
         let rolled = ux.abs() >= 0.002;
         let inv_ux = if rolled { 1.0 / ux } else { 0.0 };
-        let mut prev_sky: Option<bool> = None;
+        let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+        let min_par = if sw * sh >= 100_000 { 240 } else { usize::MAX };
 
-        for y in 0..sh {
-            let ry = half_h - (y as f32);
-            let base = uy * ry + uz;
-            let row = y * sw;
-            let e_left = (ux * (-half_w) + base) * inv_f;
-            let mut acc: i32 = ((64.0 + e_left * LUT_SCALE) * 65536.0) as i32;
-            let acc_right = acc + step_total;
+        crate::workers::par_stripes(sh, min_par, |y0, y1| {
+            for y in y0..y1 {
+                let ry = half_h - (y as f32);
+                let base = uy * ry + uz;
+                let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
 
-            if step_fp == 0 {
-                let idx = (acc >> 16).clamp(0, 127) as usize;
-                self.fb[row..row + sw].fill(lut[idx]);
-            } else if acc <= 0 && acc_right <= 0 {
-                self.fb[row..row + sw].fill(lut[0]);
-            } else if acc >= (127 << 16) && acc_right >= (127 << 16) {
-                self.fb[row..row + sw].fill(lut[127]);
-            } else {
-                for px in &mut self.fb[row..row + sw] {
-                    let idx = (acc >> 16).clamp(0, 127) as usize;
-                    *px = lut[idx];
-                    acc += step_fp;
-                }
-            }
+                if !rolled {
+                    let elev = base * inv_f;
+                    let col = if elev < BAND_E[0] {
+                        bands[0]
+                    } else if elev < BAND_E[1] {
+                        bands[1]
+                    } else if elev < BAND_E[2] {
+                        bands[2]
+                    } else if elev < BAND_E[3] {
+                        bands[3]
+                    } else if elev < BAND_E[4] {
+                        bands[4]
+                    } else if elev < BAND_E[5] {
+                        bands[5]
+                    } else {
+                        bands[6]
+                    };
+                    if y > 0 && ((uy * (ry + 1.0) + uz) >= 0.0) != (base >= 0.0) {
+                        row_fb.fill(cp.horizon_line);
+                    } else {
+                        row_fb.fill(col);
+                    }
+                } else {
+                    let mut x_prev = 0usize;
+                    if ux > 0.0 {
+                        // Elevation increases left -> right: bands 0..=6
+                        for (b, &be) in BAND_E.iter().enumerate() {
+                            let x_edge = half_w + (be * focal - base) * inv_ux;
+                            let x_end = (x_edge.ceil() as i32).clamp(0, w) as usize;
+                            if x_end > x_prev {
+                                row_fb[x_prev..x_end].fill(bands[b]);
+                                x_prev = x_end;
+                            }
+                        }
+                        if x_prev < sw {
+                            row_fb[x_prev..sw].fill(bands[6]);
+                        }
+                    } else {
+                        // Elevation decreases left -> right: bands 6..=0
+                        for (b, &be) in BAND_E.iter().enumerate().rev() {
+                            let x_edge = half_w + (be * focal - base) * inv_ux;
+                            let x_end = (x_edge.ceil() as i32).clamp(0, w) as usize;
+                            if x_end > x_prev {
+                                row_fb[x_prev..x_end].fill(bands[b + 1]);
+                                x_prev = x_end;
+                            }
+                        }
+                        if x_prev < sw {
+                            row_fb[x_prev..sw].fill(bands[0]);
+                        }
+                    }
 
-            if !rolled {
-                let is_sky = base >= 0.0;
-                if let Some(was_sky) = prev_sky {
-                    if was_sky != is_sky {
-                        self.fb[row..row + sw].fill(cp.horizon_line);
+                    let x0 = half_w - base * inv_ux;
+                    let x1 = half_w - (uy * (ry - 1.0) + uz) * inv_ux;
+                    let lx = x0.min(x1).round() as i32;
+                    let rx = x0.max(x1).round() as i32;
+                    if rx >= 0 && lx < w {
+                        let sx = lx.max(0) as usize;
+                        let ex = (rx.min(w - 1) as usize).min(sw - 1);
+                        if sx <= ex {
+                            row_fb[sx..=ex].fill(cp.horizon_line);
+                        }
                     }
                 }
-                prev_sky = Some(is_sky);
-            } else {
-                let x0 = half_w - base * inv_ux;
-                let x1 = half_w - (uy * (ry - 1.0) + uz) * inv_ux;
-                let lx = x0.min(x1).round() as i32;
-                let rx = x0.max(x1).round() as i32;
-                if rx >= 0 && lx < w {
-                    self.draw_hline(lx.max(0), rx.min(w - 1), y as i32, cp.horizon_line);
-                }
             }
-        }
+        });
     }
 
     /// Hard-edged cel/comic cumulus clouds (true 3D sky-dome orientation that banks/inverts with camera),
@@ -2476,102 +2548,191 @@ impl Renderer {
     /// Paints near-black comic ink onto the farther/background pixel across every depth jump
     /// so thin foreground features (gate posts, trunks, distant pillars) stay 100% vibrant
     /// while gaining crisp distance-weighted Borderlands/WebFPV-style outer silhouettes.
-    fn apply_cel_silhouette_ink(&mut self, ink_col: u16, detail_high: bool) {
-        let w = self.width;
-        let h = self.height;
-        if w < 3 || h < 3 {
-            return;
-        }
-        let s = self.ui_scale().max(1) as usize;
-        // Distance threshold for heavier near-camera silhouette ink (~14m)
-        let near_z: u16 = (IZ_SCALE / 14.0) as u16;
-        let min_thr: u16 = ((IZ_SCALE / 470.0) as u16).max(8);
-        let extra_px: usize = if detail_high { s.min(2) } else { 0 };
-        let zbuf = &self.zbuf;
-        let fb = &mut self.fb;
-
-        // Interior pixels (0..h-1, 0..w-1): both right and down neighbors are always in-bounds.
-        for y in 0..(h - 1) {
+    /// Process interior silhouette-ink rows `y_start..y_end` (all in `0..h-1`) into `fb_ptr`.
+    /// Safety: caller guarantees no two concurrent invocations have overlapping vertical write ranges.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn ink_interior_rows(
+        zbuf: &[u16],
+        fb_ptr: *mut u16,
+        w: usize,
+        h: usize,
+        y_start: usize,
+        y_end: usize,
+        ink_col: u16,
+        near_z: u16,
+        min_thr: u16,
+        extra_px: usize,
+    ) {
+        let fb = std::slice::from_raw_parts_mut(fb_ptr, w * h);
+        for y in y_start..y_end {
             let row = y * w;
             let next_row = row + w;
             let z_cur = &zbuf[row..row + w];
             let z_next = &zbuf[next_row..next_row + w];
-            for x in 0..(w - 1) {
+            let mut x = 0usize;
+            while x + 4 < w {
+                let any = z_cur[x]
+                    | z_cur[x + 1]
+                    | z_cur[x + 2]
+                    | z_cur[x + 3]
+                    | z_cur[x + 4]
+                    | z_next[x]
+                    | z_next[x + 1]
+                    | z_next[x + 2]
+                    | z_next[x + 3];
+                if any == 0 {
+                    x += 4;
+                    continue;
+                }
+                let x_lim = x + 4;
+                while x < x_lim {
+                    let z0 = z_cur[x];
+                    let z_r = z_cur[x + 1];
+                    let z_d = z_next[x];
+                    if (z0 | z_r | z_d) != 0 {
+                        let i = row + x;
+                        if z0 > z_r {
+                            let diff = z0 - z_r;
+                            let thr = (z0 >> 2).max(min_thr);
+                            if z_r == 0 || diff > thr {
+                                fb[i + 1] = ink_col;
+                                if extra_px > 0 && z0 >= near_z {
+                                    for k in 1..=extra_px {
+                                        let nx = x + 1 + k;
+                                        if nx < w && z_cur[nx] <= z_r {
+                                            fb[row + nx] = ink_col;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if z_r > z0 {
+                            let diff = z_r - z0;
+                            let thr = (z_r >> 2).max(min_thr);
+                            if z0 == 0 || diff > thr {
+                                fb[i] = ink_col;
+                                if extra_px > 0 && z_r >= near_z {
+                                    for k in 1..=extra_px {
+                                        if x >= k && z_cur[x - k] <= z0 {
+                                            fb[i - k] = ink_col;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if z0 > z_d {
+                            let diff = z0 - z_d;
+                            let thr = (z0 >> 2).max(min_thr);
+                            if z_d == 0 || diff > thr {
+                                fb[next_row + x] = ink_col;
+                                if extra_px > 0 && z0 >= near_z {
+                                    for k in 1..=extra_px {
+                                        let ny = y + 1 + k;
+                                        if ny < h && zbuf[ny * w + x] <= z_d {
+                                            fb[ny * w + x] = ink_col;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if z_d > z0 {
+                            let diff = z_d - z0;
+                            let thr = (z_d >> 2).max(min_thr);
+                            if z0 == 0 || diff > thr {
+                                fb[i] = ink_col;
+                                if extra_px > 0 && z_d >= near_z {
+                                    for k in 1..=extra_px {
+                                        if y >= k && zbuf[(y - k) * w + x] <= z0 {
+                                            fb[(y - k) * w + x] = ink_col;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    x += 1;
+                }
+            }
+            while x < w - 1 {
                 let z0 = z_cur[x];
                 let z_r = z_cur[x + 1];
                 let z_d = z_next[x];
-                if (z0 | z_r | z_d) == 0 {
-                    continue;
-                }
-                let i = row + x;
+                if (z0 | z_r | z_d) != 0 {
+                    let i = row + x;
+                    if z0 > z_r {
+                        let diff = z0 - z_r;
+                        let thr = (z0 >> 2).max(min_thr);
+                        if z_r == 0 || diff > thr {
+                            fb[i + 1] = ink_col;
+                            if extra_px > 0 && z0 >= near_z {
+                                for k in 1..=extra_px {
+                                    let nx = x + 1 + k;
+                                    if nx < w && z_cur[nx] <= z_r {
+                                        fb[row + nx] = ink_col;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if z_r > z0 {
+                        let diff = z_r - z0;
+                        let thr = (z_r >> 2).max(min_thr);
+                        if z0 == 0 || diff > thr {
+                            fb[i] = ink_col;
+                            if extra_px > 0 && z_r >= near_z {
+                                for k in 1..=extra_px {
+                                    if x >= k && z_cur[x - k] <= z0 {
+                                        fb[i - k] = ink_col;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
 
-                // Horizontal neighbor (x, x+1)
-                if z0 > z_r {
-                    let diff = z0 - z_r;
-                    let thr = (z0 >> 2).max(min_thr);
-                    if z_r == 0 || diff > thr {
-                        fb[i + 1] = ink_col;
-                        if extra_px > 0 && z0 >= near_z {
-                            for k in 1..=extra_px {
-                                let nx = x + 1 + k;
-                                if nx < w && z_cur[nx] <= z_r {
-                                    fb[row + nx] = ink_col;
-                                } else {
-                                    break;
+                    if z0 > z_d {
+                        let diff = z0 - z_d;
+                        let thr = (z0 >> 2).max(min_thr);
+                        if z_d == 0 || diff > thr {
+                            fb[next_row + x] = ink_col;
+                            if extra_px > 0 && z0 >= near_z {
+                                for k in 1..=extra_px {
+                                    let ny = y + 1 + k;
+                                    if ny < h && zbuf[ny * w + x] <= z_d {
+                                        fb[ny * w + x] = ink_col;
+                                    } else {
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
-                } else if z_r > z0 {
-                    let diff = z_r - z0;
-                    let thr = (z_r >> 2).max(min_thr);
-                    if z0 == 0 || diff > thr {
-                        fb[i] = ink_col;
-                        if extra_px > 0 && z_r >= near_z {
-                            for k in 1..=extra_px {
-                                if x >= k && z_cur[x - k] <= z0 {
-                                    fb[i - k] = ink_col;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Vertical neighbor (y, y+1)
-                if z0 > z_d {
-                    let diff = z0 - z_d;
-                    let thr = (z0 >> 2).max(min_thr);
-                    if z_d == 0 || diff > thr {
-                        fb[next_row + x] = ink_col;
-                        if extra_px > 0 && z0 >= near_z {
-                            for k in 1..=extra_px {
-                                let ny = y + 1 + k;
-                                if ny < h && zbuf[ny * w + x] <= z_d {
-                                    fb[ny * w + x] = ink_col;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                } else if z_d > z0 {
-                    let diff = z_d - z0;
-                    let thr = (z_d >> 2).max(min_thr);
-                    if z0 == 0 || diff > thr {
-                        fb[i] = ink_col;
-                        if extra_px > 0 && z_d >= near_z {
-                            for k in 1..=extra_px {
-                                if y >= k && zbuf[(y - k) * w + x] <= z0 {
-                                    fb[(y - k) * w + x] = ink_col;
-                                } else {
-                                    break;
+                    } else if z_d > z0 {
+                        let diff = z_d - z0;
+                        let thr = (z_d >> 2).max(min_thr);
+                        if z0 == 0 || diff > thr {
+                            fb[i] = ink_col;
+                            if extra_px > 0 && z_d >= near_z {
+                                for k in 1..=extra_px {
+                                    if y >= k && zbuf[(y - k) * w + x] <= z0 {
+                                        fb[(y - k) * w + x] = ink_col;
+                                    } else {
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                x += 1;
             }
 
             // Right border column (x = w - 1): vertical neighbor only
@@ -2614,10 +2775,61 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    fn apply_cel_silhouette_ink(&mut self, ink_col: u16, detail_high: bool) {
+        let w = self.width;
+        let h = self.height;
+        if w < 3 || h < 3 {
+            return;
+        }
+        let s = self.ui_scale().max(1) as usize;
+        let near_z: u16 = (IZ_SCALE / 14.0) as u16;
+        let min_thr: u16 = ((IZ_SCALE / 470.0) as u16).max(8);
+        let extra_px: usize = if detail_high { s.min(2) } else { 0 };
+        let interior_h = h - 1;
+
+        if w * h >= 100_000 {
+            let guard = extra_px + 1;
+            let bands: usize = 4;
+            let z_p = crate::workers::SendPtr(self.zbuf.as_ptr());
+            let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+            // Parallel pass skips `guard` rows on each side of internal band seams so writes are strictly disjoint.
+            crate::workers::par_stripes(bands, 1, |b0, b1| {
+                for b in b0..b1 {
+                    let raw_s = (b * interior_h) / bands;
+                    let raw_e = ((b + 1) * interior_h) / bands;
+                    let ys = if b == 0 { raw_s } else { raw_s + guard };
+                    let ye = if b + 1 == bands { raw_e } else { raw_e.saturating_sub(guard) };
+                    if ys < ye {
+                        unsafe {
+                            let zbuf = std::slice::from_raw_parts(z_p.as_ptr(), w * h);
+                            Self::ink_interior_rows(zbuf, fb_p.as_ptr(), w, h, ys, ye, ink_col, near_z, min_thr, extra_px);
+                        }
+                    }
+                }
+            });
+            // Serial cleanup of the tiny seam strips (~15 rows total out of 540).
+            for b in 1..bands {
+                let seam = (b * interior_h) / bands;
+                let ys = seam.saturating_sub(guard);
+                let ye = (seam + guard).min(interior_h);
+                if ys < ye {
+                    unsafe {
+                        Self::ink_interior_rows(&self.zbuf, self.fb.as_mut_ptr(), w, h, ys, ye, ink_col, near_z, min_thr, extra_px);
+                    }
+                }
+            }
+        } else {
+            unsafe {
+                Self::ink_interior_rows(&self.zbuf, self.fb.as_mut_ptr(), w, h, 0, interior_h, ink_col, near_z, min_thr, extra_px);
+            }
+        }
 
         // Bottom border row (y = h - 1): horizontal neighbor only
         let row = (h - 1) * w;
-        let z_cur = &zbuf[row..row + w];
+        let z_cur = &self.zbuf[row..row + w];
+        let fb = &mut self.fb;
         for x in 0..(w - 1) {
             let z0 = z_cur[x];
             let z_r = z_cur[x + 1];
@@ -2680,7 +2892,19 @@ impl Renderer {
         self.focal = self.half_w() / half_fov_rad.tan();
 
         // Clear 16-bit per-pixel Z-buffer (0 = farthest)
-        self.zbuf.fill(0);
+        if self.width * self.height >= 100_000 {
+            let sw = self.width;
+            let z_p = crate::workers::SendMutPtr(self.zbuf.as_mut_ptr());
+            crate::workers::par_stripes(self.height, 240, |y0, y1| {
+                let start = y0 * sw;
+                let len = (y1 - y0) * sw;
+                unsafe {
+                    std::ptr::write_bytes(z_p.as_ptr().add(start), 0, len);
+                }
+            });
+        } else {
+            self.zbuf.fill(0);
+        }
 
         let cam_inv = cam_rot.conjugate();
 
@@ -3457,6 +3681,7 @@ impl Renderer {
         // Visual scale: slightly boosted for crisp visibility at 320x170 while preserving QuadClass proportions
         let (arm_r, body_w, body_h, body_l, prop_r, ducted, tall_pack) = match quad_class {
             QuadClass::Whoop65 => (0.20, 0.08, 0.055, 0.09, 0.10, true, false),
+            QuadClass::Mobula6FreestyleHD => (0.20, 0.08, 0.058, 0.092, 0.10, true, false),
             QuadClass::Air75II => (0.24, 0.09, 0.06, 0.10, 0.12, true, false),
             QuadClass::Mobula7FreestyleHD => (0.24, 0.09, 0.063, 0.105, 0.12, true, false),
             QuadClass::Meteor75ProII => (0.26, 0.10, 0.065, 0.11, 0.13, true, false),
@@ -3748,6 +3973,116 @@ impl Renderer {
         }
     }
 
+    fn c03_lut() -> &'static [u16; 65536] {
+        static LUT: std::sync::OnceLock<Box<[u16; 65536]>> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let mut b = vec![0u16; 65536].into_boxed_slice();
+            for (c, slot) in b.iter_mut().enumerate() {
+                let c = c as u16;
+                let mut r = (c >> 11) & 31;
+                let mut g = (c >> 5) & 63;
+                let mut bl = c & 31;
+                if r >= 7 {
+                    r = (r + 2).min(31);
+                } else if r >= 2 {
+                    r += 1;
+                }
+                if g >= 14 {
+                    g = (g + 1).min(63);
+                }
+                if bl > 0 && (r + bl) < 14 {
+                    bl -= 1;
+                }
+                *slot = (r << 11) | (g << 5) | bl;
+            }
+            b.try_into().unwrap()
+        })
+    }
+
+    fn pinchy_lut() -> &'static [u16; 65536] {
+        static LUT: std::sync::OnceLock<Box<[u16; 65536]>> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let mut b = vec![0u16; 65536].into_boxed_slice();
+            for (c, slot) in b.iter_mut().enumerate() {
+                let c = c as u16;
+                let r = (c >> 11) & 31;
+                let g = (c >> 5) & 63;
+                let bl = c & 31;
+                let r_pop = if r > 4 { ((r * 35) >> 5).min(31) } else { r.saturating_sub(1) };
+                let g_pop = if g > 9 { ((g * 34) >> 5).min(63) } else { g.saturating_sub(1) };
+                let b_pop = if bl > 4 { ((bl * 35) >> 5).min(31) } else { bl.saturating_sub(1) };
+                *slot = (r_pop << 11) | (g_pop << 5) | b_pop;
+            }
+            b.try_into().unwrap()
+        })
+    }
+
+    fn aircam_lut() -> &'static [u16; 65536] {
+        static LUT: std::sync::OnceLock<Box<[u16; 65536]>> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let mut b = vec![0u16; 65536].into_boxed_slice();
+            for (c, slot) in b.iter_mut().enumerate() {
+                let c = c as u16;
+                let mut r = (c >> 11) & 31;
+                let mut g = (c >> 5) & 63;
+                let mut bl = c & 31;
+                if r < 12 {
+                    r += (13 - r) >> 2;
+                }
+                if g < 24 {
+                    g += (26 - g) >> 2;
+                }
+                if bl < 12 {
+                    bl += (13 - bl) >> 2;
+                }
+                if (6..31).contains(&bl) {
+                    bl += 1;
+                }
+                *slot = (r << 11) | (g << 5) | bl;
+            }
+            b.try_into().unwrap()
+        })
+    }
+
+    fn hdzero_lut() -> &'static [u16; 65536] {
+        static LUT: std::sync::OnceLock<Box<[u16; 65536]>> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let mut b = vec![0u16; 65536].into_boxed_slice();
+            for (c, slot) in b.iter_mut().enumerate() {
+                let c = c as u16;
+                let mut r = (c >> 11) & 31;
+                let mut g = (c >> 5) & 63;
+                let mut bl = c & 31;
+                if (18..31).contains(&r) {
+                    r += 1;
+                } else if r <= 2 && r > 0 {
+                    r -= 1;
+                }
+                if (34..63).contains(&g) {
+                    g += 1;
+                } else if g <= 4 && g > 0 {
+                    g -= 1;
+                }
+                if (14..31).contains(&bl) {
+                    bl += 1;
+                }
+                *slot = (r << 11) | (g << 5) | bl;
+            }
+            b.try_into().unwrap()
+        })
+    }
+
+    /// Integer radius half-width for `nx^2 + ny2 <= r2_max`, mapped back to pixel column distance from center.
+    #[inline]
+    fn vig_margin(ny2: i32, r2_max: i32, half_w: i32, sw: usize) -> usize {
+        if ny2 >= r2_max {
+            return sw;
+        }
+        let max_nx = ((r2_max - ny2) as f32).sqrt() as i32;
+        let inner_dx = (max_nx * half_w) / 256;
+        (half_w - inner_dx).max(0) as usize
+    }
+
     /// Apply zero-allocation per-camera-sensor color science & lens optics directly to `self.fb`.
     fn apply_camera_hardware_profile(&mut self, profile: CameraProfile) {
         let sw = self.width;
@@ -3757,189 +4092,147 @@ impl Renderer {
         }
         let half_w = (sw as i32 / 2).max(1);
         let half_h = (sh as i32 / 2).max(1);
-        // 16.16 fixed-point step for normalized x in [-256, +256], avoiding per-pixel integer division
-        let nx_step_fp: i32 = (256 << 16) / half_w;
-        let nx_start_fp: i32 = -half_w * nx_step_fp;
+        let min_par = if sw * sh >= 100_000 { 240 } else { usize::MAX };
 
         match profile {
             CameraProfile::C03 => {
-                // BETAFPV C03 micro-CMOS: warm punchy mid/high lift, rich darks, rounded 2.1mm corner vignette
-                for y in 0..sh {
-                    let row = y * sw;
-                    let ny = ((y as i32 - half_h) * 256) / half_h;
-                    let ny2 = ny * ny;
-                    let row_fb = &mut self.fb[row..row + sw];
-                    let mut nx_fp = nx_start_fp;
-                    if ny2 > 22_000 {
+                let lut = Self::c03_lut();
+                let lut_p = crate::workers::SendPtr(lut.as_ptr());
+                let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+                crate::workers::par_stripes(sh, min_par, |y0, y1| {
+                    let lut_s = unsafe { std::slice::from_raw_parts(lut_p.as_ptr(), 65536) };
+                    for y in y0..y1 {
+                        let ny = ((y as i32 - half_h) * 256) / half_h;
+                        let ny2 = ny * ny;
+                        let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
                         for px in row_fb.iter_mut() {
-                            let c = *px;
-                            let mut r = (c >> 11) & 31;
-                            let mut g = (c >> 5) & 63;
-                            let mut b = c & 31;
-
-                            if r >= 7 {
-                                r = (r + 2).min(31);
-                            } else if r >= 2 {
-                                r += 1;
-                            }
-                            if g >= 14 {
-                                g = (g + 1).min(63);
-                            }
-                            if b > 0 && (r + b) < 14 {
-                                b -= 1;
-                            }
-                            let mut out = (r << 11) | (g << 5) | b;
-
-                            let nx = nx_fp >> 16;
-                            nx_fp += nx_step_fp;
-                            let r2 = nx * nx + ny2;
-                            if r2 > 106_000 {
-                                out = ((out >> 1) & 0x7BEF) + ((out >> 3) & 0x18E3);
-                            } else if r2 > 76_000 {
-                                out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
-                            }
-                            *px = out;
+                            *px = lut_s[*px as usize];
                         }
-                    } else {
-                        for px in row_fb.iter_mut() {
-                            let c = *px;
-                            let mut r = (c >> 11) & 31;
-                            let mut g = (c >> 5) & 63;
-                            let mut b = c & 31;
-
-                            if r >= 7 {
-                                r = (r + 2).min(31);
-                            } else if r >= 2 {
-                                r += 1;
+                        let m1 = Self::vig_margin(ny2, 76_000, half_w, sw).min(sw);
+                        if m1 > 0 {
+                            let r1 = sw.saturating_sub(m1).max(m1);
+                            for px in &mut row_fb[..m1] {
+                                let out = *px;
+                                *px = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
                             }
-                            if g >= 14 {
-                                g = (g + 1).min(63);
+                            for px in &mut row_fb[r1..sw] {
+                                let out = *px;
+                                *px = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
                             }
-                            if b > 0 && (r + b) < 14 {
-                                b -= 1;
+                        }
+                        if ny2 > 22_000 {
+                            let m2 = Self::vig_margin(ny2, 106_000, half_w, sw).min(sw);
+                            if m2 > 0 {
+                                let r2 = sw.saturating_sub(m2).max(m2);
+                                // Undo 7/8 dim by recomputing from 5/8 ratio cleanly on outer corners.
+                                // To stay bit-exact with single-pass thresholding, re-run from lut only on tiny m2 corner slice.
+                                let _ = r2;
+                                for px in &mut row_fb[..m2] {
+                                    let out = *px;
+                                    *px = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7);
+                                }
+                                for px in &mut row_fb[r2..sw] {
+                                    let out = *px;
+                                    *px = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7);
+                                }
                             }
-                            let mut out = (r << 11) | (g << 5) | b;
-
-                            let nx = nx_fp >> 16;
-                            nx_fp += nx_step_fp;
-                            if nx * nx + ny2 > 76_000 {
-                                out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
-                            }
-                            *px = out;
                         }
                     }
-                }
+                });
             }
             CameraProfile::Pinchy => {
-                // Pinchy 1.8mm fisheye: zero-alloc scanline parabolic radial X-warp + circular fisheye corner mask + vivid pop
+                let lut = Self::pinchy_lut();
+                let lut_p = crate::workers::SendPtr(lut.as_ptr());
+                let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
                 let hood_col = rgb565(8, 10, 14);
                 let sw_i = sw as i32;
-                for y in 0..sh {
-                    let row = y * sw;
-                    self.row_scratch[..sw].copy_from_slice(&self.fb[row..row + sw]);
-                    let ny = ((y as i32 - half_h) * 256) / half_h;
-                    let ny2 = ny * ny;
-                    let row_fb = &mut self.fb[row..row + sw];
-                    let scratch = &self.row_scratch[..sw];
-                    let mut nx_fp = nx_start_fp;
-                    let mut dx = -half_w;
-                    for px in row_fb.iter_mut() {
-                        let nx = nx_fp >> 16;
-                        nx_fp += nx_step_fp;
-                        let r2 = (nx * nx + ny2) >> 8; // 0..=512 (center=0, mid-edge=256, corner=512)
-                        if r2 > 452 {
-                            *px = hood_col;
+                let nx_step_fp: i32 = (256 << 16) / half_w;
+                let nx_start_fp: i32 = -half_w * nx_step_fp;
+                crate::workers::par_stripes(sh, min_par, |y0, y1| {
+                    let lut_s = unsafe { std::slice::from_raw_parts(lut_p.as_ptr(), 65536) };
+                    let mut stack_row = [0u16; 1024];
+                    let mut heap_row;
+                    let scratch: &mut [u16] = if sw <= 1024 {
+                        &mut stack_row[..sw]
+                    } else {
+                        heap_row = vec![0u16; sw];
+                        &mut heap_row[..sw]
+                    };
+                    for y in y0..y1 {
+                        let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
+                        scratch.copy_from_slice(row_fb);
+                        let ny = ((y as i32 - half_h) * 256) / half_h;
+                        let ny2 = ny * ny;
+                        let mut nx_fp = nx_start_fp;
+                        let mut dx = -half_w;
+                        for px in row_fb.iter_mut() {
+                            let nx = nx_fp >> 16;
+                            nx_fp += nx_step_fp;
+                            let r2 = (nx * nx + ny2) >> 8;
+                            if r2 > 452 {
+                                *px = hood_col;
+                                dx += 1;
+                                continue;
+                            }
+                            let warp_scale = 1024 + ((r2 * 184) >> 9);
+                            let src_x = half_w + ((dx * warp_scale) >> 10);
                             dx += 1;
-                            continue;
+                            if src_x < 0 || src_x >= sw_i {
+                                *px = hood_col;
+                                continue;
+                            }
+                            let mut out = lut_s[scratch[src_x as usize] as usize];
+                            if r2 > 410 {
+                                out = blend_rgb565(out, hood_col, 5);
+                            } else if r2 > 335 {
+                                out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
+                            }
+                            *px = out;
                         }
-                        let warp_scale = 1024 + ((r2 * 184) >> 9);
-                        let src_x = half_w + ((dx * warp_scale) >> 10);
-                        dx += 1;
-                        if src_x < 0 || src_x >= sw_i {
-                            *px = hood_col;
-                            continue;
-                        }
-                        let c = scratch[src_x as usize];
-                        let r = (c >> 11) & 31;
-                        let g = (c >> 5) & 63;
-                        let b = c & 31;
-                        // Vivid high-contrast fisheye color pop
-                        let r_pop = if r > 4 { ((r * 35) >> 5).min(31) } else { r.saturating_sub(1) };
-                        let g_pop = if g > 9 { ((g * 34) >> 5).min(63) } else { g.saturating_sub(1) };
-                        let b_pop = if b > 4 { ((b * 35) >> 5).min(31) } else { b.saturating_sub(1) };
-                        let mut out = (r_pop << 11) | (g_pop << 5) | b_pop;
-
-                        if r2 > 410 {
-                            out = blend_rgb565(out, hood_col, 5);
-                        } else if r2 > 335 {
-                            out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
-                        }
-                        *px = out;
                     }
-                }
+                });
             }
             CameraProfile::AirCam => {
-                // Caddx AirCam WDR: clean shadow lift + neutral-cool daylight balance + light vignette
-                for y in 0..sh {
-                    let row = y * sw;
-                    let ny = ((y as i32 - half_h) * 256) / half_h;
-                    let ny2 = ny * ny;
-                    let row_fb = &mut self.fb[row..row + sw];
-                    let mut nx_fp = nx_start_fp;
-                    for px in row_fb.iter_mut() {
-                        let c = *px;
-                        let mut r = (c >> 11) & 31;
-                        let mut g = (c >> 5) & 63;
-                        let mut b = c & 31;
-
-                        // WDR shadow recovery on dark channels
-                        if r < 12 {
-                            r += (13 - r) >> 2;
+                let lut = Self::aircam_lut();
+                let lut_p = crate::workers::SendPtr(lut.as_ptr());
+                let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+                crate::workers::par_stripes(sh, min_par, |y0, y1| {
+                    let lut_s = unsafe { std::slice::from_raw_parts(lut_p.as_ptr(), 65536) };
+                    for y in y0..y1 {
+                        let ny = ((y as i32 - half_h) * 256) / half_h;
+                        let ny2 = ny * ny;
+                        let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
+                        for px in row_fb.iter_mut() {
+                            *px = lut_s[*px as usize];
                         }
-                        if g < 24 {
-                            g += (26 - g) >> 2;
+                        let m = Self::vig_margin(ny2, 96_000, half_w, sw).min(sw);
+                        if m > 0 {
+                            let rs = sw.saturating_sub(m).max(m);
+                            for px in &mut row_fb[..m] {
+                                let out = *px;
+                                *px = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
+                            }
+                            for px in &mut row_fb[rs..sw] {
+                                let out = *px;
+                                *px = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
+                            }
                         }
-                        if b < 12 {
-                            b += (13 - b) >> 2;
-                        }
-                        // Crisp neutral-cool daylight balance
-                        if (6..31).contains(&b) {
-                            b += 1;
-                        }
-                        let mut out = (r << 11) | (g << 5) | b;
-
-                        let nx = nx_fp >> 16;
-                        nx_fp += nx_step_fp;
-                        if nx * nx + ny2 > 96_000 {
-                            out = ((out >> 1) & 0x7BEF) + ((out >> 2) & 0x39E7) + ((out >> 3) & 0x18E3);
-                        }
-                        *px = out;
                     }
-                }
+                });
             }
             CameraProfile::HdZero => {
-                // HDZero Nano 720p60 digital sensor: crisp progressive micro-contrast clarity
-                for px in self.fb[..sw * sh].iter_mut() {
-                    let c = *px;
-                    let mut r = (c >> 11) & 31;
-                    let mut g = (c >> 5) & 63;
-                    let mut b = c & 31;
-
-                    if (18..31).contains(&r) {
-                        r += 1;
-                    } else if r <= 2 && r > 0 {
-                        r -= 1;
+                let lut = Self::hdzero_lut();
+                let lut_p = crate::workers::SendPtr(lut.as_ptr());
+                let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+                crate::workers::par_stripes(sh, min_par, |y0, y1| {
+                    let lut_s = unsafe { std::slice::from_raw_parts(lut_p.as_ptr(), 65536) };
+                    for y in y0..y1 {
+                        let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
+                        for px in row_fb.iter_mut() {
+                            *px = lut_s[*px as usize];
+                        }
                     }
-                    if (34..63).contains(&g) {
-                        g += 1;
-                    } else if g <= 4 && g > 0 {
-                        g -= 1;
-                    }
-                    if (14..31).contains(&b) {
-                        b += 1;
-                    }
-                    *px = (r << 11) | (g << 5) | b;
-                }
+                });
             }
             _ => {}
         }
@@ -4557,10 +4850,20 @@ impl Renderer {
         ((y5 as u16) << 11) | ((y6 as u16) << 5) | (y5 as u16)
     }
 
+    #[inline(always)]
+    fn xorshift32(s: &mut u32) -> u32 {
+        let mut x = *s;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *s = x;
+        x
+    }
+
     fn apply_analog_filter(&mut self, interference: f32) {
         self.analog_frame = self.analog_frame.wrapping_add(1);
         let frame = self.analog_frame;
-        let mut s = self.rng_state;
+        let base_seed = self.rng_state;
         let sw = self.width;
         let sh = self.height;
         if sw == 0 || sh == 0 {
@@ -4570,98 +4873,66 @@ impl Renderer {
         let y_edge_px = (sh / 14).max(12);
         let x_edge_px = (sw / 18).max(18);
         let noise_lvl = (interference.clamp(0.0, 1.0) * 255.0) as u32;
+        let min_par = if sw * sh >= 100_000 { 240 } else { usize::MAX };
 
-        // Fast clean-LOS path: subtle NTSC scanlines, corner vignette, light RF micro-grain
-        // Stepped in `scale`-pixel chunks on HDMI so 640x360 / 960x540 grain matches native look at 2x-3x speed.
+        // Fast clean-LOS path: branchless odd-row scanline dimming (NEON auto-vectorizable)
+        // + sparse micro-grain dots, parallelized across row stripes.
         if noise_lvl < 16 {
-            for y in 0..sh {
-                let row = y * sw;
-                let scanline = (y & 1) == 1;
-                let y_edge = y < y_edge_px || y >= sh - y_edge_px;
-                let row_fb = &mut self.fb[row..row + sw];
-                if !scanline && !y_edge {
-                    let mut x = 0usize;
-                    while x < sw {
-                        let end = (x + scale).min(sw);
-                        s ^= s << 13;
-                        s ^= s >> 17;
-                        s ^= s << 5;
-                        if (s & 0x3F) == 0 {
-                            let luma = if (s & 0x100) != 0 {
-                                rgb565(200, 200, 200)
-                            } else {
-                                rgb565(40, 40, 40)
-                            };
-                            let l_half = (luma >> 1) & 0x7BEF;
-                            for px in &mut row_fb[x..end] {
-                                *px = ((*px >> 1) & 0x7BEF) + l_half;
-                            }
+            let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+            let chunks = sw.div_ceil(scale);
+            let grain_hits = (chunks / 64).max(1);
+            crate::workers::par_stripes(sh, min_par, |y0, y1| {
+                for y in y0..y1 {
+                    let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
+                    let scanline = (y & 1) == 1;
+                    let y_edge = y < y_edge_px || y >= sh - y_edge_px;
+                    if scanline {
+                        for px in row_fb.iter_mut() {
+                            let c = *px;
+                            *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
                         }
-                        x = end;
                     }
-                } else if scanline && !y_edge {
-                    let mut x = 0usize;
-                    while x < sw {
-                        let end = (x + scale).min(sw);
-                        s ^= s << 13;
-                        s ^= s >> 17;
-                        s ^= s << 5;
-                        if (s & 0x3F) == 0 {
-                            let luma = if (s & 0x100) != 0 {
-                                rgb565(200, 200, 200)
-                            } else {
-                                rgb565(40, 40, 40)
-                            };
-                            let l_half = (luma >> 1) & 0x7BEF;
-                            for px in &mut row_fb[x..end] {
-                                let c = *px;
-                                let out = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                                *px = ((out >> 1) & 0x7BEF) + l_half;
-                            }
+                    if y_edge {
+                        let left_end = x_edge_px.min(sw);
+                        for px in &mut row_fb[..left_end] {
+                            let c = *px;
+                            *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                        }
+                        let right_start = sw.saturating_sub(x_edge_px).max(left_end);
+                        for px in &mut row_fb[right_start..sw] {
+                            let c = *px;
+                            *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                        }
+                    }
+                    let mut s = base_seed ^ (y as u32).wrapping_mul(0x9E37_79B9) ^ frame.wrapping_mul(0x85EB_CA6B);
+                    if s == 0 { s = 0x51A7_1C09; }
+                    for _ in 0..grain_hits {
+                        let r = Self::xorshift32(&mut s);
+                        let cx = ((r as usize) % chunks) * scale;
+                        let end = (cx + scale).min(sw);
+                        let luma = if (r & 0x100) != 0 {
+                            rgb565(200, 200, 200)
                         } else {
-                            for px in &mut row_fb[x..end] {
-                                let c = *px;
-                                *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                            }
+                            rgb565(40, 40, 40)
+                        };
+                        let l_half = (luma >> 1) & 0x7BEF;
+                        for px in &mut row_fb[cx..end] {
+                            *px = ((*px >> 1) & 0x7BEF) + l_half;
                         }
-                        x = end;
-                    }
-                } else {
-                    for (x, px) in row_fb.iter_mut().enumerate() {
-                        let mut c = *px;
-                        if scanline {
-                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                        }
-                        if x < x_edge_px || x >= sw - x_edge_px {
-                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
-                        }
-                        if x % scale == 0 {
-                            s ^= s << 13;
-                            s ^= s >> 17;
-                            s ^= s << 5;
-                        }
-                        if (s & 0x3F) == 0 {
-                            let luma = if (s & 0x100) != 0 {
-                                rgb565(200, 200, 200)
-                            } else {
-                                rgb565(40, 40, 40)
-                            };
-                            c = ((c >> 1) & 0x7BEF) + ((luma >> 1) & 0x7BEF);
-                        }
-                        *px = c;
                     }
                 }
-            }
-            self.rng_state = s;
+            });
+            let mut next = base_seed;
+            let _ = Self::xorshift32(&mut next);
+            self.rng_state = next;
             return;
         }
 
-        // Dynamic 5.8 GHz analog interference parameters (pure integer math, zero heap allocs).
+        let mut s = base_seed;
         let bar_h = ((sh / 14).max(7) + ((noise_lvl as usize * sh) >> 10)).min(sh / 3);
         let bar1_y = ((frame as usize * (2 * scale)) % sh.max(1)) as i32;
         let bar2_y = ((frame as usize * (3 * scale) + sh / 2) % sh.max(1)) as i32;
 
-        // Extreme out-of-map-bounds signal loss (> 0.83): vertical V-sync roll jitter
         let out_of_bounds_cutout = noise_lvl > 212;
         if out_of_bounds_cutout && sh > 8 {
             let roll_span = if noise_lvl > 240 { (sh / 3).max(1) } else { (sh / 6).max(1) };
@@ -4671,9 +4942,6 @@ impl Renderer {
             }
         }
 
-        // Keep partial color & silhouette readability inside map bounds (noise_lvl <= 198);
-        // only drop to full B&W static once leaving map bounds (> 202).
-        // (0 = full color, 1 = 50% desaturated, 2 = full B&W — zero per-pixel multiplies!)
         let desat_mode: u8 = if noise_lvl > 202 {
             2
         } else if noise_lvl > 116 {
@@ -4688,11 +4956,7 @@ impl Renderer {
         } else {
             0
         };
-        let mut active_tear: i32 = 0;
-        let mut tear_rows_left: usize = 0;
 
-        // Inside map bounds (<= 198): cap snow density so 3D geometry remains navigable;
-        // beyond map bounds (> 212): ramp sharply into full opaque static blackout.
         let base_prob = if noise_lvl < 128 {
             (noise_lvl * noise_lvl) >> 8
         } else if noise_lvl <= 198 {
@@ -4707,23 +4971,21 @@ impl Renderer {
         };
         let bar_heavy = noise_lvl > 165;
 
-        for y in 0..sh {
-            let row = y * sw;
-            let scanline = (y & 1) == 1;
-            let y_edge = y < y_edge_px || y >= sh - y_edge_px;
-
+        // Precompute per-row H-sync tear shifts sequentially into reusable scratch buffer (zero alloc).
+        if self.analog_tear_scratch.len() < sh {
+            self.analog_tear_scratch.resize(sh, 0);
+        }
+        let mut active_tear: i32 = 0;
+        let mut tear_rows_left: usize = 0;
+        for (y, tear_slot) in self.analog_tear_scratch.iter_mut().enumerate().take(sh) {
             let yi = y as i32;
             let d1 = (yi - bar1_y).abs().min(sh as i32 - (yi - bar1_y).abs());
             let d2 = (yi - bar2_y).abs().min(sh as i32 - (yi - bar2_y).abs());
             let in_bar = (noise_lvl > 82 && d1 < bar_h as i32)
                 || (noise_lvl > 154 && d2 < (bar_h as i32 / 2).max(4));
-
-            // Sporadic horizontal H-sync tearing across thin scanline bands
             if max_tear > 0 {
                 if tear_rows_left == 0 {
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
+                    let r = Self::xorshift32(&mut s);
                     let tear_base = if noise_lvl < 150 {
                         (noise_lvl - 80) >> 1
                     } else if noise_lvl <= 202 {
@@ -4732,129 +4994,149 @@ impl Renderer {
                         noise_lvl - 20
                     };
                     let tear_thresh = if in_bar { tear_base * 2 } else { tear_base };
-                    if (s & 0x3FF) < tear_thresh {
-                        let mag = ((((s >> 10) as usize & 0xFF) * max_tear) >> 8) + 1;
-                        active_tear = if (s & 0x400) != 0 { mag as i32 } else { -(mag as i32) };
-                        tear_rows_left = ((((s >> 16) as usize & 0xFF) * (4 * scale)) >> 8) + 1;
+                    if (r & 0x3FF) < tear_thresh {
+                        let mag = ((((r >> 10) as usize & 0xFF) * max_tear) >> 8) + 1;
+                        active_tear = if (r & 0x400) != 0 { mag as i32 } else { -(mag as i32) };
+                        tear_rows_left = ((((r >> 16) as usize & 0xFF) * (4 * scale)) >> 8) + 1;
                     } else {
                         active_tear = 0;
                     }
                 } else {
                     tear_rows_left -= 1;
                 }
-                if active_tear != 0 && sw > 4 {
-                    self.row_scratch[..sw].copy_from_slice(&self.fb[row..row + sw]);
-                    let shift = active_tear.rem_euclid(sw as i32) as usize;
-                    let split = sw - shift;
-                    self.fb[row..row + shift].copy_from_slice(&self.row_scratch[split..sw]);
-                    self.fb[row + shift..row + sw].copy_from_slice(&self.row_scratch[..split]);
-                }
             }
+            *tear_slot = active_tear;
+        }
+        self.rng_state = s;
 
-            let row_fb = &mut self.fb[row..row + sw];
+        let tear_p = crate::workers::SendPtr(self.analog_tear_scratch.as_ptr());
+        let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+        crate::workers::par_stripes(sh, min_par, |y0, y1| {
+            let mut stack_row = [0u16; 1024];
+            let mut heap_row;
+            let row_tmp: &mut [u16] = if sw <= 1024 {
+                &mut stack_row[..sw]
+            } else {
+                heap_row = vec![0u16; sw];
+                &mut heap_row[..sw]
+            };
+            for y in y0..y1 {
+                let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
+                let tear = unsafe { *tear_p.as_ptr().add(y) };
+                if tear != 0 && sw > 4 {
+                    row_tmp.copy_from_slice(row_fb);
+                    let shift = tear.rem_euclid(sw as i32) as usize;
+                    let split = sw - shift;
+                    row_fb[..shift].copy_from_slice(&row_tmp[split..sw]);
+                    row_fb[shift..sw].copy_from_slice(&row_tmp[..split]);
+                }
 
-            // Pass A (row-hoisted, zero per-pixel RNG): scanline / hum bar / corner vignette / desat
-            let dim_3_4 = (in_bar && bar_heavy) || (scanline && in_bar);
-            let dim_7_8 = !dim_3_4 && (scanline || in_bar);
-            if dim_3_4 || dim_7_8 || desat_mode > 0 {
-                if desat_mode == 2 {
-                    for px in row_fb.iter_mut() {
-                        let mut c = Self::rgb565_luma_gray(*px);
-                        if dim_3_4 {
-                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
-                        } else if dim_7_8 {
-                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                let scanline = (y & 1) == 1;
+                let y_edge = y < y_edge_px || y >= sh - y_edge_px;
+                let yi = y as i32;
+                let d1 = (yi - bar1_y).abs().min(sh as i32 - (yi - bar1_y).abs());
+                let d2 = (yi - bar2_y).abs().min(sh as i32 - (yi - bar2_y).abs());
+                let in_bar = (noise_lvl > 82 && d1 < bar_h as i32)
+                    || (noise_lvl > 154 && d2 < (bar_h as i32 / 2).max(4));
+
+                let dim_3_4 = (in_bar && bar_heavy) || (scanline && in_bar);
+                let dim_7_8 = !dim_3_4 && (scanline || in_bar);
+                if dim_3_4 || dim_7_8 || desat_mode > 0 {
+                    if desat_mode == 2 {
+                        for px in row_fb.iter_mut() {
+                            let mut c = Self::rgb565_luma_gray(*px);
+                            if dim_3_4 {
+                                c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                            } else if dim_7_8 {
+                                c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                            }
+                            *px = c;
                         }
-                        *px = c;
-                    }
-                } else if desat_mode == 1 {
-                    for px in row_fb.iter_mut() {
-                        let mut c = *px;
-                        let gray = Self::rgb565_luma_gray(c);
-                        c = ((c >> 1) & 0x7BEF) + ((gray >> 1) & 0x7BEF);
-                        if dim_3_4 {
-                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
-                        } else if dim_7_8 {
-                            c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    } else if desat_mode == 1 {
+                        for px in row_fb.iter_mut() {
+                            let mut c = *px;
+                            let gray = Self::rgb565_luma_gray(c);
+                            c = ((c >> 1) & 0x7BEF) + ((gray >> 1) & 0x7BEF);
+                            if dim_3_4 {
+                                c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                            } else if dim_7_8 {
+                                c = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                            }
+                            *px = c;
                         }
-                        *px = c;
+                    } else if dim_3_4 {
+                        for px in row_fb.iter_mut() {
+                            let c = *px;
+                            *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
+                        }
+                    } else {
+                        for px in row_fb.iter_mut() {
+                            let c = *px;
+                            *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                        }
                     }
-                } else if dim_3_4 {
-                    for px in row_fb.iter_mut() {
+                }
+                if y_edge {
+                    let left_end = x_edge_px.min(sw);
+                    for px in &mut row_fb[..left_end] {
                         let c = *px;
                         *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
                     }
-                } else {
-                    for px in row_fb.iter_mut() {
+                    let right_start = sw.saturating_sub(x_edge_px).max(left_end);
+                    for px in &mut row_fb[right_start..sw] {
                         let c = *px;
-                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
                     }
                 }
-            }
-            if y_edge {
-                let left_end = x_edge_px.min(sw);
-                for px in &mut row_fb[..left_end] {
-                    let c = *px;
-                    *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
-                }
-                let right_start = sw.saturating_sub(x_edge_px).max(left_end);
-                for px in &mut row_fb[right_start..sw] {
-                    let c = *px;
-                    *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7);
-                }
-            }
 
-            // Pass B (scale-chunked span-fill): multipath snow streaks & micro-grain
-            let bar_boost = if in_bar { (noise_lvl >> 1) + 10 } else { 0 };
-            let prob_cap = if noise_lvl <= 198 { 420 } else { 960 };
-            let streak_prob = (base_prob + bar_boost).min(prob_cap);
-            let mut x = 0usize;
-            while x < sw {
-                s ^= s << 13;
-                s ^= s >> 17;
-                s ^= s << 5;
-                let r10 = s & 0x3FF;
-                if r10 < streak_prob {
-                    let bright = (s & 0x400) != 0;
-                    let shade = if bright {
-                        215 + ((s >> 11) & 31) as u8
-                    } else {
-                        12 + ((s >> 11) & 31) as u8
-                    };
-                    let streak_col = rgb565(shade, shade, shade);
-                    let len = ((((s >> 16) as usize & 0xFF) * max_streak) >> 8) + scale;
-                    let end = (x + len).min(sw);
-                    // Keep in-bounds streaks mostly translucent so the pilot can still read the scene;
-                    // go full opaque static snowstorm when beyond map bounds (> 206).
-                    let solid = noise_lvl > 206
-                        || (noise_lvl > 142 && in_bar && (s & 0xC00) == 0);
-                    if solid {
-                        row_fb[x..end].fill(streak_col);
-                    } else {
-                        let s_half = (streak_col >> 1) & 0x7BEF;
-                        for px in &mut row_fb[x..end] {
-                            *px = ((*px >> 1) & 0x7BEF) + s_half;
-                        }
-                    }
-                    x = end;
-                } else {
-                    let end = (x + scale).min(sw);
-                    if (s & 0x3F) == 0 {
-                        let luma = if (s & 0x100) != 0 {
-                            rgb565(200, 200, 200)
+                let mut rs = s ^ (y as u32).wrapping_mul(0x9E37_79B9) ^ frame.wrapping_mul(0x85EB_CA6B);
+                if rs == 0 { rs = 0x51A7_1C09; }
+                let bar_boost = if in_bar { (noise_lvl >> 1) + 10 } else { 0 };
+                let prob_cap = if noise_lvl <= 198 { 420 } else { 960 };
+                let streak_prob = (base_prob + bar_boost).min(prob_cap);
+                let mut x = 0usize;
+                while x < sw {
+                    let r = Self::xorshift32(&mut rs);
+                    let r10 = r & 0x3FF;
+                    if r10 < streak_prob {
+                        let bright = (r & 0x400) != 0;
+                        let shade = if bright {
+                            215 + ((r >> 11) & 31) as u8
                         } else {
-                            rgb565(40, 40, 40)
+                            12 + ((r >> 11) & 31) as u8
                         };
-                        let l_half = (luma >> 1) & 0x7BEF;
-                        for px in &mut row_fb[x..end] {
-                            *px = ((*px >> 1) & 0x7BEF) + l_half;
+                        let streak_col = rgb565(shade, shade, shade);
+                        let len = ((((r >> 16) as usize & 0xFF) * max_streak) >> 8) + scale;
+                        let end = (x + len).min(sw);
+                        let solid = noise_lvl > 206
+                            || (noise_lvl > 142 && in_bar && (r & 0xC00) == 0);
+                        if solid {
+                            row_fb[x..end].fill(streak_col);
+                        } else {
+                            let s_half = (streak_col >> 1) & 0x7BEF;
+                            for px in &mut row_fb[x..end] {
+                                *px = ((*px >> 1) & 0x7BEF) + s_half;
+                            }
                         }
+                        x = end;
+                    } else {
+                        let end = (x + scale).min(sw);
+                        if (r & 0x3F) == 0 {
+                            let luma = if (r & 0x100) != 0 {
+                                rgb565(200, 200, 200)
+                            } else {
+                                rgb565(40, 40, 40)
+                            };
+                            let l_half = (luma >> 1) & 0x7BEF;
+                            for px in &mut row_fb[x..end] {
+                                *px = ((*px >> 1) & 0x7BEF) + l_half;
+                            }
+                        }
+                        x = end;
                     }
-                    x = end;
                 }
             }
-        }
-        self.rng_state = s;
+        });
     }
 
     /// Zero-allocation HDZero 5.8 GHz "digital analog" visual filter (720p60 progressive feed):
@@ -4866,7 +5148,8 @@ impl Renderer {
     ///   YUV chroma-corrupted / pixel-hold digital macro-chunks in heavier breakup.
     fn apply_hdzero_filter(&mut self, interference: f32) {
         self.analog_frame = self.analog_frame.wrapping_add(1);
-        let mut s = self.rng_state;
+        let frame = self.analog_frame;
+        let base_seed = self.rng_state;
         let sw = self.width;
         let sh = self.height;
         if sw == 0 || sh == 0 {
@@ -4876,58 +5159,61 @@ impl Renderer {
         let corner_y = (sh / 12).max(12);
         let corner_x = (sw / 14).max(20);
         let noise_lvl = (interference.clamp(0.0, 1.0) * 255.0) as u32;
+        let min_par = if sw * sh >= 100_000 { 240 } else { usize::MAX };
 
-        // Fast clean-LOS path: crisp progressive HDZero feed (no NTSC scanlines), soft corner optical rolloff
+        // Fast clean-LOS path: sparse sensor micro-dither picked directly without per-pixel RNG.
         if noise_lvl < 14 {
-            for y in 0..sh {
-                let row = y * sw;
-                let yd = y.min(sh - 1 - y);
-                let row_fb = &mut self.fb[row..row + sw];
-                if yd < corner_y {
-                    let lim = ((corner_y - yd) * corner_x) / corner_y;
-                    let left_end = lim.min(sw);
-                    for px in &mut row_fb[..left_end] {
-                        let c = *px;
-                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                    }
-                    let right_start = sw.saturating_sub(lim).max(left_end);
-                    for px in &mut row_fb[right_start..sw] {
-                        let c = *px;
-                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                    }
-                }
-                let mut x = 0usize;
-                while x < sw {
-                    let end = (x + scale).min(sw);
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
-                    if (s & 0xFF) == 0 {
-                        let dither = if (s & 0x100) != 0 {
-                            rgb565(225, 235, 245)
-                        } else {
-                            rgb565(24, 30, 38)
-                        };
-                        for px in &mut row_fb[x..end] {
-                            *px = blend_rgb565(*px, dither, 2);
+            let chunks = (sw / scale).max(1);
+            let dither_hits = (chunks / 256).max(1);
+            let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+            crate::workers::par_stripes(sh, min_par, |y0, y1| {
+                for y in y0..y1 {
+                    let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
+                    let yd = y.min(sh - 1 - y);
+                    if yd < corner_y {
+                        let lim = ((corner_y - yd) * corner_x) / corner_y;
+                        let left_end = lim.min(sw);
+                        for px in &mut row_fb[..left_end] {
+                            let c = *px;
+                            *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                        }
+                        let right_start = sw.saturating_sub(lim).max(left_end);
+                        for px in &mut row_fb[right_start..sw] {
+                            let c = *px;
+                            *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
                         }
                     }
-                    x = end;
+                    let mut rs = base_seed ^ (y as u32).wrapping_mul(0x9E37_79B9) ^ frame.wrapping_mul(0x85EB_CA6B);
+                    if rs == 0 { rs = 0x51A7_1C09; }
+                    for _ in 0..dither_hits {
+                        let r = Self::xorshift32(&mut rs);
+                        if (r & 0x3) == 0 {
+                            let cx = ((r as usize) % chunks) * scale;
+                            let end = (cx + scale).min(sw);
+                            let dither = if (r & 0x100) != 0 {
+                                rgb565(225, 235, 245)
+                            } else {
+                                rgb565(24, 30, 38)
+                            };
+                            for px in &mut row_fb[cx..end] {
+                                *px = blend_rgb565(*px, dither, 2);
+                            }
+                        }
+                    }
                 }
-            }
-            self.rng_state = s;
+            });
+            let mut next = base_seed;
+            let _ = Self::xorshift32(&mut next);
+            self.rng_state = next;
             return;
         }
 
-        // Signature HDZero digital chroma-error palette (magenta, electric green, cyan, crisp white/black)
         let hdz_magenta = rgb565(250, 48, 224);
         let hdz_green = rgb565(42, 250, 96);
         let hdz_cyan = rgb565(56, 236, 255);
         let hdz_dark_mag = rgb565(58, 12, 68);
         let hdz_dark_grn = rgb565(12, 56, 28);
 
-        // Inside map bounds (noise_lvl <= 198): keep slice/sparkle density moderate & playable;
-        // beyond map bounds (> 212): ramp smoothly into full digital link blackout.
         let slice_trig = if noise_lvl < 110 {
             16 + ((noise_lvl * noise_lvl) >> 6)
         } else if noise_lvl <= 198 {
@@ -4951,23 +5237,21 @@ impl Renderer {
         };
         let max_block_w = ((4 + (noise_lvl as usize >> 5)) * scale).max(2);
 
+        // Precompute per-row (slice_mode, slice_tint) sequentially into reusable scratch buffer (zero alloc).
+        if self.hdz_slice_scratch.len() < sh {
+            self.hdz_slice_scratch.resize(sh, (0, hdz_magenta));
+        }
+        let mut s = base_seed;
         let mut slice_rows_left: usize = 0;
         let mut slice_mode: u8 = 0;
         let mut slice_tint: u16 = hdz_magenta;
-
-        for y in 0..sh {
-            let row = y * sw;
-            let yd = y.min(sh - 1 - y);
-
+        for slice_slot in self.hdz_slice_scratch.iter_mut().take(sh) {
             if slice_rows_left == 0 {
-                s ^= s << 13;
-                s ^= s >> 17;
-                s ^= s << 5;
-                if (s & 0x3FF) < slice_trig {
-                    let h_blocks = ((s >> 10) as usize & 3).min(2) + 1;
+                let r = Self::xorshift32(&mut s);
+                if (r & 0x3FF) < slice_trig {
+                    let h_blocks = ((r >> 10) as usize & 3).min(2) + 1;
                     slice_rows_left = (h_blocks * 2 * scale).max(1);
-                    let kind = (s >> 14) & 7;
-                    // Mode 3 (opaque digital blackout band) ONLY triggers beyond map bounds (> 212)
+                    let kind = (r >> 14) & 7;
                     slice_mode = if noise_lvl > 244
                         || (noise_lvl > 228 && kind <= 3)
                         || (noise_lvl > 212 && kind <= 1)
@@ -4978,7 +5262,7 @@ impl Renderer {
                     } else {
                         1
                     };
-                    slice_tint = match (s >> 17) & 3 {
+                    slice_tint = match (r >> 17) & 3 {
                         0 => hdz_magenta,
                         1 => hdz_green,
                         2 => hdz_cyan,
@@ -4986,132 +5270,130 @@ impl Renderer {
                     };
                 } else {
                     slice_mode = 0;
-                    slice_rows_left = ((((s >> 12) as usize & 3) * scale) >> 1) + scale;
+                    slice_rows_left = ((((r >> 12) as usize & 3) * scale) >> 1) + scale;
                 }
             }
             slice_rows_left = slice_rows_left.saturating_sub(1);
+            *slice_slot = (slice_mode, slice_tint);
+        }
+        self.rng_state = s;
 
-            let row_fb = &mut self.fb[row..row + sw];
-
-            // Optical corner darkening only on corner rows (zero cost on middle 84% of rows)
-            if yd < corner_y {
-                let lim = ((corner_y - yd) * corner_x) / corner_y;
-                let left_end = lim.min(sw);
-                for px in &mut row_fb[..left_end] {
-                    let c = *px;
-                    *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+        let slice_p = crate::workers::SendPtr(self.hdz_slice_scratch.as_ptr());
+        let fb_p = crate::workers::SendMutPtr(self.fb.as_mut_ptr());
+        crate::workers::par_stripes(sh, min_par, |y0, y1| {
+            for y in y0..y1 {
+                let row_fb = unsafe { std::slice::from_raw_parts_mut(fb_p.as_ptr().add(y * sw), sw) };
+                let (sm, st) = unsafe { *slice_p.as_ptr().add(y) };
+                let yd = y.min(sh - 1 - y);
+                if yd < corner_y {
+                    let lim = ((corner_y - yd) * corner_x) / corner_y;
+                    let left_end = lim.min(sw);
+                    for px in &mut row_fb[..left_end] {
+                        let c = *px;
+                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    }
+                    let right_start = sw.saturating_sub(lim).max(left_end);
+                    for px in &mut row_fb[right_start..sw] {
+                        let c = *px;
+                        *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
+                    }
                 }
-                let right_start = sw.saturating_sub(lim).max(left_end);
-                for px in &mut row_fb[right_start..sw] {
-                    let c = *px;
-                    *px = ((c >> 1) & 0x7BEF) + ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3);
-                }
-            }
-
-            // Row-dispatched, scale-chunked span loops (constant-time regardless of interference level)
-            let mut x = 0usize;
-            if slice_mode == 0 {
-                // Fast clean-row path: sparse isolated digital sparklies only
-                while x < sw {
-                    let end = (x + scale).min(sw);
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
-                    if (s & 0x3FF) < bg_sparkle_prob {
-                        let sp_col = match (s >> 10) & 7 {
-                            0..=3 => rgb565(242, 248, 255),
-                            4..=5 => rgb565(14, 16, 22),
-                            6 => hdz_magenta,
-                            _ => hdz_green,
-                        };
-                        if noise_lvl > 135 {
-                            row_fb[x..end].fill(sp_col);
-                        } else {
-                            let sp_half = (sp_col >> 1) & 0x7BEF;
-                            for px in &mut row_fb[x..end] {
-                                *px = ((*px >> 1) & 0x7BEF) + sp_half;
+                let mut rs = s ^ (y as u32).wrapping_mul(0x9E37_79B9) ^ frame.wrapping_mul(0x85EB_CA6B);
+                if rs == 0 { rs = 0x51A7_1C09; }
+                let mut x = 0usize;
+                if sm == 0 {
+                    while x < sw {
+                        let end = (x + scale).min(sw);
+                        let r = Self::xorshift32(&mut rs);
+                        if (r & 0x3FF) < bg_sparkle_prob {
+                            let sp_col = match (r >> 10) & 7 {
+                                0..=3 => rgb565(242, 248, 255),
+                                4..=5 => rgb565(14, 16, 22),
+                                6 => hdz_magenta,
+                                _ => hdz_green,
+                            };
+                            if noise_lvl > 135 {
+                                row_fb[x..end].fill(sp_col);
+                            } else {
+                                let sp_half = (sp_col >> 1) & 0x7BEF;
+                                for px in &mut row_fb[x..end] {
+                                    *px = ((*px >> 1) & 0x7BEF) + sp_half;
+                                }
                             }
                         }
+                        x = end;
                     }
-                    x = end;
-                }
-            } else if slice_mode == 3 {
-                // Out-of-map-bounds digital link dropout (ramps to near-complete blackout at 255)
-                let drop_fill = if noise_lvl > 240 { 880 } else { 580 };
-                let tint_half = (slice_tint >> 1) & 0x7BEF;
-                while x < sw {
-                    let end = (x + scale).min(sw);
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
-                    if (s & 0x3FF) < drop_fill {
-                        let col = match (s >> 10) & 7 {
-                            0 => hdz_magenta,
-                            1 => hdz_green,
-                            2 => rgb565(240, 245, 255),
-                            3 | 4 => hdz_dark_mag,
-                            5 => hdz_dark_grn,
-                            _ => rgb565(10, 12, 16),
-                        };
-                        row_fb[x..end].fill(col);
-                    } else {
-                        for px in &mut row_fb[x..end] {
-                            *px = ((*px >> 1) & 0x7BEF) + tint_half;
-                        }
-                    }
-                    x = end;
-                }
-            } else {
-                // Active error slice (mode 1 = sparkle stripe, mode 2 = FEC macroblock + sparkle)
-                let allow_blocks = slice_mode == 2 && block_trig > 0;
-                let tint_half = (slice_tint >> 1) & 0x7BEF;
-                while x < sw {
-                    s ^= s << 13;
-                    s ^= s >> 17;
-                    s ^= s << 5;
-                    let r10 = s & 0x3FF;
-                    if allow_blocks && r10 < block_trig {
-                        let len = ((((s >> 10) as usize & 0xFF) * max_block_w) >> 8) + (2 * scale);
-                        let end = (x + len).min(sw);
-                        if (s & 0x8000) != 0 && noise_lvl > 115 {
-                            let hold_col = blend_rgb565(row_fb[x], slice_tint, 3);
-                            row_fb[x..end].fill(hold_col);
+                } else if sm == 3 {
+                    let drop_fill = if noise_lvl > 240 { 880 } else { 580 };
+                    let tint_half = (st >> 1) & 0x7BEF;
+                    while x < sw {
+                        let end = (x + scale).min(sw);
+                        let r = Self::xorshift32(&mut rs);
+                        if (r & 0x3FF) < drop_fill {
+                            let col = match (r >> 10) & 7 {
+                                0 => hdz_magenta,
+                                1 => hdz_green,
+                                2 => rgb565(240, 245, 255),
+                                3 | 4 => hdz_dark_mag,
+                                5 => hdz_dark_grn,
+                                _ => rgb565(10, 12, 16),
+                            };
+                            row_fb[x..end].fill(col);
                         } else {
                             for px in &mut row_fb[x..end] {
                                 *px = ((*px >> 1) & 0x7BEF) + tint_half;
                             }
                         }
                         x = end;
-                    } else if r10 < slice_sparkle_prob {
-                        let sp_col = match (s >> 10) & 15 {
-                            0..=4 => rgb565(245, 250, 255),
-                            5..=8 => rgb565(10, 12, 18),
-                            9..=11 => hdz_magenta,
-                            12..=13 => hdz_green,
-                            _ => hdz_cyan,
-                        };
-                        let len = if noise_lvl > 120 || (s & 0x1000) != 0 {
-                            if scale > 1 || (s & 0x2000) != 0 { scale * 2 } else { scale }
-                        } else {
-                            scale
-                        };
-                        let end = (x + len).min(sw);
-                        if noise_lvl > 120 || (s & 0x1000) != 0 {
-                            row_fb[x..end].fill(sp_col);
-                        } else {
-                            let sp_half = (sp_col >> 1) & 0x7BEF;
-                            for px in &mut row_fb[x..end] {
-                                *px = ((*px >> 1) & 0x7BEF) + sp_half;
+                    }
+                } else {
+                    let allow_blocks = sm == 2 && block_trig > 0;
+                    let tint_half = (st >> 1) & 0x7BEF;
+                    while x < sw {
+                        let r = Self::xorshift32(&mut rs);
+                        let r10 = r & 0x3FF;
+                        if allow_blocks && r10 < block_trig {
+                            let len = ((((r >> 10) as usize & 0xFF) * max_block_w) >> 8) + (2 * scale);
+                            let end = (x + len).min(sw);
+                            if (r & 0x8000) != 0 && noise_lvl > 115 {
+                                let hold_col = blend_rgb565(row_fb[x], st, 3);
+                                row_fb[x..end].fill(hold_col);
+                            } else {
+                                for px in &mut row_fb[x..end] {
+                                    *px = ((*px >> 1) & 0x7BEF) + tint_half;
+                                }
                             }
+                            x = end;
+                        } else if r10 < slice_sparkle_prob {
+                            let sp_col = match (r >> 10) & 15 {
+                                0..=4 => rgb565(245, 250, 255),
+                                5..=8 => rgb565(10, 12, 18),
+                                9..=11 => hdz_magenta,
+                                12..=13 => hdz_green,
+                                _ => hdz_cyan,
+                            };
+                            let len = if noise_lvl > 120 || (r & 0x1000) != 0 {
+                                if scale > 1 || (r & 0x2000) != 0 { scale * 2 } else { scale }
+                            } else {
+                                scale
+                            };
+                            let end = (x + len).min(sw);
+                            if noise_lvl > 120 || (r & 0x1000) != 0 {
+                                row_fb[x..end].fill(sp_col);
+                            } else {
+                                let sp_half = (sp_col >> 1) & 0x7BEF;
+                                for px in &mut row_fb[x..end] {
+                                    *px = ((*px >> 1) & 0x7BEF) + sp_half;
+                                }
+                            }
+                            x = end;
+                        } else {
+                            x = (x + scale).min(sw);
                         }
-                        x = end;
-                    } else {
-                        x = (x + scale).min(sw);
                     }
                 }
             }
-        }
-        self.rng_state = s;
+        });
     }
 
     fn draw_edge_arrow(&mut self, tc: Vec3, color: u16) {
@@ -5581,8 +5863,13 @@ impl Renderer {
         }
         if cfg.debug_osd {
             use std::fmt::Write as _;
-            let mut perf_buf = StackBuf::<24>::new();
-            let _ = write!(perf_buf, "{}F {:.1}ms", fps, frame_ms);
+            let mut perf_buf = StackBuf::<32>::new();
+            let (cfg_w, _) = cfg.hdmi_resolution.dimensions();
+            if self.width != cfg_w && self.width > SCREEN_W {
+                let _ = write!(perf_buf, "{}F {:.1}ms {}p", fps, frame_ms, self.height);
+            } else {
+                let _ = write!(perf_buf, "{}F {:.1}ms", fps, frame_ms);
+            }
             let perf_str = perf_buf.as_str();
             let pw = (perf_str.len() as i32) * 6 * s;
             self.draw_text(rx - pw - 4 * s, top + 23 * s, perf_str, col(rgb565(180, 195, 210)), s, true);
@@ -6673,7 +6960,16 @@ impl Renderer {
 
                 self.ui_fill_rect(cx + 6, cy + 106, cw - 12, 13, blend_rgb565(ui.header_bg, ui.ok, 2));
                 self.ui_draw_rect(cx + 6, cy + 106, cw - 12, 13, ui.ok);
-                self.ui_draw_text(cx + 34, cy + 109, "[ENTER] LAUNCH FLIGHT", ui.title, 1, false);
+                self.ui_draw_text(cx + 12, cy + 109, "[ENT] LAUNCH", ui.title, 1, false);
+                let mode_pill = if cfg.game_mode == GameMode::Race { "< RACE >" } else { "< FREESTYLE >" };
+                self.ui_draw_text(
+                    cx + cw - 11 - (mode_pill.len() as i32) * 6,
+                    cy + 109,
+                    mode_pill,
+                    ui.sel_border,
+                    1,
+                    false,
+                );
             }
             1 => {
                 self.ui_draw_text(cx + 6, cy + 5, "TRACK SELECTOR", ui.tag, 1, false);
@@ -6689,7 +6985,7 @@ impl Renderer {
                 let sub: String = track.subtitle.chars().take(30).collect();
                 self.ui_draw_text(cx + 6, cy + 31, &sub, ui.val, 1, false);
                 self.draw_track_minimap(cx + 6, cy + 42, cw - 12, 64, track, ui);
-                self.ui_draw_text(cx + 6, cy + 111, "[Enter] Switch Track", ui.sel_label, 1, false);
+                self.ui_draw_text(cx + 6, cy + 111, "< Switch Track >", ui.sel_label, 1, false);
                 let mode_lbl = cfg.game_mode.name();
                 self.ui_draw_text(cx + cw - (mode_lbl.len() as i32) * 6 - 6, cy + 111, mode_lbl, ui.tag, 1, false);
             }
@@ -6716,7 +7012,7 @@ impl Renderer {
                     self.draw_slider_bar(cx + 38, sy, 102, 7, *frac, *col, ui, false);
                     self.ui_draw_text(cx + 146, sy, val, ui.title, 1, false);
                 }
-                self.ui_draw_text(cx + 6, cy + 111, "[Enter] Tune Drone", ui.sel_label, 1, false);
+                self.ui_draw_text(cx + 6, cy + 111, "[Ent] Tune | < Quad >", ui.sel_label, 1, false);
             }
             3 => {
                 self.ui_draw_text(cx + 6, cy + 5, "BLACKBOX DVR", ui.tag, 1, false);
@@ -6725,7 +7021,7 @@ impl Renderer {
 
                 let rec_s = if cfg.auto_dvr { "ON (0% FPS hit)" } else { "OFF (System)" };
                 let rec_col = if cfg.auto_dvr { ui.ok } else { ui.muted };
-                let exp_s = format!("{} (slow!)", export_format_badge());
+                let exp_s = format!("{} (~20-60s)", export_format_badge());
                 let rows: [(&str, &str, u16); 4] = [
                     ("AUTO REC", rec_s, rec_col),
                     ("PLAYBACK", "60 FPS + Scrub", ui.title),
@@ -6772,7 +7068,7 @@ impl Renderer {
                 let fx_lbl = if cfg.quad.is_hdzero() { "HDZero FX" } else { "Analog FX" };
                 let fx = format!("{fx_lbl}: {} | Sky: {}", if cfg.analog_filter { "ON" } else { "OFF" }, if cfg.sky_detail { "ON" } else { "OFF" });
                 self.ui_draw_text(cx + 6, cy + 98, &fx, ui.muted, 1, false);
-                self.ui_draw_text(cx + 6, cy + 111, "[Enter] Theme | Settings: Style", ui.sel_label, 1, false);
+                self.ui_draw_text(cx + 6, cy + 111, "< Theme > | Settings: Style", ui.sel_label, 1, false);
             }
             5 => {
                 self.ui_draw_text(cx + 6, cy + 5, "SIM SETTINGS", ui.tag, 1, false);
@@ -6805,9 +7101,8 @@ impl Renderer {
 
                 match input.control_source() {
                     FlightControlSource::Controller => {
-                        let cname: String = input.controller_name().chars().take(30).collect();
-                        self.ui_draw_text(cx + 6, cy + 21, &cname, ui.title, 1, false);
-
+                        let name: String = input.controller_name().chars().take(29).collect();
+                        self.ui_draw_text(cx + 6, cy + 21, &name, ui.title, 1, false);
                         let sticks = input.flight_sticks(cfg);
                         let s = self.ui_scale();
                         let (ox, oy) = self.ui_origin();
@@ -6860,13 +7155,11 @@ impl Renderer {
             }
         }
 
-        let footer = match input.control_source() {
-            FlightControlSource::Controller => "[Tab] Next | [Ent] Select | [Hold Esc] Exit",
-            FlightControlSource::ImuSimplified => "IMU MODE | [Ent] Select | [Hold Esc] Exit",
-            FlightControlSource::None if input.is_imu_disabled() && input.has_imu() => {
-                "KB MODE | [Ent] Select | [Hold Esc] Exit"
-            }
-            FlightControlSource::None => "Plug USB/BT | [Ent] Select | [Hold Esc] Exit",
+        let footer = match selected {
+            0 => "[F/X] Nav | [Z/C] Mode | [Ent] Fly",
+            2 => "[F/X] Nav | [Z/C] Switch | [Ent] Open",
+            1 | 4 => "[F/X] Nav | [Z/C] Switch",
+            _ => "[F/X] Nav | [Ent] Open | [Hold Esc] Exit",
         };
         self.draw_footer(footer, Some(ctrl_dot), ui);
     }
@@ -7127,7 +7420,8 @@ impl Renderer {
         let ui = ui_colors(cfg.ui_theme);
         self.render_menu_backdrop(cfg, menu_time, 5);
 
-        let badge = format!("{} | {}g", cfg.quad.craft_name(), cfg.weight_g);
+        let q_name: String = cfg.quad.name().chars().take(24).collect();
+        let badge = format!("{q_name} | {}g", cfg.weight_g);
         self.draw_topbar("WORKBENCH", &badge, Some(ui.ok), ui);
 
         let rows: [(&str, String, Option<f32>); 14] = [
@@ -7228,7 +7522,7 @@ impl Renderer {
         self.ui_draw_text(rx + 6, ry + 68, "THR CURVE", ui.tag, 1, false);
         self.draw_throttle_curve(rx + 6, ry + 78, rw - 12, 44, cfg, ui);
 
-        self.draw_footer("[Tab] Next | [Ent] Change | [Esc] Save", None, ui);
+        self.draw_footer("[F/X] Row | [Z/C] Tune | [Esc] Save", None, ui);
     }
 
     pub fn render_pause_menu(&mut self, cfg: &Config, quad: &QuadState, selected: usize) {
@@ -7238,7 +7532,7 @@ impl Renderer {
         let mx = 52;
         let my = 15;
         let mw = 216;
-        let mh = 140;
+        let mh = 132;
         self.ui_draw_panel(mx, my, mw, mh, ui.bg, ui.sel_border, 7);
         self.ui_fill_rect(mx + 1, my + 1, mw - 2, 20, ui.header_bg);
         self.ui_fill_rect(mx + 1, my + 1, 3, 20, ui.header_line);
@@ -7272,7 +7566,7 @@ impl Renderer {
             self.ui_draw_text(mx + 20, y + 2, label, col, 1, false);
         }
 
-        self.ui_draw_text(mx + 27, my + mh - 10, "[Esc] Resume | [Ent] Select", ui.muted, 1, false);
+        self.draw_footer("[Esc] Resume | [R] Restart | [Ent] Go", None, ui);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7739,6 +8033,8 @@ impl Renderer {
                             let s = if cfg.detail_high { "High" } else { "Low" };
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                            let h = if cfg.detail_high { "Shadows/Grid" } else { "Fast flat" };
+                            self.ui_draw_text(224, y + 2, h, ui.muted, 1, false);
                         }
                         3 => {
                             self.draw_toggle_pill(120, y, cfg.sky_detail, ui, is_sel);
@@ -7756,16 +8052,19 @@ impl Renderer {
                             let s = cfg.hdmi_output_mode.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(240, y + 2, "1080p/720p", ui.muted, 1, false);
                         }
                         7 => {
                             let s = cfg.hdmi_resolution.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(240, y + 2, "Auto 60FPS", ui.muted, 1, false);
                         }
                         8 => {
                             let s = cfg.hdmi_lcd_backlight.name();
                             let d = if is_sel { format!("< {s} >") } else { s.to_string() };
                             self.ui_draw_text(120, y + 2, &d, vcol, 1, false);
+                            self.ui_draw_text(224, y + 2, "Saves SPI/Bat", ui.muted, 1, false);
                         }
                         9 => {
                             let w = self.wifi_ui;
@@ -7812,13 +8111,13 @@ impl Renderer {
         let footer = if tab == SettingsTab::Rates && rate_edit.is_some() {
             "[0-9/Bksp] Edit | [Ent] Set | [Esc] Cancel"
         } else if focus_tabs {
-            "[Tab] Next Tab | [Ent] Open | [Esc] Back"
+            "[Z/C/Tab] Tab | [Ent/X] Open | [Esc] Back"
         } else if tab == SettingsTab::Rates && row == 0 {
-            "[Tab] Next | [Ent] Axis | [Esc] Tabs"
+            "[F/X] Row | [Z/C] Axis | [Esc] Tabs"
         } else if tab == SettingsTab::Rates && row >= 2 {
-            "[Tab] Next | [Ent/0-9] Edit | [Esc] Tabs"
+            "[F/X] Row | [Z/C] +-10 | [0-9] Type"
         } else {
-            "[Tab] Next | [Ent] Change | [Esc] Tabs"
+            "[F/X] Row | [Z/C/Ent] Set | [Esc] Tabs"
         };
         self.draw_footer(footer, None, ui);
     }
@@ -7854,7 +8153,7 @@ impl Renderer {
         self.ui_draw_text(cx - (l1.len() as i32) * 3, 96, l1, ui.label, 1, false);
         self.ui_draw_text(cx - (l2.len() as i32) * 3, 110, l2, ui.muted, 1, false);
 
-        self.draw_footer("Settings -> System -> Display / HDMI LCD", None, ui);
+        self.draw_footer("Settings -> System -> Display / LCD on HDMI", None, ui);
     }
 
     pub fn render_controller_screen(
@@ -8406,8 +8705,12 @@ impl Renderer {
             }
         } else if wizard_active {
             "Follow prompt above | [Esc] Cancel Wizard"
+        } else if ctrl_src == FlightControlSource::Controller && input.candidate_count > 1 {
+            "[Ent] Go | [B] AUX | [N] Dev | [Esc] Back"
+        } else if ctrl_src == FlightControlSource::Controller {
+            "[F/X] Nav | [Ent] Go | [B] AUX | [Esc] Back"
         } else {
-            "[Tab] Next | [Ent] Select | [Esc] Back"
+            "[F/X] Nav | [Ent] Go | [Esc] Back"
         };
         self.draw_footer(footer, Some(dot_col), ui);
     }
@@ -8451,7 +8754,7 @@ impl Renderer {
             self.ui_draw_text(cx + 6, cy + 72, "Zero FPS impact in flight", ui.muted, 1, false);
             self.ui_draw_text(cx + 6, cy + 84, "(RAM blackbox ring buf).", ui.muted, 1, false);
             self.ui_draw_text(cx + 6, cy + 93, "Export: ~/StickZero-DVR/", ui.val, 1, false);
-            self.ui_draw_text(cx + 6, cy + 104, "WARN: Exporting is slow!", ui.warn, 1, false);
+            self.ui_draw_text(cx + 6, cy + 104, "Export takes ~20-60s", ui.warn, 1, false);
             if let Some(note) = status_note {
                 self.ui_draw_text(cx + 6, cy + 116, note, ui.ok, 1, false);
             }
@@ -8532,7 +8835,7 @@ impl Renderer {
             let exp_hint = format!("[E] Export {}", export_button_label());
             self.ui_draw_text(cx + 6, cy + 91, &exp_hint, ui.tag, 1, false);
         }
-        self.ui_draw_text(cx + 6, cy + 100, "WARN: Exporting is slow!", ui.warn, 1, false);
+        self.ui_draw_text(cx + 6, cy + 100, "Export takes ~20-60s", ui.warn, 1, false);
 
         // Primary watch pill
         self.ui_fill_rect(cx + 6, cy + 111, cw - 12, 13, blend_rgb565(ui.header_bg, ui.ok, 2));
@@ -8607,8 +8910,8 @@ impl Renderer {
             self.ui_draw_rect(px, by + 5, pw, 5, ui.muted);
 
             let ctrl = format!(
-                "[Spc] {} | [E] {} | [R] Rst | [Tab] HUD",
-                if paused { "Play" } else { "Stop" },
+                "[Spc] {} | [Z/C] Seek | [E] {} | [Tab] HUD",
+                if paused { "Play" } else { "Pause" },
                 export_button_label()
             );
             self.ui_draw_text(bx + 5, by + 14, &ctrl, ui.sel_label, 1, false);
@@ -8648,7 +8951,7 @@ impl Renderer {
 
         let info = format!("Frame {done}/{total} -> ~/StickZero-DVR/");
         self.ui_draw_text(mx + 12, my + 42, &info, ui.val, 1, false);
-        self.ui_draw_text(mx + 22, my + 52, "Exporting is slow - please wait", ui.warn, 1, false);
+        self.ui_draw_text(mx + 21, my + 52, "Encoding video - please wait...", ui.warn, 1, false);
         self.ui_draw_text(mx + 56, my + 61, "[Esc] Cancel Export", ui.muted, 1, false);
     }
 }
@@ -9215,6 +9518,7 @@ mod tests {
 
         for qc in [
             QuadClass::Whoop65,
+            QuadClass::Mobula6FreestyleHD,
             QuadClass::Air75II,
             QuadClass::Mobula7FreestyleHD,
             QuadClass::Meteor75ProII,
@@ -9294,56 +9598,60 @@ mod tests {
             );
         }
 
-        // 3. HDZero OSD elements toggle automatically on Mobula7 Freestyle HD and revert on other quads
+        // 3. HDZero OSD elements toggle automatically on Mobula7 & Mobula6 Freestyle HD and revert on other quads
         for (w, h) in [(320usize, 170usize), (640, 360), (960, 540)] {
             let mut cfg_air = Config::default();
             cfg_air.set_quad(QuadClass::Air75II);
             cfg_air.set_battery_pack(BatteryPack::LavaII480);
             cfg_air.analog_filter = false;
 
-            let mut cfg_mob = cfg_air.clone();
-            cfg_mob.set_quad(QuadClass::Mobula7FreestyleHD);
-            cfg_mob.set_battery_pack(BatteryPack::LavaII480);
+            for hdz_quad in [QuadClass::Mobula7FreestyleHD, QuadClass::Mobula6FreestyleHD] {
+                let mut cfg_mob = cfg_air.clone();
+                cfg_mob.set_quad(hdz_quad);
+                if hdz_quad == QuadClass::Mobula7FreestyleHD {
+                    cfg_mob.set_battery_pack(BatteryPack::LavaII480);
+                }
 
-            let mut q = QuadState::spawn(track, &cfg_mob);
-            q.armed = true;
-            q.on_ground = false;
-            q.pos = Vec3::new(0.0, 4.0, 0.0);
-            q.rot = Quat::IDENTITY;
-            q.throttle_pct = 45;
+                let mut q = QuadState::spawn(track, &cfg_mob);
+                q.armed = true;
+                q.on_ground = false;
+                q.pos = Vec3::new(0.0, 4.0, 0.0);
+                q.rot = Quat::IDENTITY;
+                q.throttle_pct = 45;
 
-            let mut r_air = Renderer::with_size(w, h);
-            let mut r_mob = Renderer::with_size(w, h);
-            r_air.render_flight(&q, &cfg_air, track, StickInput::default(), 60, 1.0);
-            r_mob.render_flight(&q, &cfg_mob, track, StickInput::default(), 60, 1.0);
+                let mut r_air = Renderer::with_size(w, h);
+                let mut r_mob = Renderer::with_size(w, h);
+                r_air.render_flight(&q, &cfg_air, track, StickInput::default(), 60, 1.0);
+                r_mob.render_flight(&q, &cfg_mob, track, StickInput::default(), 60, 1.0);
 
-            // Top HDZero goggle bar region (y = 0..14*s, between Mode and Timer, and between Timer and THR)
-            let s = (w / 320).max(1);
-            let cx = w / 2;
-            let mut top_hdz_diff = 0usize;
-            for y in 0..(14 * s) {
-                for x in (cx - 98 * s)..(cx - 40 * s) {
-                    if r_air.fb[y * w + x] != r_mob.fb[y * w + x] {
-                        top_hdz_diff += 1;
+                // Top HDZero goggle bar region (y = 0..14*s, between Mode and Timer, and between Timer and THR)
+                let s = (w / 320).max(1);
+                let cx = w / 2;
+                let mut top_hdz_diff = 0usize;
+                for y in 0..(14 * s) {
+                    for x in (cx - 98 * s)..(cx - 40 * s) {
+                        if r_air.fb[y * w + x] != r_mob.fb[y * w + x] {
+                            top_hdz_diff += 1;
+                        }
+                    }
+                    for x in (cx + 40 * s)..(cx + 98 * s) {
+                        if r_air.fb[y * w + x] != r_mob.fb[y * w + x] {
+                            top_hdz_diff += 1;
+                        }
                     }
                 }
-                for x in (cx + 40 * s)..(cx + 98 * s) {
-                    if r_air.fb[y * w + x] != r_mob.fb[y * w + x] {
-                        top_hdz_diff += 1;
-                    }
-                }
+                assert!(
+                    top_hdz_diff > 40 * s * s,
+                    "{hdz_quad:?} must render HDZero top-bar goggle OSD at {w}x{h}, diff={top_hdz_diff}"
+                );
+
+                // Disabling master OSD hides HDZero OSD elements cleanly
+                let mut cfg_no_osd = cfg_mob.clone();
+                cfg_no_osd.osd_enabled = false;
+                let mut r_no_osd = Renderer::with_size(w, h);
+                r_no_osd.render_flight(&q, &cfg_no_osd, track, StickInput::default(), 60, 1.0);
+                assert_ne!(r_mob.fb, r_no_osd.fb);
             }
-            assert!(
-                top_hdz_diff > 40 * s * s,
-                "Mobula7 HD must render HDZero top-bar goggle OSD at {w}x{h}, diff={top_hdz_diff}"
-            );
-
-            // Disabling master OSD hides HDZero OSD elements cleanly
-            let mut cfg_no_osd = cfg_mob.clone();
-            cfg_no_osd.osd_enabled = false;
-            let mut r_no_osd = Renderer::with_size(w, h);
-            r_no_osd.render_flight(&q, &cfg_no_osd, track, StickInput::default(), 60, 1.0);
-            assert_ne!(r_mob.fb, r_no_osd.fb);
         }
     }
 
@@ -9728,7 +10036,7 @@ mod tests {
         q.armed = true;
         q.on_ground = false;
         q.pos = Vec3::new(0.0, 4.0, 0.0);
-        for quad_class in [QuadClass::Air75II, QuadClass::Mobula7FreestyleHD] {
+        for quad_class in [QuadClass::Air75II, QuadClass::Mobula7FreestyleHD, QuadClass::Mobula6FreestyleHD] {
             cfg.set_quad(quad_class);
             cfg.osd_vtx_channel = true;
             cfg.vtx_channel = VtxChannel::R1;

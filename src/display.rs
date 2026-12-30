@@ -376,69 +376,78 @@ impl Blitter {
         }
 
         let src_w = self.src_w;
-        let row_bytes = self.out_w * 2;
-        let x_bytes = self.x_off * 2;
-        let mut last_sy = usize::MAX;
+        let out_w = self.out_w;
+        let out_h = self.out_h;
+        let stride = self.stride;
+        let x_off = self.x_off;
+        let y_off = self.y_off;
+        let origin = self.origin_byte_offset;
+        let int_scale = self.int_scale;
+        let row_bytes = out_w * 2;
+        let x_bytes = x_off * 2;
 
-        if self.int_scale == Some(1) {
-            for dy in 0..self.out_h {
-                let sy = self.y_lut[dy] as usize;
-                let src_row = &rgb565[sy * src_w..(sy + 1) * src_w];
-                let off = self.origin_byte_offset + (self.y_off + dy) * self.stride + x_bytes;
-                if off + row_bytes <= dst_len {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            src_row.as_ptr() as *const u8,
-                            dst_ptr.add(off),
-                            row_bytes,
-                        );
+        if int_scale == Some(1) {
+            let src_p = crate::workers::SendPtr(rgb565.as_ptr());
+            let y_lut_p = crate::workers::SendPtr(self.y_lut.as_ptr());
+            let dst_p = crate::workers::SendMutPtr(dst_ptr);
+            crate::workers::par_stripes(out_h, if out_w * out_h >= 500_000 { 1 } else { usize::MAX }, |y0, y1| {
+                for dy in y0..y1 {
+                    let sy = unsafe { *y_lut_p.as_ptr().add(dy) } as usize;
+                    let off = origin + (y_off + dy) * stride + x_bytes;
+                    if off + row_bytes <= dst_len {
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                src_p.as_ptr().add(sy * src_w) as *const u8,
+                                dst_p.as_ptr().add(off),
+                                row_bytes,
+                            );
+                        }
                     }
                 }
-            }
+            });
             return;
         }
 
-        for dy in 0..self.out_h {
-            let sy = self.y_lut[dy] as usize;
-            if sy != last_sy {
-                let src_row = &rgb565[sy * src_w..(sy + 1) * src_w];
-                match self.int_scale {
-                    Some(2) => {
-                        for (dst, &px) in self.row16.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
-                            *dst = [px, px];
-                        }
+        if out_w * out_h >= 500_000 && out_w <= 2048 {
+            let src_p = crate::workers::SendPtr(rgb565.as_ptr());
+            let x_lut_p = crate::workers::SendPtr(self.x_lut.as_ptr());
+            let y_lut_p = crate::workers::SendPtr(self.y_lut.as_ptr());
+            let dst_p = crate::workers::SendMutPtr(dst_ptr);
+            crate::workers::par_stripes(out_h, 240, |y0, y1| {
+                let mut local_row = [0u16; 2048];
+                let row16 = &mut local_row[..out_w];
+                let mut last_sy = usize::MAX;
+                for dy in y0..y1 {
+                    let sy = unsafe { *y_lut_p.as_ptr().add(dy) } as usize;
+                    if sy != last_sy {
+                        let src_row = unsafe { std::slice::from_raw_parts(src_p.as_ptr().add(sy * src_w), src_w) };
+                        let x_lut = unsafe { std::slice::from_raw_parts(x_lut_p.as_ptr(), out_w) };
+                        scale_row_16(row16, src_row, x_lut, int_scale);
+                        last_sy = sy;
                     }
-                    Some(3) => {
-                        for (dst, &px) in self.row16.as_chunks_mut::<3>().0.iter_mut().zip(src_row.iter()) {
-                            *dst = [px, px, px];
-                        }
-                    }
-                    Some(4) => {
-                        for (dst, &px) in self.row16.as_chunks_mut::<4>().0.iter_mut().zip(src_row.iter()) {
-                            *dst = [px, px, px, px];
-                        }
-                    }
-                    Some(scale) => {
-                        for (dst, &px) in self.row16.chunks_exact_mut(scale).zip(src_row.iter()) {
-                            dst.fill(px);
-                        }
-                    }
-                    None => {
-                        for (dst, &sx) in self.row16.iter_mut().zip(self.x_lut.iter()) {
-                            *dst = src_row[sx as usize];
+                    let off = origin + (y_off + dy) * stride + x_bytes;
+                    if off + row_bytes <= dst_len {
+                        unsafe {
+                            ptr::copy_nonoverlapping(row16.as_ptr() as *const u8, dst_p.as_ptr().add(off), row_bytes);
                         }
                     }
                 }
+            });
+            return;
+        }
+
+        let mut last_sy = usize::MAX;
+        for dy in 0..out_h {
+            let sy = self.y_lut[dy] as usize;
+            if sy != last_sy {
+                let src_row = &rgb565[sy * src_w..(sy + 1) * src_w];
+                scale_row_16(&mut self.row16, src_row, &self.x_lut, int_scale);
                 last_sy = sy;
             }
-            let off = self.origin_byte_offset + (self.y_off + dy) * self.stride + x_bytes;
+            let off = origin + (y_off + dy) * stride + x_bytes;
             if off + row_bytes <= dst_len {
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        self.row16.as_ptr() as *const u8,
-                        dst_ptr.add(off),
-                        row_bytes,
-                    );
+                    ptr::copy_nonoverlapping(self.row16.as_ptr() as *const u8, dst_ptr.add(off), row_bytes);
                 }
             }
         }
@@ -449,59 +458,58 @@ impl Blitter {
             return;
         };
         let src_w = self.src_w;
-        let row_bytes = self.out_w * 4;
-        let x_bytes = self.x_off * 4;
-        let mut last_sy = usize::MAX;
+        let out_w = self.out_w;
+        let out_h = self.out_h;
+        let stride = self.stride;
+        let x_off = self.x_off;
+        let y_off = self.y_off;
+        let origin = self.origin_byte_offset;
+        let int_scale = self.int_scale;
+        let row_bytes = out_w * 4;
+        let x_bytes = x_off * 4;
 
-        for dy in 0..self.out_h {
-            let sy = self.y_lut[dy] as usize;
-            if sy != last_sy {
-                let src_row = &rgb565[sy * src_w..(sy + 1) * src_w];
-                match self.int_scale {
-                    Some(1) => {
-                        for (dst, &c) in self.row32.iter_mut().zip(src_row.iter()) {
-                            *dst = lut[c as usize];
-                        }
+        if out_w * out_h >= 500_000 && out_w <= 2048 {
+            let src_p = crate::workers::SendPtr(rgb565.as_ptr());
+            let lut_p = crate::workers::SendPtr(lut.as_ptr());
+            let x_lut_p = crate::workers::SendPtr(self.x_lut.as_ptr());
+            let y_lut_p = crate::workers::SendPtr(self.y_lut.as_ptr());
+            let dst_p = crate::workers::SendMutPtr(dst_ptr);
+            crate::workers::par_stripes(out_h, 240, |y0, y1| {
+                let mut local_row = [0u32; 2048];
+                let row32 = &mut local_row[..out_w];
+                let mut last_sy = usize::MAX;
+                let lut_s = unsafe { std::slice::from_raw_parts(lut_p.as_ptr(), 65536) };
+                for dy in y0..y1 {
+                    let sy = unsafe { *y_lut_p.as_ptr().add(dy) } as usize;
+                    if sy != last_sy {
+                        let src_row = unsafe { std::slice::from_raw_parts(src_p.as_ptr().add(sy * src_w), src_w) };
+                        let x_lut = unsafe { std::slice::from_raw_parts(x_lut_p.as_ptr(), out_w) };
+                        scale_row_32(row32, src_row, lut_s, x_lut, int_scale);
+                        last_sy = sy;
                     }
-                    Some(2) => {
-                        for (dst, &c) in self.row32.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
-                            let px = lut[c as usize];
-                            *dst = [px, px];
-                        }
-                    }
-                    Some(3) => {
-                        for (dst, &c) in self.row32.as_chunks_mut::<3>().0.iter_mut().zip(src_row.iter()) {
-                            let px = lut[c as usize];
-                            *dst = [px, px, px];
-                        }
-                    }
-                    Some(4) => {
-                        for (dst, &c) in self.row32.as_chunks_mut::<4>().0.iter_mut().zip(src_row.iter()) {
-                            let px = lut[c as usize];
-                            *dst = [px, px, px, px];
-                        }
-                    }
-                    Some(scale) => {
-                        for (dst, &c) in self.row32.chunks_exact_mut(scale).zip(src_row.iter()) {
-                            dst.fill(lut[c as usize]);
-                        }
-                    }
-                    None => {
-                        for (dst, &sx) in self.row32.iter_mut().zip(self.x_lut.iter()) {
-                            *dst = lut[src_row[sx as usize] as usize];
+                    let off = origin + (y_off + dy) * stride + x_bytes;
+                    if off + row_bytes <= dst_len {
+                        unsafe {
+                            ptr::copy_nonoverlapping(row32.as_ptr() as *const u8, dst_p.as_ptr().add(off), row_bytes);
                         }
                     }
                 }
+            });
+            return;
+        }
+
+        let mut last_sy = usize::MAX;
+        for dy in 0..out_h {
+            let sy = self.y_lut[dy] as usize;
+            if sy != last_sy {
+                let src_row = &rgb565[sy * src_w..(sy + 1) * src_w];
+                scale_row_32(&mut self.row32, src_row, lut.as_slice(), &self.x_lut, int_scale);
                 last_sy = sy;
             }
-            let off = self.origin_byte_offset + (self.y_off + dy) * self.stride + x_bytes;
+            let off = origin + (y_off + dy) * stride + x_bytes;
             if off + row_bytes <= dst_len {
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        self.row32.as_ptr() as *const u8,
-                        dst_ptr.add(off),
-                        row_bytes,
-                    );
+                    ptr::copy_nonoverlapping(self.row32.as_ptr() as *const u8, dst_ptr.add(off), row_bytes);
                 }
             }
         }
@@ -543,6 +551,182 @@ impl Blitter {
                     ptr::copy_nonoverlapping(self.row24.as_ptr(), dst_ptr.add(off), row_bytes);
                 }
             }
+        }
+    }
+}
+
+#[inline]
+fn scale_row_16(dst_row: &mut [u16], src_row: &[u16], x_lut: &[u16], int_scale: Option<usize>) {
+    match int_scale {
+        Some(1) => dst_row.copy_from_slice(src_row),
+        Some(2) => {
+            for (dst, &px) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
+                *dst = [px, px];
+            }
+        }
+        Some(3) => {
+            for (dst, &px) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(src_row.iter()) {
+                *dst = [px, px, px];
+            }
+        }
+        Some(4) => {
+            for (dst, &px) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.iter()) {
+                *dst = [px, px, px, px];
+            }
+        }
+        Some(scale) => {
+            for (dst, &px) in dst_row.chunks_exact_mut(scale).zip(src_row.iter()) {
+                dst.fill(px);
+            }
+        }
+        None => {
+            for (dst, &sx) in dst_row.iter_mut().zip(x_lut.iter()) {
+                *dst = src_row[sx as usize];
+            }
+        }
+    }
+}
+
+#[inline]
+fn scale_row_32(
+    dst_row: &mut [u32],
+    src_row: &[u16],
+    lut: &[u32],
+    x_lut: &[u16],
+    int_scale: Option<usize>,
+) {
+    match int_scale {
+        Some(1) => {
+            for (dst, &c) in dst_row.iter_mut().zip(src_row.iter()) {
+                *dst = lut[c as usize];
+            }
+        }
+        Some(2) => {
+            for (dst, &c) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
+                let px = lut[c as usize];
+                *dst = [px, px];
+            }
+        }
+        Some(3) => {
+            for (dst, &c) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(src_row.iter()) {
+                let px = lut[c as usize];
+                *dst = [px, px, px];
+            }
+        }
+        Some(4) => {
+            for (dst, &c) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.iter()) {
+                let px = lut[c as usize];
+                *dst = [px, px, px, px];
+            }
+        }
+        Some(scale) => {
+            for (dst, &c) in dst_row.chunks_exact_mut(scale).zip(src_row.iter()) {
+                dst.fill(lut[c as usize]);
+            }
+        }
+        None => {
+            for (dst, &sx) in dst_row.iter_mut().zip(x_lut.iter()) {
+                *dst = lut[src_row[sx as usize] as usize];
+            }
+        }
+    }
+}
+
+/// Adaptive HDMI resolution governor that steps internal render resolution down when
+/// sustained frame work approaches the 16.67 ms (60 FPS) budget, and steps back up once
+/// headroom is sustained. Keeps physics and feel locked at >= 60 FPS on CardputerZero.
+pub struct HdmiPerfGuard {
+    tier: u8,
+    ema_ms: f32,
+    slow_frames: u16,
+    spike_frames: u8,
+    fast_frames: u16,
+}
+
+impl HdmiPerfGuard {
+    pub const fn tier_dims(tier: u8) -> (usize, usize) {
+        match tier {
+            0 => (320, 170),
+            1 => (480, 270), // Exact 4x integer scale into 1920x1080
+            2 => (640, 360), // Exact 2x into 720p, 3x into 1080p
+            _ => (960, 540), // Exact 2x into 1080p
+        }
+    }
+
+    pub const fn max_tier(configured: HdmiResolution) -> u8 {
+        match configured {
+            HdmiResolution::Native320 => 0,
+            HdmiResolution::Hd640 => 2,
+            HdmiResolution::Qhd960 => 3,
+        }
+    }
+
+    pub const fn new(configured: HdmiResolution) -> Self {
+        Self {
+            tier: Self::max_tier(configured),
+            ema_ms: 6.0,
+            slow_frames: 0,
+            spike_frames: 0,
+            fast_frames: 0,
+        }
+    }
+
+    pub fn reset_to(&mut self, configured: HdmiResolution) {
+        self.tier = Self::max_tier(configured);
+        self.ema_ms = 6.0;
+        self.slow_frames = 0;
+        self.spike_frames = 0;
+        self.fast_frames = 0;
+    }
+
+    #[inline]
+    pub fn effective_size(&self, configured: HdmiResolution, hdmi_active: bool) -> (usize, usize) {
+        if !hdmi_active {
+            return (SCREEN_W, SCREEN_H);
+        }
+        let max_t = Self::max_tier(configured);
+        Self::tier_dims(self.tier.min(max_t))
+    }
+
+    #[inline]
+    pub fn record_frame(&mut self, work_ms: f32, configured: HdmiResolution, hdmi_active: bool) {
+        if !hdmi_active || !work_ms.is_finite() {
+            return;
+        }
+        let max_t = Self::max_tier(configured);
+        if self.tier > max_t {
+            self.tier = max_t;
+        }
+        self.ema_ms = self.ema_ms * 0.85 + work_ms * 0.15;
+
+        if work_ms > 16.0 {
+            self.spike_frames = self.spike_frames.saturating_add(1);
+        } else {
+            self.spike_frames = 0;
+        }
+        if self.ema_ms > 13.8 {
+            self.slow_frames = self.slow_frames.saturating_add(1);
+            self.fast_frames = 0;
+        } else if self.ema_ms < 8.5 {
+            self.fast_frames = self.fast_frames.saturating_add(1);
+            self.slow_frames = 0;
+        } else {
+            self.slow_frames = 0;
+            self.fast_frames = 0;
+        }
+
+        if self.tier > 0 && (self.slow_frames >= 10 || self.spike_frames >= 4) {
+            self.tier -= 1;
+            self.slow_frames = 0;
+            self.spike_frames = 0;
+            self.fast_frames = 0;
+            self.ema_ms = 9.0;
+        } else if self.tier < max_t && self.fast_frames >= 180 {
+            self.tier += 1;
+            self.fast_frames = 0;
+            self.slow_frames = 0;
+            self.spike_frames = 0;
+            self.ema_ms = 10.5;
         }
     }
 }
@@ -834,6 +1018,7 @@ pub struct DisplayManager {
     backlight: Option<LcdBacklight>,
     explicit_fbdev: bool,
     lcd_showing_hdmi_notice: bool,
+    lcd_mirror_div: u8,
     last_hdmi_output_mode: HdmiOutputMode,
     last_lcd_backlight_mode: HdmiLcdBacklight,
     last_hotplug_check: Instant,
@@ -860,6 +1045,7 @@ impl DisplayManager {
                     backlight: None,
                     explicit_fbdev: true,
                     lcd_showing_hdmi_notice: false,
+                    lcd_mirror_div: 0,
                     last_hdmi_output_mode: hdmi_output_mode,
                     last_lcd_backlight_mode: lcd_backlight_mode,
                     last_hotplug_check: Instant::now(),
@@ -904,6 +1090,7 @@ impl DisplayManager {
                     backlight: None,
                     explicit_fbdev: false,
                     lcd_showing_hdmi_notice: false,
+                    lcd_mirror_div: 0,
                     last_hdmi_output_mode: hdmi_output_mode,
                     last_lcd_backlight_mode: lcd_backlight_mode,
                     last_hotplug_check: Instant::now(),
@@ -930,6 +1117,7 @@ impl DisplayManager {
             backlight,
             explicit_fbdev: false,
             lcd_showing_hdmi_notice: false,
+            lcd_mirror_div: 0,
             last_hdmi_output_mode: hdmi_output_mode,
             last_lcd_backlight_mode: lcd_backlight_mode,
             last_hotplug_check: Instant::now(),
@@ -938,14 +1126,10 @@ impl DisplayManager {
         })
     }
 
-    /// Active software render resolution: uses `hdmi_res` whenever HDMI is active,
-    /// otherwise CardputerZero's native `320x170`.
-    pub fn desired_render_size(&self, hdmi_res: HdmiResolution) -> (usize, usize) {
-        if self.hdmi.is_some() {
-            hdmi_res.dimensions()
-        } else {
-            (SCREEN_W, SCREEN_H)
-        }
+    /// Returns true while an HDMI output backend is actively open.
+    #[inline]
+    pub fn is_hdmi_active(&self) -> bool {
+        self.hdmi.is_some()
     }
 
     /// Short status string for Settings / LCD notice (e.g. `"1280x720 DRM"`, `"1920x1080 WL"`, `"Off"`).
@@ -1119,7 +1303,16 @@ impl DisplayManager {
                 }
             } else {
                 self.lcd_showing_hdmi_notice = false;
-                lcd.present(rgb565, src_w, src_h);
+                if hdmi_on {
+                    // Throttle secondary SPI LCD mirror to 20 Hz while HDMI is active to free CPU & SPI bus.
+                    self.lcd_mirror_div = self.lcd_mirror_div.wrapping_add(1);
+                    if self.lcd_mirror_div.is_multiple_of(3) {
+                        lcd.present(rgb565, src_w, src_h);
+                    }
+                } else {
+                    self.lcd_mirror_div = 0;
+                    lcd.present(rgb565, src_w, src_h);
+                }
             }
         }
     }
@@ -1592,5 +1785,44 @@ mod tests {
         assert_eq!(read_u32_file(&dir.join("brightness")), Some(200));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hdmi_perf_guard_steps_down_and_recovers() {
+        let mut g = HdmiPerfGuard::new(HdmiResolution::Qhd960);
+        assert_eq!(g.effective_size(HdmiResolution::Qhd960, false), (SCREEN_W, SCREEN_H));
+        assert_eq!(g.effective_size(HdmiResolution::Qhd960, true), (960, 540));
+
+        // 4 consecutive spikes > 16 ms must step down immediately to protect 60 FPS floor
+        for _ in 0..4 {
+            g.record_frame(17.5, HdmiResolution::Qhd960, true);
+        }
+        assert_eq!(g.effective_size(HdmiResolution::Qhd960, true), (640, 360));
+
+        // Sustained slow EMA > 13.8 ms steps down through 480x270 to 320x170 floor
+        for _ in 0..25 {
+            g.record_frame(15.2, HdmiResolution::Qhd960, true);
+        }
+        assert_eq!(g.effective_size(HdmiResolution::Qhd960, true), (480, 270));
+        for _ in 0..25 {
+            g.record_frame(15.2, HdmiResolution::Qhd960, true);
+        }
+        assert_eq!(g.effective_size(HdmiResolution::Qhd960, true), (320, 170));
+
+        // Extra slow frames stay clamped at tier 0 (never underflow)
+        for _ in 0..10 {
+            g.record_frame(20.0, HdmiResolution::Qhd960, true);
+        }
+        assert_eq!(g.effective_size(HdmiResolution::Qhd960, true), (320, 170));
+
+        // Sustained headroom (< 8.5 ms for 180 frames after EMA decay) recovers back up one tier
+        for _ in 0..200 {
+            g.record_frame(5.0, HdmiResolution::Qhd960, true);
+        }
+        assert_eq!(g.effective_size(HdmiResolution::Qhd960, true), (480, 270));
+
+        // Reset restores configured max tier
+        g.reset_to(HdmiResolution::Qhd960);
+        assert_eq!(g.effective_size(HdmiResolution::Qhd960, true), (960, 540));
     }
 }

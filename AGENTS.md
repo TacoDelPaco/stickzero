@@ -15,7 +15,7 @@ Project conventions and release workflow for AI coding agents working on **Stick
 | --- | --- |
 | Entry & loop | `src/main.rs`, `src/config.rs`, `src/linux_sys.rs` |
 | Flight sim & AI | `src/physics.rs`, `src/math.rs`, `src/bots.rs`, `src/scoring.rs`, `src/tracks.rs` |
-| Rendering & UI | `src/renderer.rs`, `src/gate_style.rs`, `src/font.rs`, `src/png.rs` |
+| Rendering & UI | `src/renderer.rs`, `src/gate_style.rs`, `src/font.rs`, `src/png.rs`, `src/workers.rs` |
 | Display backends | `src/display.rs`, `src/wayland.rs`, `src/drm.rs` |
 | Input, IMU, BT/Wi-Fi | `src/input.rs`, `src/hidraw.rs`, `src/imu.rs`, `src/bt.rs`, `src/wifi.rs` |
 | Audio & DVR | `src/audio.rs`, `src/dvr.rs`, `src/dvr_export.rs` |
