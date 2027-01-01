@@ -1179,9 +1179,9 @@ impl Renderer {
         for _ in 0..=steps {
             if x0 >= 0 && x0 < w && y0 >= 0 && y0 < h {
                 let idx = (y0 as usize) * stride + (x0 as usize);
-                // Proportional ~0.5% depth tolerance (at least 2 u16 units, max 6) beats own-face quantization
+                // Proportional ~1.5% depth tolerance (at least 2 u16 units, max 96) beats own-face quantization
                 // while rejecting any back wall behind the foreground surface!
-                let bias = (iz * 0.005).clamp(1.0, 6.0);
+                let bias = (iz * 0.015).clamp(2.0, 96.0);
                 let z_test = ((iz + bias) as i32).clamp(1, 65535) as u16;
                 if z_test >= self.zbuf[idx] {
                     if write_z {
@@ -1242,7 +1242,8 @@ impl Renderer {
         // Split scanlines so `fy < v[1].y` is evaluated once per triangle instead of per row.
         let y_mid = ((v[1].y.ceil() as i32) - 1).min(y_end);
 
-        if h_top > 1e-4 && y_start <= y_mid {
+        let drew_top = h_top > 1e-4 && y_start <= y_mid;
+        if drew_top {
             let inv_h_top = 1.0 / h_top;
             let dxb_dy = (v[1].x - v[0].x) * inv_h_top;
             let dizb_dy = (v[1].iz - v[0].iz) * inv_h_top;
@@ -1263,9 +1264,9 @@ impl Renderer {
                     let span = (x_end - x_start) as usize;
                     let iz0 = (iza + diz_dx * (x_start as f32 - xa)).clamp(1.0, 65000.0);
                     let iz1 = (iz0 + diz_dx * span as f32).clamp(1.0, 65000.0);
-                    let mut iz_fp = (iz0 * 32768.0) as i32;
+                    let mut iz_fp = (iz0 * 16384.0) as i32;
                     let diz_fp = if span > 0 {
-                        (((iz1 - iz0) * 32768.0) / span as f32) as i32
+                        (((iz1 - iz0) * 16384.0) / span as f32) as i32
                     } else {
                         0
                     };
@@ -1276,7 +1277,7 @@ impl Renderer {
                     let z_slice = &mut self.zbuf[xs..=xe];
                     let f_slice = &mut self.fb[xs..=xe];
                     for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
-                        let zu = (iz_fp >> 15) as u16;
+                        let zu = (iz_fp >> 14) as u16;
                         if zu > *zb {
                             *zb = zu;
                             *fb = color;
@@ -1291,7 +1292,7 @@ impl Renderer {
             }
         }
 
-        let y_bot_start = (y_mid + 1).max(y_start);
+        let y_bot_start = if drew_top { (y_mid + 1).max(y_start) } else { y_start };
         if h_bot > 1e-4 && y_bot_start <= y_end {
             let dy_a = y_bot_start as f32 - v[0].y;
             xa_l = v[0].x + dxa_dy * dy_a;
@@ -1317,9 +1318,9 @@ impl Renderer {
                     let span = (x_end - x_start) as usize;
                     let iz0 = (iza + diz_dx * (x_start as f32 - xa)).clamp(1.0, 65000.0);
                     let iz1 = (iz0 + diz_dx * span as f32).clamp(1.0, 65000.0);
-                    let mut iz_fp = (iz0 * 32768.0) as i32;
+                    let mut iz_fp = (iz0 * 16384.0) as i32;
                     let diz_fp = if span > 0 {
-                        (((iz1 - iz0) * 32768.0) / span as f32) as i32
+                        (((iz1 - iz0) * 16384.0) / span as f32) as i32
                     } else {
                         0
                     };
@@ -1330,7 +1331,7 @@ impl Renderer {
                     let z_slice = &mut self.zbuf[xs..=xe];
                     let f_slice = &mut self.fb[xs..=xe];
                     for (zb, fb) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
-                        let zu = (iz_fp >> 15) as u16;
+                        let zu = (iz_fp >> 14) as u16;
                         if zu > *zb {
                             *zb = zu;
                             *fb = color;
@@ -1376,7 +1377,8 @@ impl Renderer {
         let h_bot = v[2].y - v[1].y;
         let y_mid = ((v[1].y.ceil() as i32) - 1).min(y_end);
 
-        if h_top > 1e-4 && y_start <= y_mid {
+        let drew_top = h_top > 1e-4 && y_start <= y_mid;
+        if drew_top {
             let dxb_dy = (v[1].x - v[0].x) / h_top;
             let mut xb_l = v[0].x + dxb_dy * dy0;
             for y in y_start..=y_mid {
@@ -1392,7 +1394,7 @@ impl Renderer {
             }
         }
 
-        let y_bot_start = (y_mid + 1).max(y_start);
+        let y_bot_start = if drew_top { (y_mid + 1).max(y_start) } else { y_start };
         if h_bot > 1e-4 && y_bot_start <= y_end {
             let dy_a = y_bot_start as f32 - v[0].y;
             xa_l = v[0].x + dxa_dy * dy_a;
@@ -1485,9 +1487,9 @@ impl Renderer {
             let span = (x_end - x_start) as usize;
             let iz0 = (iza + diz_dx * (x_start as f32 - xa)).clamp(1.0, 65000.0);
             let iz1 = (iz0 + diz_dx * span as f32).clamp(1.0, 65000.0);
-            let mut iz_fp = (iz0 * 32768.0) as i32;
+            let mut iz_fp = (iz0 * 16384.0) as i32;
             let diz_fp = if span > 0 {
-                (((iz1 - iz0) * 32768.0) / span as f32) as i32
+                (((iz1 - iz0) * 16384.0) / span as f32) as i32
             } else {
                 0
             };
@@ -1500,7 +1502,7 @@ impl Renderer {
 
             if iz0 < HATCH_MIN_Z as f32 && iz1 < HATCH_MIN_Z as f32 {
                 for (zb, fb_px) in z_slice.iter_mut().zip(f_slice.iter_mut()) {
-                    let zu = (iz_fp >> 15) as u16;
+                    let zu = (iz_fp >> 14) as u16;
                     if zu > *zb {
                         *zb = zu;
                         *fb_px = color;
@@ -1509,7 +1511,7 @@ impl Renderer {
                 }
             } else if cross {
                 for (x, (zb, fb_px)) in (x_start..).zip(z_slice.iter_mut().zip(f_slice.iter_mut())) {
-                    let zu = (iz_fp >> 15) as u16;
+                    let zu = (iz_fp >> 14) as u16;
                     if zu > *zb {
                         *zb = zu;
                         let is_stroke = zu >= HATCH_MIN_Z && (((x + y) & 3) == 0 || ((x - y) & 3) == 0);
@@ -1519,7 +1521,7 @@ impl Renderer {
                 }
             } else {
                 for (x, (zb, fb_px)) in (x_start..).zip(z_slice.iter_mut().zip(f_slice.iter_mut())) {
-                    let zu = (iz_fp >> 15) as u16;
+                    let zu = (iz_fp >> 14) as u16;
                     if zu > *zb {
                         *zb = zu;
                         let is_stroke = zu >= HATCH_MIN_Z && ((x + y) & 3) == 0;
@@ -1530,7 +1532,8 @@ impl Renderer {
             }
         }
 
-        if h_top > 1e-4 && y_start <= y_mid {
+        let drew_top = h_top > 1e-4 && y_start <= y_mid;
+        if drew_top {
             let inv_h_top = 1.0 / h_top;
             let dxb_dy = (v[1].x - v[0].x) * inv_h_top;
             let dizb_dy = (v[1].iz - v[0].iz) * inv_h_top;
@@ -1550,7 +1553,7 @@ impl Renderer {
             }
         }
 
-        let y_bot_start = (y_mid + 1).max(y_start);
+        let y_bot_start = if drew_top { (y_mid + 1).max(y_start) } else { y_start };
         if h_bot > 1e-4 && y_bot_start <= y_end {
             let dy_a = y_bot_start as f32 - v[0].y;
             xa_l = v[0].x + dxa_dy * dy_a;
@@ -1717,52 +1720,109 @@ impl Renderer {
         }
     }
 
-    /// Sutherland-Hodgman clip a 3D quad against `z >= NEAR_Z` and project to screen vertices.
+    /// Sutherland-Hodgman clip a 3D quad against all 5 camera-space frustum planes
+    /// (near + 4 side planes with a small 1.005 guard margin) and project to screen vertices.
+    /// Returns `(screen_verts, edge_real, count)` where `edge_real[k]` is `true` iff edge
+    /// `k -> (k + 1) % count` originates from one of the quad's 4 real edges (not a clip plane).
     fn clip_project_quad(
         &self,
         verts: [Vec3; 4],
         cam_pos: Vec3,
         cam_inv: Quat,
-    ) -> Option<([Vec3; 5], [ScreenVert; 5], usize)> {
-        let mut c = [Vec3::ZERO; 4];
+    ) -> Option<([ScreenVert; 10], [bool; 10], usize)> {
+        let mut buf_a_p = [Vec3::ZERO; 10];
+        let mut buf_a_r = [false; 10];
+        let mut buf_b_p = [Vec3::ZERO; 10];
+        let mut buf_b_r = [false; 10];
         for i in 0..4 {
-            c[i] = Self::world_to_cam(verts[i], cam_pos, cam_inv);
+            buf_a_p[i] = Self::world_to_cam(verts[i], cam_pos, cam_inv);
+            buf_a_r[i] = true;
         }
 
-        let mut clipped = [Vec3::ZERO; 5];
-        let mut count = 0usize;
-        for i in 0..4 {
-            let cur = c[i];
-            let nxt = c[(i + 1) & 3];
-            let cur_in = cur.z >= NEAR_Z;
-            let nxt_in = nxt.z >= NEAR_Z;
-            if cur_in {
-                if count < 5 {
-                    clipped[count] = cur;
-                    count += 1;
-                }
-                if !nxt_in && count < 5 {
-                    let t = (NEAR_Z - cur.z) / (nxt.z - cur.z);
-                    clipped[count] = cur.add(nxt.sub(cur).scale(t));
-                    count += 1;
-                }
-            } else if nxt_in && count < 5 {
-                let t = (NEAR_Z - cur.z) / (nxt.z - cur.z);
-                clipped[count] = cur.add(nxt.sub(cur).scale(t));
-                count += 1;
+        let clip_plane = |src_p: &[Vec3; 10],
+                          src_r: &[bool; 10],
+                          src_n: usize,
+                          dst_p: &mut [Vec3; 10],
+                          dst_r: &mut [bool; 10],
+                          dist_fn: &dyn Fn(Vec3) -> f32|
+         -> usize {
+            if src_n < 3 {
+                return 0;
             }
-        }
+            let mut out_n = 0usize;
+            for i in 0..src_n {
+                let cur = src_p[i];
+                let cur_real = src_r[i];
+                let nxt = src_p[(i + 1) % src_n];
+                let d_cur = dist_fn(cur);
+                let d_nxt = dist_fn(nxt);
+                let cur_in = d_cur >= 0.0;
+                let nxt_in = d_nxt >= 0.0;
+                if cur_in && nxt_in {
+                    if out_n < 10 {
+                        dst_p[out_n] = cur;
+                        dst_r[out_n] = cur_real;
+                        out_n += 1;
+                    }
+                } else if cur_in && !nxt_in {
+                    if out_n < 10 {
+                        dst_p[out_n] = cur;
+                        dst_r[out_n] = cur_real;
+                        out_n += 1;
+                    }
+                    if out_n < 10 {
+                        let denom = d_cur - d_nxt;
+                        let t = if denom.abs() > 1e-8 {
+                            (d_cur / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        dst_p[out_n] = cur.add(nxt.sub(cur).scale(t));
+                        dst_r[out_n] = false;
+                        out_n += 1;
+                    }
+                } else if !cur_in && nxt_in && out_n < 10 {
+                    let denom = d_cur - d_nxt;
+                    let t = if denom.abs() > 1e-8 {
+                        (d_cur / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    dst_p[out_n] = cur.add(nxt.sub(cur).scale(t));
+                    dst_r[out_n] = cur_real;
+                    out_n += 1;
+                }
+            }
+            out_n
+        };
+
+        let gx = (self.half_w() / self.focal) * 1.005;
+        let gy = (self.half_h() / self.focal) * 1.005;
+
+        let n1 = clip_plane(&buf_a_p, &buf_a_r, 4, &mut buf_b_p, &mut buf_b_r, &|p| p.z - NEAR_Z);
+        if n1 < 3 { return None; }
+        let n2 = clip_plane(&buf_b_p, &buf_b_r, n1, &mut buf_a_p, &mut buf_a_r, &|p| p.x + p.z * gx);
+        if n2 < 3 { return None; }
+        let n3 = clip_plane(&buf_a_p, &buf_a_r, n2, &mut buf_b_p, &mut buf_b_r, &|p| p.z * gx - p.x);
+        if n3 < 3 { return None; }
+        let n4 = clip_plane(&buf_b_p, &buf_b_r, n3, &mut buf_a_p, &mut buf_a_r, &|p| p.y + p.z * gy);
+        if n4 < 3 { return None; }
+        let count = clip_plane(&buf_a_p, &buf_a_r, n4, &mut buf_b_p, &mut buf_b_r, &|p| p.z * gy - p.y);
         if count < 3 {
             return None;
         }
 
-        let mut sv = [ScreenVert { x: 0.0, y: 0.0, iz: 0.0 }; 5];
+        let mut sv = [ScreenVert { x: 0.0, y: 0.0, iz: 0.0 }; 10];
         let mut min_x = f32::MAX;
         let mut max_x = f32::MIN;
         let mut min_y = f32::MAX;
         let mut max_y = f32::MIN;
         for i in 0..count {
-            let p = self.project_sv(clipped[i]);
+            let mut cam_v = buf_b_p[i];
+            if cam_v.z < NEAR_Z {
+                cam_v.z = NEAR_Z;
+            }
+            let p = self.project_sv(cam_v);
             sv[i] = p;
             min_x = min_x.min(p.x);
             max_x = max_x.max(p.x);
@@ -1772,12 +1832,12 @@ impl Renderer {
         if max_x < 0.0 || min_x >= self.w() as f32 || max_y < 0.0 || min_y >= self.h() as f32 {
             return None;
         }
-        Some((clipped, sv, count))
+        Some((sv, buf_b_r, count))
     }
 
     /// Pass 1: Fill a 3D quad into framebuffer + 16-bit Z-buffer.
     fn draw_3d_quad_fill_z(&mut self, verts: [Vec3; 4], cam_pos: Vec3, cam_inv: Quat, fill: u16) {
-        if let Some((_, sv, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
+        if let Some((sv, _, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
             for k in 1..(count - 1) {
                 self.fill_tri_z(sv[0], sv[k], sv[k + 1], fill);
             }
@@ -1786,7 +1846,7 @@ impl Renderer {
 
     /// Fill a 3D quad without Z-test/Z-write (used for unified cel ground shadows & sky clouds).
     fn draw_3d_quad_flat(&mut self, verts: [Vec3; 4], cam_pos: Vec3, cam_inv: Quat, fill: u16) {
-        if let Some((_, sv, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
+        if let Some((sv, _, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
             for k in 1..(count - 1) {
                 self.fill_tri_flat(sv[0], sv[k], sv[k + 1], fill);
             }
@@ -1803,7 +1863,7 @@ impl Renderer {
         hatch_col: u16,
         hatch_mode: u8,
     ) {
-        if let Some((_, sv, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
+        if let Some((sv, _, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
             for k in 1..(count - 1) {
                 self.fill_tri_z_hatched(sv[0], sv[k], sv[k + 1], fill, hatch_col, hatch_mode);
             }
@@ -1812,13 +1872,12 @@ impl Renderer {
 
     /// Pass 2: Draw strictly hidden-line occluded 3D quad edges against the completed Z-buffer.
     fn draw_3d_quad_edges_z(&mut self, verts: [Vec3; 4], cam_pos: Vec3, cam_inv: Quat, edge: u16) {
-        if let Some((clipped, sv, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
+        if let Some((sv, edge_real, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
             for k in 0..count {
-                let n = (k + 1) % count;
-                // Skip artificial edge generated along the camera near clip plane
-                if (clipped[k].z - NEAR_Z).abs() < 1e-3 && (clipped[n].z - NEAR_Z).abs() < 1e-3 {
+                if !edge_real[k] {
                     continue;
                 }
+                let n = (k + 1) % count;
                 if let Some((x0, y0, iz0, x1, y1, iz1)) =
                     self.clip_line_2d_z(sv[k].x, sv[k].y, sv[k].iz, sv[n].x, sv[n].y, sv[n].iz)
                 {
@@ -1830,15 +1889,15 @@ impl Renderer {
 
     /// Clip and rasterize both fill + outline of a 3D quad (used for gate beams & banners).
     fn draw_3d_quad_z(&mut self, verts: [Vec3; 4], cam_pos: Vec3, cam_inv: Quat, fill: u16, edge: u16, _wireframe: bool) {
-        if let Some((clipped, sv, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
+        if let Some((sv, edge_real, count)) = self.clip_project_quad(verts, cam_pos, cam_inv) {
             for k in 1..(count - 1) {
                 self.fill_tri_z(sv[0], sv[k], sv[k + 1], fill);
             }
             for k in 0..count {
-                let n = (k + 1) % count;
-                if (clipped[k].z - NEAR_Z).abs() < 1e-3 && (clipped[n].z - NEAR_Z).abs() < 1e-3 {
+                if !edge_real[k] {
                     continue;
                 }
+                let n = (k + 1) % count;
                 if let Some((x0, y0, iz0, x1, y1, iz1)) =
                     self.clip_line_2d_z(sv[k].x, sv[k].y, sv[k].iz, sv[n].x, sv[n].y, sv[n].iz)
                 {
@@ -2594,7 +2653,11 @@ impl Renderer {
                         if z0 > z_r {
                             let diff = z0 - z_r;
                             let thr = (z0 >> 2).max(min_thr);
-                            if z_r == 0 || diff > thr {
+                            let planar = z_r > 0
+                                && x > 0
+                                && z_cur[x - 1] > z0
+                                && (z_cur[x - 1] - z0).abs_diff(diff) <= (diff >> 2).max(6);
+                            if z_r == 0 || (diff > thr && !planar) {
                                 fb[i + 1] = ink_col;
                                 if extra_px > 0 && z0 >= near_z {
                                     for k in 1..=extra_px {
@@ -2610,7 +2673,11 @@ impl Renderer {
                         } else if z_r > z0 {
                             let diff = z_r - z0;
                             let thr = (z_r >> 2).max(min_thr);
-                            if z0 == 0 || diff > thr {
+                            let planar = z0 > 0
+                                && x + 2 < w
+                                && z_cur[x + 2] > z_r
+                                && (z_cur[x + 2] - z_r).abs_diff(diff) <= (diff >> 2).max(6);
+                            if z0 == 0 || (diff > thr && !planar) {
                                 fb[i] = ink_col;
                                 if extra_px > 0 && z_r >= near_z {
                                     for k in 1..=extra_px {
@@ -2627,7 +2694,11 @@ impl Renderer {
                         if z0 > z_d {
                             let diff = z0 - z_d;
                             let thr = (z0 >> 2).max(min_thr);
-                            if z_d == 0 || diff > thr {
+                            let planar = z_d > 0
+                                && y > 0
+                                && zbuf[(y - 1) * w + x] > z0
+                                && (zbuf[(y - 1) * w + x] - z0).abs_diff(diff) <= (diff >> 2).max(6);
+                            if z_d == 0 || (diff > thr && !planar) {
                                 fb[next_row + x] = ink_col;
                                 if extra_px > 0 && z0 >= near_z {
                                     for k in 1..=extra_px {
@@ -2643,7 +2714,11 @@ impl Renderer {
                         } else if z_d > z0 {
                             let diff = z_d - z0;
                             let thr = (z_d >> 2).max(min_thr);
-                            if z0 == 0 || diff > thr {
+                            let planar = z0 > 0
+                                && y + 2 < h
+                                && zbuf[(y + 2) * w + x] > z_d
+                                && (zbuf[(y + 2) * w + x] - z_d).abs_diff(diff) <= (diff >> 2).max(6);
+                            if z0 == 0 || (diff > thr && !planar) {
                                 fb[i] = ink_col;
                                 if extra_px > 0 && z_d >= near_z {
                                     for k in 1..=extra_px {
@@ -2669,7 +2744,11 @@ impl Renderer {
                     if z0 > z_r {
                         let diff = z0 - z_r;
                         let thr = (z0 >> 2).max(min_thr);
-                        if z_r == 0 || diff > thr {
+                        let planar = z_r > 0
+                            && x > 0
+                            && z_cur[x - 1] > z0
+                            && (z_cur[x - 1] - z0).abs_diff(diff) <= (diff >> 2).max(6);
+                        if z_r == 0 || (diff > thr && !planar) {
                             fb[i + 1] = ink_col;
                             if extra_px > 0 && z0 >= near_z {
                                 for k in 1..=extra_px {
@@ -2685,7 +2764,11 @@ impl Renderer {
                     } else if z_r > z0 {
                         let diff = z_r - z0;
                         let thr = (z_r >> 2).max(min_thr);
-                        if z0 == 0 || diff > thr {
+                        let planar = z0 > 0
+                            && x + 2 < w
+                            && z_cur[x + 2] > z_r
+                            && (z_cur[x + 2] - z_r).abs_diff(diff) <= (diff >> 2).max(6);
+                        if z0 == 0 || (diff > thr && !planar) {
                             fb[i] = ink_col;
                             if extra_px > 0 && z_r >= near_z {
                                 for k in 1..=extra_px {
@@ -2702,7 +2785,11 @@ impl Renderer {
                     if z0 > z_d {
                         let diff = z0 - z_d;
                         let thr = (z0 >> 2).max(min_thr);
-                        if z_d == 0 || diff > thr {
+                        let planar = z_d > 0
+                            && y > 0
+                            && zbuf[(y - 1) * w + x] > z0
+                            && (zbuf[(y - 1) * w + x] - z0).abs_diff(diff) <= (diff >> 2).max(6);
+                        if z_d == 0 || (diff > thr && !planar) {
                             fb[next_row + x] = ink_col;
                             if extra_px > 0 && z0 >= near_z {
                                 for k in 1..=extra_px {
@@ -2718,7 +2805,11 @@ impl Renderer {
                     } else if z_d > z0 {
                         let diff = z_d - z0;
                         let thr = (z_d >> 2).max(min_thr);
-                        if z0 == 0 || diff > thr {
+                        let planar = z0 > 0
+                            && y + 2 < h
+                            && zbuf[(y + 2) * w + x] > z_d
+                            && (zbuf[(y + 2) * w + x] - z_d).abs_diff(diff) <= (diff >> 2).max(6);
+                        if z0 == 0 || (diff > thr && !planar) {
                             fb[i] = ink_col;
                             if extra_px > 0 && z_d >= near_z {
                                 for k in 1..=extra_px {
@@ -2744,7 +2835,11 @@ impl Renderer {
                 if z0 > z_d {
                     let diff = z0 - z_d;
                     let thr = (z0 >> 2).max(min_thr);
-                    if z_d == 0 || diff > thr {
+                    let planar = z_d > 0
+                        && y > 0
+                        && zbuf[(y - 1) * w + rx] > z0
+                        && (zbuf[(y - 1) * w + rx] - z0).abs_diff(diff) <= (diff >> 2).max(6);
+                    if z_d == 0 || (diff > thr && !planar) {
                         fb[next_row + rx] = ink_col;
                         if extra_px > 0 && z0 >= near_z {
                             for k in 1..=extra_px {
@@ -2760,7 +2855,11 @@ impl Renderer {
                 } else if z_d > z0 {
                     let diff = z_d - z0;
                     let thr = (z_d >> 2).max(min_thr);
-                    if z0 == 0 || diff > thr {
+                    let planar = z0 > 0
+                        && y + 2 < h
+                        && zbuf[(y + 2) * w + rx] > z_d
+                        && (zbuf[(y + 2) * w + rx] - z_d).abs_diff(diff) <= (diff >> 2).max(6);
+                    if z0 == 0 || (diff > thr && !planar) {
                         fb[i] = ink_col;
                         if extra_px > 0 && z_d >= near_z {
                             for k in 1..=extra_px {
@@ -2840,7 +2939,11 @@ impl Renderer {
             if z0 > z_r {
                 let diff = z0 - z_r;
                 let thr = (z0 >> 2).max(min_thr);
-                if z_r == 0 || diff > thr {
+                let planar = z_r > 0
+                    && x > 0
+                    && z_cur[x - 1] > z0
+                    && (z_cur[x - 1] - z0).abs_diff(diff) <= (diff >> 2).max(6);
+                if z_r == 0 || (diff > thr && !planar) {
                     fb[i + 1] = ink_col;
                     if extra_px > 0 && z0 >= near_z {
                         for k in 1..=extra_px {
@@ -2856,7 +2959,11 @@ impl Renderer {
             } else if z_r > z0 {
                 let diff = z_r - z0;
                 let thr = (z_r >> 2).max(min_thr);
-                if z0 == 0 || diff > thr {
+                let planar = z0 > 0
+                    && x + 2 < w
+                    && z_cur[x + 2] > z_r
+                    && (z_cur[x + 2] - z_r).abs_diff(diff) <= (diff >> 2).max(6);
+                if z0 == 0 || (diff > thr && !planar) {
                     fb[i] = ink_col;
                     if extra_px > 0 && z_r >= near_z {
                         for k in 1..=extra_px {
@@ -10286,5 +10393,127 @@ mod tests {
         let mut utf8 = StackBuf::<4>::new();
         let _ = write!(utf8, "abécd");
         assert_eq!(utf8.as_str(), "abé");
+    }
+
+    #[test]
+    fn test_close_rolled_objects_no_tearing_or_false_ink() {
+        use crate::tracks::{Structure, StructureColor, Track};
+
+        let distances = [0.25_f32, 1.0, 2.5, 4.2];
+        static FRONT_WALLS: [[Structure; 1]; 4] = [
+            [Structure::aabb(-30.0, 0.0, 0.25, 30.0, 30.0, 2.25, StructureColor::Concrete)],
+            [Structure::aabb(-30.0, 0.0, 1.0, 30.0, 30.0, 3.0, StructureColor::Concrete)],
+            [Structure::aabb(-30.0, 0.0, 2.5, 30.0, 30.0, 4.5, StructureColor::Concrete)],
+            [Structure::aabb(-30.0, 0.0, 4.2, 30.0, 30.0, 6.2, StructureColor::Concrete)],
+        ];
+        static SIDE_WALLS: [[Structure; 1]; 4] = [
+            [Structure::aabb(-6.5, 0.0, -2.0, -0.25, 30.0, 30.0, StructureColor::Concrete)],
+            [Structure::aabb(-6.5, 0.0, -2.0, -1.0, 30.0, 30.0, StructureColor::Concrete)],
+            [Structure::aabb(-6.5, 0.0, -2.0, -2.5, 30.0, 30.0, StructureColor::Concrete)],
+            [Structure::aabb(-6.5, 0.0, -2.0, -4.2, 30.0, 30.0, StructureColor::Concrete)],
+        ];
+        let rolls_deg = [0.0_f32, 25.0, 45.0, 75.0];
+        let ink_col = cel_palette(VisualTheme::Summer).ink;
+
+        for (w, h) in [(320usize, 170usize), (640, 360)] {
+            for (di, &dist) in distances.iter().enumerate() {
+                // 1. Wide front-facing wall covering the viewport at close range across all roll angles
+                let front_track = Track {
+                    name: "FrontWall",
+                    subtitle: "",
+                    start_pos: Vec3::ZERO,
+                    start_yaw: 0.0,
+                    gates: &[],
+                    structures: &FRONT_WALLS[di],
+                };
+
+                // 2. Grazing left-side wall running past the camera
+                let side_track = Track {
+                    name: "SideWall",
+                    subtitle: "",
+                    start_pos: Vec3::ZERO,
+                    start_yaw: 0.0,
+                    gates: &[],
+                    structures: &SIDE_WALLS[di],
+                };
+
+                for style in [RenderStyle::CelShaded, RenderStyle::ComicInk] {
+                    let mut cfg = Config::default();
+                    cfg.theme = VisualTheme::Summer;
+                    cfg.render_style = style;
+                    cfg.osd_enabled = false;
+                    cfg.analog_filter = false;
+                    cfg.camera_tilt_deg = 0;
+
+                    for &roll_deg in &rolls_deg {
+                        let mut q = QuadState::spawn(&front_track, &cfg);
+                        q.armed = true;
+                        q.on_ground = false;
+                        q.pos = Vec3::new(0.0, 14.0, 0.0);
+                        q.rot = Quat::from_axis_angle(Vec3::FORWARD, roll_deg.to_radians());
+
+                        let mut r_front = Renderer::with_size(w, h);
+                        r_front.render_flight(&q, &cfg, &front_track, StickInput::default(), 60, 1.0);
+
+                        // Central wall footprint must have zero sky/ground tear holes (zbuf > 0 everywhere)
+                        let mut holes = 0usize;
+                        let mut center_ink = 0usize;
+                        for y in (h / 4)..(3 * h / 4) {
+                            for x in (w / 4)..(3 * w / 4) {
+                                let idx = y * w + x;
+                                if r_front.zbuf[idx] == 0 {
+                                    holes += 1;
+                                } else if style == RenderStyle::ComicInk && r_front.fb[idx] == ink_col {
+                                    center_ink += 1;
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            holes, 0,
+                            "Front wall at {dist}m roll={roll_deg}° {style:?} {w}x{h} had {holes} zbuf tear holes"
+                        );
+                        if style == RenderStyle::ComicInk {
+                            assert_eq!(
+                                center_ink, 0,
+                                "Front wall interior at {dist}m roll={roll_deg}° {w}x{h} had {center_ink} false ink pixels"
+                            );
+                        }
+
+                        if style == RenderStyle::ComicInk {
+                            let mut r_side = Renderer::with_size(w, h);
+                            r_side.render_flight(&q, &cfg, &side_track, StickInput::default(), 60, 1.0);
+                            // Count false interior ink pixels strictly inside the grazing wall
+                            // (all 3x3 neighbors on the wall, and not touching the vertical silhouette/box edge).
+                            let mut interior_ink = 0usize;
+                            for y in 2..(h - 2) {
+                                for x in 2..(w - 2) {
+                                    let idx = y * w + x;
+                                    if r_side.fb[idx] != ink_col || r_side.zbuf[idx] == 0 {
+                                        continue;
+                                    }
+                                    let mut all_wall = true;
+                                    for dy in -2i32..=2 {
+                                        for dx in -2i32..=2 {
+                                            let nx = (x as i32 + dx) as usize;
+                                            let ny = (y as i32 + dy) as usize;
+                                            if r_side.zbuf[ny * w + nx] == 0 {
+                                                all_wall = false;
+                                            }
+                                        }
+                                    }
+                                    if all_wall {
+                                        interior_ink += 1;
+                                    }
+                                }
+                            }
+                            assert!(
+                                interior_ink <= 12,
+                                "Grazing side wall at {dist}m roll={roll_deg}° {w}x{h} had {interior_ink} false interior ink pixels"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

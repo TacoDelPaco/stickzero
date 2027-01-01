@@ -810,6 +810,12 @@ fn battery_to_u8(b: BatteryPack) -> u8 {
         BatteryPack::Stock => 2,
         BatteryPack::Off => 3,
         BatteryPack::LavaII480 => 4,
+        BatteryPack::WeBleed300 => 5,
+        BatteryPack::WeBleed450 => 6,
+        BatteryPack::Tattu300 => 7,
+        BatteryPack::Tattu450 => 8,
+        BatteryPack::Gnb340 => 9,
+        BatteryPack::Gnb530 => 10,
     }
 }
 
@@ -819,6 +825,12 @@ fn battery_from_u8(v: u8) -> BatteryPack {
         1 => BatteryPack::LavaII680,
         2 => BatteryPack::Stock,
         4 => BatteryPack::LavaII480,
+        5 => BatteryPack::WeBleed300,
+        6 => BatteryPack::WeBleed450,
+        7 => BatteryPack::Tattu300,
+        8 => BatteryPack::Tattu450,
+        9 => BatteryPack::Gnb340,
+        10 => BatteryPack::Gnb530,
         _ => BatteryPack::Off,
     }
 }
@@ -1005,5 +1017,32 @@ mod tests {
         let rcfg = ReplayClip { header: parsed, frames: Vec::new() }.render_config(&Config::default());
         assert!(rcfg.quad.is_hdzero());
         assert!(rcfg.quad.is_ducted());
+    }
+
+    #[test]
+    fn test_dvr_header_all_battery_packs_roundtrip_and_legacy_ids() {
+        let legacy = [
+            (0u8, BatteryPack::LavaII580),
+            (1u8, BatteryPack::LavaII680),
+            (2u8, BatteryPack::Stock),
+            (3u8, BatteryPack::Off),
+            (4u8, BatteryPack::LavaII480),
+        ];
+        for (id, pack) in legacy {
+            assert_eq!(battery_from_u8(id), pack);
+            assert_eq!(battery_to_u8(pack), id);
+        }
+
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Air75II);
+        let quad = QuadState::spawn(&TRACKS[0], &cfg);
+        for &pack in &BatteryPack::ALL {
+            cfg.set_battery_pack(pack);
+            let hdr = ReplayHeader::from_flight(&cfg, &quad, 60, 7777);
+            let mut bytes = [0u8; HEADER_BYTES];
+            hdr.write_to(&mut bytes);
+            let parsed = ReplayHeader::read_from(&bytes).expect("parse header");
+            assert_eq!(parsed.battery_pack(), pack, "DVR header roundtrip for {pack:?}");
+        }
     }
 }

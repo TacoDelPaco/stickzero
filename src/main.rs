@@ -1080,9 +1080,9 @@ fn main() {
                             }
                             1 => {
                                 let next_b = if act.left {
-                                    cfg.battery_pack.prev()
+                                    cfg.battery_pack.prev_for_quad(cfg.quad)
                                 } else {
-                                    cfg.battery_pack.next()
+                                    cfg.battery_pack.next_for_quad(cfg.quad)
                                 };
                                 cfg.set_battery_pack(next_b);
                             }

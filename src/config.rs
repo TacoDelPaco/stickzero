@@ -207,7 +207,7 @@ impl QuadClass {
             Self::Mobula6FreestyleHD => QuadParams {
                 thrust_g: 132,
                 air_drag: 50,     // 0.50 65mm ducted whoop bluff drag
-                rotor_grip: 64,   // 0.64 tight 31mm shrouded cornering bite
+                rotor_grip: 66,   // 0.66 tight 31mm shrouded cornering bite
                 motor_lag_ms: 10, // 10 ms ultra-snappy 28000KV SE0702 response
                 thr_mid: 32,      // 0.32
                 idle_accel: 0.20,
@@ -218,11 +218,11 @@ impl QuadClass {
             },
             // 65mm Indoor Whoop (~18g dry + 8.5g 300mAh = 27g AUW, 0702 27000KV + 31mm props)
             Self::Whoop65 => QuadParams {
-                thrust_g: 115,
+                thrust_g: 124,
                 air_drag: 52,     // 0.52 tight indoor duct drag
-                rotor_grip: 66,   // 0.66 ultra-tight indoor cornering
-                motor_lag_ms: 14, // 14 ms
-                thr_mid: 34,      // 0.34
+                rotor_grip: 68,   // 0.68 ultra-tight indoor cornering
+                motor_lag_ms: 11, // 11 ms snappy 31mm prop spool
+                thr_mid: 32,      // 0.32
                 idle_accel: 0.18,
                 dry_mass_g: 18.0,
                 ref_batt_g: 8.5,
@@ -293,7 +293,13 @@ pub struct QuadParams {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BatteryPack {
+    WeBleed300,
+    Tattu300,
+    Gnb340,
+    WeBleed450,
+    Tattu450,
     LavaII480,
+    Gnb530,
     LavaII580,
     LavaII680,
     Stock,
@@ -301,9 +307,29 @@ pub enum BatteryPack {
 }
 
 impl BatteryPack {
+    pub const ALL: [BatteryPack; 11] = [
+        Self::WeBleed300,
+        Self::Tattu300,
+        Self::Gnb340,
+        Self::WeBleed450,
+        Self::Tattu450,
+        Self::LavaII480,
+        Self::Gnb530,
+        Self::LavaII580,
+        Self::LavaII680,
+        Self::Stock,
+        Self::Off,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
+            Self::WeBleed300 => "weBLEED 300mAh BT2",
+            Self::Tattu300 => "Tattu 300mAh BT2",
+            Self::Gnb340 => "GNB 340mAh HV",
+            Self::WeBleed450 => "weBLEED 450mAh BT2",
+            Self::Tattu450 => "Tattu 450mAh BT2",
             Self::LavaII480 => "Lava II 480mAh",
+            Self::Gnb530 => "GNB 530mAh HV",
             Self::LavaII580 => "Lava II 580mAh",
             Self::LavaII680 => "Lava II 680mAh",
             Self::Stock => "Stock Pack",
@@ -313,7 +339,13 @@ impl BatteryPack {
 
     pub fn short_name(self) -> &'static str {
         match self {
+            Self::WeBleed300 => "weBLEED300",
+            Self::Tattu300 => "Tattu300",
+            Self::Gnb340 => "GNB340",
+            Self::WeBleed450 => "weBLEED450",
+            Self::Tattu450 => "Tattu450",
             Self::LavaII480 => "Lava480",
+            Self::Gnb530 => "GNB530",
             Self::LavaII580 => "Lava580",
             Self::LavaII680 => "Lava680",
             Self::Stock => "Stock",
@@ -321,36 +353,128 @@ impl BatteryPack {
         }
     }
 
-    pub fn next(self) -> Self {
+    pub const fn capacity_mah_1s(self) -> Option<u16> {
         match self {
-            Self::LavaII480 => Self::LavaII580,
-            Self::LavaII580 => Self::LavaII680,
-            Self::LavaII680 => Self::Stock,
-            Self::Stock => Self::Off,
-            Self::Off => Self::LavaII480,
+            Self::WeBleed300 | Self::Tattu300 => Some(300),
+            Self::Gnb340 => Some(340),
+            Self::WeBleed450 | Self::Tattu450 => Some(450),
+            Self::LavaII480 => Some(480),
+            Self::Gnb530 => Some(530),
+            Self::LavaII580 => Some(580),
+            Self::LavaII680 => Some(680),
+            Self::Stock | Self::Off => None,
         }
     }
 
-    pub fn prev(self) -> Self {
-        match self {
-            Self::LavaII480 => Self::Off,
-            Self::LavaII580 => Self::LavaII480,
-            Self::LavaII680 => Self::LavaII580,
-            Self::Stock => Self::LavaII680,
-            Self::Off => Self::Stock,
+    #[inline]
+    pub const fn is_lihv(self) -> bool {
+        self.capacity_mah_1s().is_some()
+    }
+
+    /// True if this battery pack physically fits the given quad class (65mm whoops limited to <= 340mAh).
+    pub const fn is_compatible(self, quad: QuadClass) -> bool {
+        if matches!(self, Self::Stock | Self::Off) {
+            return true;
         }
+        match quad {
+            QuadClass::Whoop65 | QuadClass::Mobula6FreestyleHD => {
+                matches!(self.capacity_mah_1s(), Some(mah) if mah <= 340)
+            }
+            QuadClass::Air75II | QuadClass::Meteor75ProII | QuadClass::Mobula7FreestyleHD => true,
+            QuadClass::Toothpick3 | QuadClass::Freestyle5 | QuadClass::Racer5 => false,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&b| b == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&b| b == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn next_for_quad(self, quad: QuadClass) -> Self {
+        let mut cand = self.next();
+        for _ in 0..Self::ALL.len() {
+            if cand.is_compatible(quad) {
+                return cand;
+            }
+            cand = cand.next();
+        }
+        Self::Stock
+    }
+
+    pub fn prev_for_quad(self, quad: QuadClass) -> Self {
+        let mut cand = self.prev();
+        for _ in 0..Self::ALL.len() {
+            if cand.is_compatible(quad) {
+                return cand;
+            }
+            cand = cand.prev();
+        }
+        Self::Stock
     }
 
     /// Returns (capacity_mah, mass_g, sag_factor) where lower sag_factor = higher C-rating.
     pub fn specs(self, quad: &QuadParams) -> (f32, f32, f32) {
         let is_1s_whoop = quad.dry_mass_g <= 40.0;
         match self {
+            // weBLEEDfpv 1S 300mAh BT2.0 LiHV (4.35V, 8.1g, ultra-low sag)
+            Self::WeBleed300 => {
+                if is_1s_whoop {
+                    (300.0, 8.1, 0.21)
+                } else {
+                    (quad.mah * 0.65, (quad.ref_batt_g * 0.68).round(), 0.21)
+                }
+            }
+            // Tattu 1S 300mAh BT2.0 LiHV (4.35V, 7.7g, lightweight race cell)
+            Self::Tattu300 => {
+                if is_1s_whoop {
+                    (300.0, 7.7, 0.22)
+                } else {
+                    (quad.mah * 0.65, (quad.ref_batt_g * 0.65).round(), 0.22)
+                }
+            }
+            // GNB 1S 340mAh HV LiHV (4.35V, 8.9g, max 65mm capacity)
+            Self::Gnb340 => {
+                if is_1s_whoop {
+                    (340.0, 8.9, 0.24)
+                } else {
+                    (quad.mah * 0.72, (quad.ref_batt_g * 0.74).round(), 0.24)
+                }
+            }
+            // weBLEEDfpv 1S 450mAh BT2.0 LiHV (4.35V, 12.4g, ultra-low sag)
+            Self::WeBleed450 => {
+                if is_1s_whoop {
+                    (450.0, 12.4, 0.21)
+                } else {
+                    (quad.mah * 0.90, (quad.ref_batt_g * 0.90).round(), 0.21)
+                }
+            }
+            // Tattu 1S 450mAh BT2.0 LiHV (4.35V, 12.1g, punchy 75mm pack)
+            Self::Tattu450 => {
+                if is_1s_whoop {
+                    (450.0, 12.1, 0.22)
+                } else {
+                    (quad.mah * 0.90, (quad.ref_batt_g * 0.88).round(), 0.22)
+                }
+            }
             // BetaFPV LAVA II 1S 480mAh 95C LiHV (4.35V, 12.6g, BT2.0, Z-folding low-IR cell)
             Self::LavaII480 => {
                 if is_1s_whoop {
                     (480.0, 12.6, 0.24)
                 } else {
                     (quad.mah * 0.95, (quad.ref_batt_g * 0.92).round(), 0.24)
+                }
+            }
+            // GNB 1S 530mAh HV LiHV (4.35V, 13.5g, popular mid-weight 75mm pack)
+            Self::Gnb530 => {
+                if is_1s_whoop {
+                    (530.0, 13.5, 0.23)
+                } else {
+                    (quad.mah * 1.05, (quad.ref_batt_g * 1.04).round(), 0.23)
                 }
             }
             Self::LavaII580 => {
@@ -2214,13 +2338,7 @@ impl Config {
     /// Switch quad preset and load its real-world physical stock specs (grams, drag, grip, motor lag).
     pub fn set_quad(&mut self, new_quad: QuadClass) {
         self.quad = new_quad;
-        if !matches!(
-            new_quad,
-            QuadClass::Air75II | QuadClass::Meteor75ProII | QuadClass::Mobula7FreestyleHD
-        ) && matches!(
-            self.battery_pack,
-            BatteryPack::LavaII480 | BatteryPack::LavaII580 | BatteryPack::LavaII680
-        ) {
+        if !self.battery_pack.is_compatible(new_quad) {
             self.battery_pack = BatteryPack::Stock;
         }
         self.reset_drone_tuning();
@@ -2236,14 +2354,19 @@ impl Config {
 
     /// Switch battery pack and adjust total `weight_g` by the real battery mass delta without rounding drift.
     pub fn set_battery_pack(&mut self, new_pack: BatteryPack) {
+        let eff_pack = if new_pack.is_compatible(self.quad) {
+            new_pack
+        } else {
+            BatteryPack::Stock
+        };
         let p = self.quad.params();
         let (_, old_g, _) = self.battery_pack.specs(&p);
-        let (_, new_g, _) = new_pack.specs(&p);
+        let (_, new_g, _) = eff_pack.specs(&p);
         let ant_g = self.vtx_antenna.weight_delta_g() as f32;
         let base_old = (p.dry_mass_g + old_g + ant_g).round() as i32;
         let base_new = (p.dry_mass_g + new_g + ant_g).round() as i32;
         let user_offset = self.weight_g as i32 - base_old;
-        self.battery_pack = new_pack;
+        self.battery_pack = eff_pack;
         self.weight_g = (base_new + user_offset).clamp(15, 1500) as u16;
     }
 
@@ -2454,7 +2577,13 @@ impl Config {
                     _ => QuadClass::Air75II,
                 },
                 "battery_pack" => cfg.battery_pack = match v {
+                    "webleed300" => BatteryPack::WeBleed300,
+                    "tattu300" => BatteryPack::Tattu300,
+                    "gnb340" => BatteryPack::Gnb340,
+                    "webleed450" => BatteryPack::WeBleed450,
+                    "tattu450" => BatteryPack::Tattu450,
                     "lava480" => BatteryPack::LavaII480,
+                    "gnb530" => BatteryPack::Gnb530,
                     "lava580" => BatteryPack::LavaII580,
                     "lava680" => BatteryPack::LavaII680,
                     "stock" => BatteryPack::Stock,
@@ -2636,6 +2765,11 @@ impl Config {
         }
         cfg.refresh_rates_preset_tag();
 
+        // Enforce quad battery compatibility (e.g. <= 340mAh on 65mm whoops) before loading baseline specs.
+        if !cfg.battery_pack.is_compatible(cfg.quad) {
+            cfg.battery_pack = BatteryPack::Stock;
+        }
+
         // Initialize baseline real-unit specs from the loaded quad & battery pack, then apply saved custom values.
         // Migrate untouched v1 stock tinywhoop values to the v2 crisp ducted tinywhoop baseline automatically.
         let saved_expo = cfg.thr_expo;
@@ -2683,7 +2817,13 @@ impl Config {
             QuadClass::Racer5 => "racer5",
         };
         let batt = match self.battery_pack {
+            BatteryPack::WeBleed300 => "webleed300",
+            BatteryPack::Tattu300 => "tattu300",
+            BatteryPack::Gnb340 => "gnb340",
+            BatteryPack::WeBleed450 => "webleed450",
+            BatteryPack::Tattu450 => "tattu450",
             BatteryPack::LavaII480 => "lava480",
+            BatteryPack::Gnb530 => "gnb530",
             BatteryPack::LavaII580 => "lava580",
             BatteryPack::LavaII680 => "lava680",
             BatteryPack::Stock => "stock",
@@ -3117,21 +3257,14 @@ mod tests {
             }
         }
 
-        // Cycle through all 5 battery packs including Lava II 480mAh
-        let mut b = BatteryPack::LavaII480;
-        let expected_b = [
-            BatteryPack::LavaII480,
-            BatteryPack::LavaII580,
-            BatteryPack::LavaII680,
-            BatteryPack::Stock,
-            BatteryPack::Off,
-        ];
-        for &exp in &expected_b {
+        // Cycle through all 11 battery packs including weBLEED, Tattu, GNB, and Lava II
+        let mut b = BatteryPack::ALL[0];
+        for &exp in &BatteryPack::ALL {
             assert_eq!(b, exp);
             assert_eq!(b.next().prev(), b);
             b = b.next();
         }
-        assert_eq!(b, BatteryPack::LavaII480);
+        assert_eq!(b, BatteryPack::ALL[0]);
 
         // Verify Mobula7 Freestyle HD + Lava II 480mAh AUW & persistence
         let mut cfg = Config::default();
@@ -3352,13 +3485,127 @@ mod tests {
         cfg.set_battery_pack(BatteryPack::LavaII680);
         assert_eq!(cfg.weight_g, 38);
 
-        // Repeated full cycles across all 5 battery options never drift weight_g
-        for _ in 0..10 {
+        // Repeated full cycles across all battery options never drift weight_g
+        for _ in 0..(BatteryPack::ALL.len() * 2) {
             let next = cfg.battery_pack.next();
             cfg.set_battery_pack(next);
         }
         assert_eq!(cfg.battery_pack, BatteryPack::LavaII680);
         assert_eq!(cfg.weight_g, 38);
+    }
+
+    #[test]
+    fn test_webleed_tattu_gnb_batteries_and_65mm_340mah_limit() {
+        // 1. Serialize/parse roundtrip for all 11 packs on Air75 II
+        for &pack in &BatteryPack::ALL {
+            let mut cfg = Config::default();
+            cfg.set_quad(QuadClass::Air75II);
+            cfg.set_battery_pack(pack);
+            let parsed = Config::parse_from_str(&cfg.serialize_to_string());
+            assert_eq!(parsed.quad, QuadClass::Air75II);
+            assert_eq!(parsed.battery_pack, pack, "roundtrip failed for {pack:?}");
+        }
+
+        // 2. Verify AUW weights of new packs on Air75 II (21g dry) and Whoop65 (18g dry)
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Air75II);
+        for (pack, exp_g) in [
+            (BatteryPack::WeBleed300, 29),
+            (BatteryPack::Tattu300, 29),
+            (BatteryPack::Gnb340, 30),
+            (BatteryPack::WeBleed450, 33),
+            (BatteryPack::Tattu450, 33),
+            (BatteryPack::Gnb530, 35),
+        ] {
+            cfg.set_battery_pack(pack);
+            assert_eq!(cfg.weight_g, exp_g, "Air75 II + {pack:?} weight_g");
+        }
+        cfg.set_quad(QuadClass::Whoop65);
+        for (pack, exp_g) in [
+            (BatteryPack::WeBleed300, 26),
+            (BatteryPack::Tattu300, 26),
+            (BatteryPack::Gnb340, 27),
+        ] {
+            cfg.set_battery_pack(pack);
+            assert_eq!(cfg.weight_g, exp_g, "Whoop65 + {pack:?} weight_g");
+        }
+
+        // 3. Compatibility matrix: 65mm limited strictly to <= 340mAh + Stock/Off
+        let expected_65 = [
+            BatteryPack::WeBleed300,
+            BatteryPack::Tattu300,
+            BatteryPack::Gnb340,
+            BatteryPack::Stock,
+            BatteryPack::Off,
+        ];
+        let disallowed_65 = [
+            BatteryPack::WeBleed450,
+            BatteryPack::Tattu450,
+            BatteryPack::LavaII480,
+            BatteryPack::Gnb530,
+            BatteryPack::LavaII580,
+            BatteryPack::LavaII680,
+        ];
+        for quad in [QuadClass::Whoop65, QuadClass::Mobula6FreestyleHD] {
+            for &pack in &expected_65 {
+                assert!(pack.is_compatible(quad), "{pack:?} must fit {quad:?}");
+            }
+            for &pack in &disallowed_65 {
+                assert!(!pack.is_compatible(quad), "{pack:?} (>340mAh) must NOT fit {quad:?}");
+            }
+
+            // next_for_quad / prev_for_quad visit only the 5 compatible packs in order
+            let mut b = expected_65[0];
+            for &exp in &expected_65 {
+                assert_eq!(b, exp, "next_for_quad order on {quad:?}");
+                assert_eq!(b.next_for_quad(quad).prev_for_quad(quad), b);
+                b = b.next_for_quad(quad);
+            }
+            assert_eq!(b, expected_65[0]);
+        }
+
+        // Air75 II visits all 11; Freestyle5 visits only Stock & Off
+        let mut b75 = BatteryPack::ALL[0];
+        for &exp in &BatteryPack::ALL {
+            assert_eq!(b75, exp);
+            assert_eq!(b75.next_for_quad(QuadClass::Air75II).prev_for_quad(QuadClass::Air75II), b75);
+            b75 = b75.next_for_quad(QuadClass::Air75II);
+        }
+        assert_eq!(b75, BatteryPack::ALL[0]);
+        assert_eq!(BatteryPack::Stock.next_for_quad(QuadClass::Freestyle5), BatteryPack::Off);
+        assert_eq!(BatteryPack::Off.next_for_quad(QuadClass::Freestyle5), BatteryPack::Stock);
+        assert_eq!(BatteryPack::Stock.prev_for_quad(QuadClass::Freestyle5), BatteryPack::Off);
+
+        // 4. set_battery_pack clamps incompatible packs to Stock on 65mm
+        for quad in [QuadClass::Whoop65, QuadClass::Mobula6FreestyleHD] {
+            cfg.set_quad(quad);
+            cfg.set_battery_pack(BatteryPack::LavaII480);
+            assert_eq!(cfg.battery_pack, BatteryPack::Stock);
+            cfg.set_battery_pack(BatteryPack::LavaII680);
+            assert_eq!(cfg.battery_pack, BatteryPack::Stock);
+        }
+
+        // 5. set_quad(Whoop65) keeps WeBleed300, resets WeBleed450 to Stock
+        cfg.set_quad(QuadClass::Air75II);
+        cfg.set_battery_pack(BatteryPack::WeBleed300);
+        cfg.set_quad(QuadClass::Whoop65);
+        assert_eq!(cfg.battery_pack, BatteryPack::WeBleed300);
+
+        cfg.set_quad(QuadClass::Air75II);
+        cfg.set_battery_pack(BatteryPack::WeBleed450);
+        cfg.set_quad(QuadClass::Whoop65);
+        assert_eq!(cfg.battery_pack, BatteryPack::Stock);
+
+        // 6. parse_from_str clamps >340mAh on 65mm and keeps gnb340
+        let clamped = Config::parse_from_str("quad=whoop65\nbattery_pack=lava680\n");
+        assert_eq!(clamped.quad, QuadClass::Whoop65);
+        assert_eq!(clamped.battery_pack, BatteryPack::Stock);
+        assert_eq!(clamped.weight_g, 27); // 18.0 dry + 8.5 ref = 26.5 -> 27
+
+        let kept = Config::parse_from_str("quad=whoop65\nbattery_pack=gnb340\n");
+        assert_eq!(kept.quad, QuadClass::Whoop65);
+        assert_eq!(kept.battery_pack, BatteryPack::Gnb340);
+        assert_eq!(kept.weight_g, 27); // 18.0 dry + 8.9 gnb340 = 26.9 -> 27
     }
 
     #[test]

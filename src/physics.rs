@@ -146,9 +146,10 @@ pub struct QuadState {
 
 impl QuadState {
     pub fn spawn(track: &Track, cfg: &Config) -> Self {
-        let start_v = match cfg.battery_pack {
-            BatteryPack::LavaII480 | BatteryPack::LavaII580 | BatteryPack::LavaII680 | BatteryPack::Off => 4.35,
-            BatteryPack::Stock => 4.20,
+        let start_v = if cfg.battery_pack.is_lihv() || cfg.battery_pack == BatteryPack::Off {
+            4.35
+        } else {
+            4.20
         };
         let start_armed = cfg.aux_arm == AuxBinding::None;
         let half_h = cfg.quad.collision_half_height();
@@ -986,9 +987,24 @@ impl QuadState {
         } else {
             batt_over
         };
-        let whoop_weight_scale = (weight_g / 33.0).clamp(0.75, 1.85);
+        // Frame-relative battery overload: strapping a 16.9g 680mAh brick onto a 21g Air75 II
+        // (0.80x dry frame mass!) overloads frame CG, inertia, thrust efficiency, and propwash
+        // much harder than on a stiffer 31g Meteor75 Pro II (0.54x dry mass).
+        let batt_overload = if is_whoop {
+            ((pack_batt_g / params.dry_mass_g.max(10.0)) - 0.68).max(0.0)
+        } else {
+            0.0
+        };
+        // Ultralight 65mm whoop factor (26g Whoop65 = 0.83, 28g Mobula6 HD = 0.50, >=31g = 0.0)
+        // so 65mm builds feel noticeably nimbler and less weighted in contrast to 75mm builds.
+        let light_whoop = if is_whoop {
+            ((31.0 - weight_g) / 6.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let whoop_weight_scale = (weight_g / 33.0).clamp(0.72, 1.85);
         let inertia_mult = if is_whoop {
-            whoop_weight_scale.powf(0.55) * (1.0 + 0.35 * pack_heavy_over)
+            whoop_weight_scale.powf(0.70) * (1.0 + 0.38 * pack_heavy_over + 1.25 * batt_overload)
         } else {
             mass_ratio * (1.0 + 0.90 * batt_over)
         };
@@ -1000,8 +1016,13 @@ impl QuadState {
             mass_ratio
         };
         let thrust_ratio = (thrust_g / (params.thrust_g as f32).max(40.0)).clamp(0.35, 3.0);
+        let overload_thrust_mult = if is_whoop {
+            (1.0 - 0.55 * batt_overload).clamp(0.88, 1.0)
+        } else {
+            1.0
+        };
         // Exact Newtonian max upward acceleration from thrust (g) / weight (g) * g
-        let max_accel = (thrust_g / weight_g) * GRAVITY;
+        let max_accel = (thrust_g / weight_g) * GRAVITY * overload_thrust_mult;
         let eff_motor_tau = (cfg.motor_lag_ms as f32 / 1000.0).clamp(0.005, 0.050);
 
         // Orientation & body-frame airflow decomposition (computed first so Crash Flip can silence throttle!)
@@ -1163,7 +1184,7 @@ impl QuadState {
         //      naturally reduces motor thrust & rotational authority as cell voltage sags).
         //    - Thrust Linearization: Disabled / non-linear (`thr_curve = motor_thr.powf(thr_exp)` with
         //      `WHOOP_THR_EXP = 1.44`, `OPEN_THR_EXP = 1.38` on top of Betaflight throttle mid + expo).
-        let twr_est = (thrust_g / weight_g).max(1.5);
+        let twr_est = ((thrust_g * overload_thrust_mult) / weight_g).max(1.5);
         let hover_motor_est = (1.0 / twr_est).powf(1.0 / thr_exp).clamp(0.14, 0.42);
         let cut_floor = 0.04;
         let active_span = (hover_motor_est * 0.88 - cut_floor).max(0.08);
@@ -1241,10 +1262,7 @@ impl QuadState {
                 self.mah_used += amps * (dt / 3.6);
             }
             let soc = (1.0 - self.mah_used / pack_mah).clamp(0.0, 1.0);
-            let full_v = match cfg.battery_pack {
-                BatteryPack::LavaII480 | BatteryPack::LavaII580 | BatteryPack::LavaII680 => 4.35,
-                _ => 4.20,
-            };
+            let full_v = if cfg.battery_pack.is_lihv() { 4.35 } else { 4.20 };
             let resting = 3.30 + (full_v - 3.30) * soc;
             let thermal_sag = ((self.core_temp_c - 84.0).max(0.0) * 0.010).min(0.26);
             let sag = if draw_active {
@@ -1375,6 +1393,11 @@ impl QuadState {
 
         // Smooth prop wash buildup: vertical descent into own wake + opposing-underside braking washout
         // (clean sideways/backwards edgewise crossflow in a sideways throw or trippy spin clears propwash!)
+        let wash_overload = if is_whoop {
+            1.0 + 4.0 * batt_overload + 0.35 * pack_heavy_over
+        } else {
+            1.0
+        };
         let target_wash = match cfg.prop_wash {
             PropWashLevel::Off => 0.0,
             PropWashLevel::Stock | PropWashLevel::Max => {
@@ -1396,10 +1419,11 @@ impl QuadState {
                             * (0.35 + 0.65 * self.motor_thr)
                             * disc_loading.clamp(0.8, 1.65)
                             * 0.80
+                            * wash_overload
                     } else {
                         0.0
                     };
-                    descent_wash.max(catch_wash)
+                    descent_wash.max(catch_wash).min(1.0)
                 } else {
                     0.0
                 }
@@ -1639,7 +1663,7 @@ impl QuadState {
 
             let motor_resp_scale =
                 (params.motor_lag_ms as f32 / (cfg.motor_lag_ms as f32).max(5.0)).clamp(0.4, 2.5);
-            let base_rot_resp = if is_whoop { 44.0 } else { 36.0 };
+            let base_rot_resp = if is_whoop { 44.0 + 5.0 * light_whoop } else { 36.0 };
             // Throttle-cut Airmode headroom + underslung heavy-battery rotational inertia:
             // chopping throttle reduces differential prop torque, and heavy 580/680mAh packs add
             // real angular momentum when stopping fast snap turns / flips (`decel_scale`).
@@ -1648,7 +1672,12 @@ impl QuadState {
             } else {
                 0.72 + 0.28 * (self.motor_thr / 0.38).clamp(0.0, 1.0)
             };
-            let inertia_div = inertia_mult.powf(0.75) * if is_whoop { disc_loading.powf(0.30) } else { 1.0 };
+            let inertia_div = inertia_mult.powf(0.85)
+                * if is_whoop {
+                    disc_loading.powf(0.32) * (1.0 + 1.00 * batt_overload)
+                } else {
+                    1.0
+                };
             if !self.armed {
                 target_omega = Vec3::ZERO;
             }
@@ -1663,7 +1692,11 @@ impl QuadState {
                 0.65
             };
             let decel_mult = if self.armed {
-                (0.86 / (inertia_mult.powf(0.55) * disc_loading.powf(0.25))).clamp(0.52, 0.90)
+                ((0.88 + 0.06 * light_whoop)
+                    / (inertia_mult.powf(0.65)
+                        * disc_loading.powf(0.25)
+                        * (1.0 + 1.20 * batt_overload)))
+                .clamp(0.38, 0.95)
             } else {
                 1.0
             };
@@ -1679,9 +1712,27 @@ impl QuadState {
             // Prop wash high-frequency micro-shudder (tinywhoop ~38 Hz)
             if self.prop_wash_level > 0.05 && wash_shake_coeff > 0.0 {
                 self.prop_wash_phase += dt * 235.0;
-                let amp = self.prop_wash_level * wash_shake_coeff * (0.4 + 0.6 * self.motor_thr);
+                let amp = self.prop_wash_level
+                    * wash_shake_coeff
+                    * wash_overload
+                    * (0.4 + 0.6 * self.motor_thr);
                 self.omega.x += self.prop_wash_phase.sin() * amp;
                 self.omega.z += (self.prop_wash_phase * 1.31).cos() * amp * 1.2;
+            }
+
+            // Overloaded underslung battery pendulum sway during fast Acro turns/sweeps
+            if cfg.flight_mode == FlightMode::Acro
+                && batt_overload > 0.02
+                && self.armed
+                && !self.on_ground
+                && !self.turtle_active
+                && edge_speed > 3.0
+            {
+                let spd_f = ((edge_speed - 3.0) / 8.0).clamp(0.0, 1.0);
+                let sway_amp = (batt_overload * spd_f * (0.30 + 0.70 * self.motor_thr) * 2.5).min(0.35);
+                let p = self.hover_drift_phase * 2.3 + self.flight_time * 9.5;
+                self.omega.x += p.sin() * sway_amp * dt * 8.0;
+                self.omega.z += (p * 1.27 + 0.9).cos() * sway_amp * dt * 8.0;
             }
 
             if self.armed || !self.on_ground {
@@ -1818,7 +1869,7 @@ impl QuadState {
             let k_vert = drag_coeff
                 * flat_exposure
                 * if is_whoop {
-                    0.30 + 0.98 * power_vert
+                    0.30 + 0.98 * power_vert + 0.16 * light_whoop * (1.0 - power_vert)
                 } else {
                     0.24 + 0.95 * power_vert
                 };
@@ -1834,7 +1885,13 @@ impl QuadState {
             // - Saturates cleanly at high speed (`vi -> vh^2 / v_perp`) so top end stays crisp.
             // - Strictly zero when `thrust_mag == 0.0` (throttle cut freefall carries real ballistic arcs).
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
-            let grip_mass_div = inertia_mult * if is_whoop { disc_loading.powf(0.35) } else { 1.0 };
+            let grip_mass_div = inertia_mult
+                * if is_whoop {
+                    disc_loading.powf(0.42) * (1.0 + 1.15 * batt_overload)
+                } else {
+                    1.0
+                };
+            let light_grip_boost = if is_whoop { 1.0 + 0.10 * light_whoop } else { 1.0 };
             let h_rate = if thrust_mag > 1e-4 {
                 let thrust_n = mass_kg * (thrust_mag * (9.80665 / GRAVITY));
                 let vh = (thrust_n / (2.0 * AIR_RHO * disc_area)).max(0.0).sqrt();
@@ -1847,7 +1904,7 @@ impl QuadState {
                     vh
                 };
                 let k_h = eff_grip * if is_whoop { WHOOP_H_FORCE_K } else { OPEN_H_FORCE_K };
-                (k_h * AIR_RHO * disc_area * vi / mass_kg) / grip_mass_div
+                ((k_h * AIR_RHO * disc_area * vi / mass_kg) / grip_mass_div) * light_grip_boost
             } else {
                 0.0
             };
@@ -1899,14 +1956,15 @@ impl QuadState {
             };
 
             // Smooth sub-hover & zero-throttle drop weight authority (`cut_depth`) layered over planted 1.80g gravity
+            let base_cut_bonus = 0.22 - 0.22 * light_whoop;
             let ln_w = (weight_g / 26.0).max(1.0).ln();
-            let abs_mass_sink = if ln_w <= 0.95 {
-                0.58 * ln_w
+            let abs_mass_sink = if ln_w <= 1.00 {
+                0.74 * ln_w
             } else {
-                0.58 * 0.95 + 0.11 * (ln_w - 0.95)
+                0.74 * 1.00 + 0.13 * (ln_w - 1.00)
             };
-            let batt_mass_sink = 0.44 * pack_heavy_over + 0.22 * batt_over;
-            let cut_sink_bonus = (0.28 + abs_mass_sink + batt_mass_sink).min(1.25);
+            let batt_mass_sink = 0.44 * pack_heavy_over + 0.24 * batt_over + 0.68 * batt_overload;
+            let cut_sink_bonus = (base_cut_bonus + abs_mass_sink + batt_mass_sink).min(1.30);
             // Preserve real parabolic upward fling when punching out & chopping throttle (`vel.y > 0`),
             // ramping smoothly into full weighted sink pull as the quad crests the apex (`vel.y <= 0`).
             let fall_gate = (1.0 - (self.vel.y / 6.0).clamp(0.0, 1.0)).powi(2);
@@ -4572,7 +4630,8 @@ mod tests {
 
         // 3. Bigger / heavier drones fall substantially faster on throttle cut
         assert!(
-            drop_w65 > 9.2
+            drop_w65 > 7.2
+                && drop_air_stock > drop_w65 + 1.2
                 && drop_w65 < drop_air_stock
                 && drop_air_680 < drop_m75_680
                 && drop_m75_680 > drop_air_680 + 0.4
@@ -5201,6 +5260,154 @@ mod tests {
                 && q_ceil.hit_edge_right == 0.0
                 && q_ceil.hit_edge_bottom == 0.0,
             "Solid ceiling hit must light top edge only"
+        );
+    }
+
+    #[test]
+    fn test_air75_680mah_heavy_drift_harder_control_and_lighter_65mm_contrast() {
+        use crate::config::QuadClass;
+        let track = &TRACKS[0];
+        let zero = StickInput::default();
+
+        // 1. All new LiHV packs spawn at 4.35V; Stock spawns at 4.20V
+        for pack in [
+            BatteryPack::WeBleed300,
+            BatteryPack::Tattu300,
+            BatteryPack::Gnb340,
+            BatteryPack::WeBleed450,
+            BatteryPack::Tattu450,
+            BatteryPack::Gnb530,
+        ] {
+            let mut cfg = Config::default();
+            cfg.set_quad(QuadClass::Air75II);
+            cfg.set_battery_pack(pack);
+            let q = QuadState::spawn(track, &cfg);
+            assert!(
+                (q.cell_voltage - 4.35).abs() < 1e-4,
+                "{pack:?} should spawn at 4.35V LiHV, got {:.2}V",
+                q.cell_voltage
+            );
+        }
+        let mut cfg_stock = Config::default();
+        cfg_stock.set_quad(QuadClass::Air75II);
+        cfg_stock.set_battery_pack(BatteryPack::Stock);
+        assert!(
+            (QuadState::spawn(track, &cfg_stock).cell_voltage - 4.20).abs() < 1e-4,
+            "Stock pack should spawn at 4.20V"
+        );
+
+        // Helper: 1.0s post-flight throttle-cut drop
+        let measure_drop = |quad_cls: QuadClass, pack: BatteryPack, fwd_mps: f32| -> f32 {
+            let mut cfg = Config::default();
+            cfg.set_quad(quad_cls);
+            cfg.set_battery_pack(pack);
+            let mut q = QuadState::spawn(track, &cfg);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 50.0, 0.0);
+            q.rot = Quat::from_axis_angle(Vec3::RIGHT, 32.0_f32.to_radians());
+            q.vel = Vec3::new(0.0, 0.0, fwd_mps);
+            q.motor_thr = 0.42;
+            for _ in 0..240 {
+                q.step(zero, &mut cfg, track);
+            }
+            50.0 - q.pos.y
+        };
+
+        // Helper: sharp uncoordinated banked turn + catch slide & peak propwash
+        let measure_drift_and_wash = |quad_cls: QuadClass, pack: BatteryPack| -> (f32, f32) {
+            let mut cfg = Config::default();
+            cfg.set_quad(quad_cls);
+            cfg.set_battery_pack(pack);
+            cfg.flight_mode = FlightMode::Acro;
+            cfg.prop_wash = PropWashLevel::Stock;
+            let mut q = QuadState::spawn(track, &cfg);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 20.0, 0.0);
+            q.vel = Vec3::new(0.0, 0.0, 12.0);
+            q.motor_thr = 0.35;
+            let chop_turn = StickInput { throttle: 0.0, yaw: 0.85, pitch: 0.15, roll: 0.85 };
+            for _ in 0..60 {
+                q.step(chop_turn, &mut cfg, track);
+            }
+            let catch_rot = Quat::from_axis_angle(Vec3::UP, 75.0_f32.to_radians())
+                .mul(Quat::from_axis_angle(Vec3::RIGHT, 52.0_f32.to_radians()));
+            q.rot = catch_rot;
+            let catch = StickInput { throttle: 0.62, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+            let mut peak_wash = 0.0_f32;
+            for _ in 0..108 {
+                q.rot = catch_rot;
+                q.step(catch, &mut cfg, track);
+                peak_wash = peak_wash.max(q.prop_wash_level);
+            }
+            (q.pos.z, peak_wash)
+        };
+
+        // Helper: residual roll rate 80ms (19 steps @ 240Hz) after releasing full roll snap
+        let measure_stop_carry = |quad_cls: QuadClass, pack: BatteryPack| -> f32 {
+            let mut cfg = Config::default();
+            cfg.set_quad(quad_cls);
+            cfg.set_battery_pack(pack);
+            cfg.flight_mode = FlightMode::Acro;
+            let mut q = QuadState::spawn(track, &cfg);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 25.0, 0.0);
+            q.motor_thr = 0.40;
+            let snap = StickInput { throttle: 0.40, yaw: 0.0, pitch: 0.0, roll: 1.0 };
+            for _ in 0..36 {
+                q.step(snap, &mut cfg, track);
+            }
+            let rel = StickInput { throttle: 0.40, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+            for _ in 0..19 {
+                q.step(rel, &mut cfg, track);
+            }
+            q.omega.z.abs()
+        };
+
+        let drop_w65 = measure_drop(QuadClass::Whoop65, BatteryPack::WeBleed300, 12.0);
+        let drop_air_stock = measure_drop(QuadClass::Air75II, BatteryPack::Stock, 13.0);
+        let drop_air_680 = measure_drop(QuadClass::Air75II, BatteryPack::LavaII680, 13.0);
+
+        let (z_w65, _) = measure_drift_and_wash(QuadClass::Whoop65, BatteryPack::WeBleed300);
+        let (z_air_stock, wash_stock) = measure_drift_and_wash(QuadClass::Air75II, BatteryPack::Stock);
+        let (z_air_680, wash_680) = measure_drift_and_wash(QuadClass::Air75II, BatteryPack::LavaII680);
+
+        let carry_w65 = measure_stop_carry(QuadClass::Whoop65, BatteryPack::WeBleed300);
+        let carry_air_stock = measure_stop_carry(QuadClass::Air75II, BatteryPack::Stock);
+        let carry_air_680 = measure_stop_carry(QuadClass::Air75II, BatteryPack::LavaII680);
+
+        // 2. Air75 II + 680mAh feels decisively heavier, driftier, and harder to control than Stock
+        assert!(
+            drop_air_680 >= drop_air_stock + 1.8,
+            "Air75 II 680mAh ({drop_air_680:.2}m) must drop >=1.8m faster than Stock ({drop_air_stock:.2}m)"
+        );
+        assert!(
+            z_air_680 > z_air_stock + 0.6,
+            "Air75 II 680mAh ({z_air_680:.2}m) must drift >0.6m wider than Stock ({z_air_stock:.2}m)"
+        );
+        assert!(
+            carry_air_680 > carry_air_stock,
+            "Air75 II 680mAh ({carry_air_680:.3} rad/s) must carry more roll overshoot than Stock ({carry_air_stock:.3} rad/s)"
+        );
+        assert!(
+            wash_680 > wash_stock,
+            "Air75 II 680mAh ({wash_680:.3}) must trigger stronger cornering propwash than Stock ({wash_stock:.3})"
+        );
+
+        // 3. 65mm feels markedly lighter and crisper in contrast
+        assert!(
+            drop_w65 + 1.2 < drop_air_stock,
+            "65mm WeBleed300 ({drop_w65:.2}m) must drop >1.2m lighter than Air75 II Stock ({drop_air_stock:.2}m)"
+        );
+        assert!(
+            z_w65 < z_air_stock,
+            "65mm WeBleed300 ({z_w65:.2}m) must carve tighter than Air75 II Stock ({z_air_stock:.2}m)"
+        );
+        assert!(
+            carry_w65 < carry_air_680,
+            "65mm WeBleed300 ({carry_w65:.3} rad/s) must stop crisper than Air75 II 680mAh ({carry_air_680:.3} rad/s)"
         );
     }
 }

@@ -14,8 +14,9 @@ use crate::config::{DisplayOutput, HdmiLcdBacklight, HdmiOutputMode, HdmiResolut
 use crate::drm::DrmDisplay;
 use crate::linux_sys::{
     close, ioctl, mmap, munmap, open, FbFixScreenInfo, FbVarScreenInfo, FBIOBLANK,
-    FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPUT_VSCREENINFO, FB_ACTIVATE_FORCE,
-    FB_ACTIVATE_NOW, FB_BLANK_UNBLANK, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE,
+    FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPUT_VSCREENINFO, FBIO_WAITFORVSYNC,
+    FB_ACTIVATE_FORCE, FB_ACTIVATE_NOW, FB_BLANK_UNBLANK, MAP_SHARED, O_RDWR, PROT_READ,
+    PROT_WRITE,
 };
 use crate::wayland::WaylandDisplay;
 use std::ffi::CString;
@@ -737,6 +738,7 @@ pub struct FbDisplay {
     len: usize,
     pub width: usize,
     pub height: usize,
+    vsync_supported: bool,
     blitter: Blitter,
 }
 
@@ -825,6 +827,7 @@ impl FbDisplay {
             len,
             width,
             height,
+            vsync_supported: true,
             blitter,
         };
         // Clear letterbox borders on larger HDMI framebuffers.
@@ -837,6 +840,18 @@ impl FbDisplay {
     pub fn present(&mut self, rgb565: &[u16], src_w: usize, src_h: usize) {
         if self.blitter.ensure_source(src_w, src_h) {
             self.clear_black();
+        }
+        if self.vsync_supported {
+            let mut zero: u32 = 0;
+            let r = unsafe { ioctl(self.fd, FBIO_WAITFORVSYNC, &mut zero) };
+            if r < 0
+                && matches!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(25 | 22 | 95 | 38 | 19)
+                )
+            {
+                self.vsync_supported = false;
+            }
         }
         self.blitter
             .blit_rgb565(rgb565, src_w, src_h, self.ptr, self.len);

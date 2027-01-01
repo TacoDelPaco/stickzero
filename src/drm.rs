@@ -11,18 +11,19 @@
 use crate::config::HdmiOutputMode;
 use crate::display::{Blitter, PixelLayout};
 use crate::linux_sys::{
-    close, ioctl, mmap, munmap, open, DrmModeCardRes, DrmModeConnectorSetProperty,
-    DrmModeCreateDumb, DrmModeCrtc, DrmModeDestroyDumb, DrmModeFbCmd, DrmModeFbCmd2,
-    DrmModeFbDirtyCmd, DrmModeGetConnector, DrmModeGetEncoder, DrmModeGetProperty,
-    DrmModeMapDumb, DrmModeModeInfo, DRM_FORMAT_RGB565, DRM_IOCTL_MODE_ADDFB,
+    close, ioctl, mmap, munmap, open, poll, read, DrmModeCardRes, DrmModeConnectorSetProperty,
+    DrmModeCreateDumb, DrmModeCrtc, DrmModeCrtcPageFlip, DrmModeDestroyDumb, DrmModeFbCmd,
+    DrmModeFbCmd2, DrmModeFbDirtyCmd, DrmModeGetConnector, DrmModeGetEncoder, DrmModeGetProperty,
+    DrmModeMapDumb, DrmModeModeInfo, PollFd, DRM_FORMAT_RGB565, DRM_IOCTL_MODE_ADDFB,
     DRM_IOCTL_MODE_ADDFB2, DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB,
     DRM_IOCTL_MODE_DIRTYFB, DRM_IOCTL_MODE_GETCONNECTOR, DRM_IOCTL_MODE_GETCRTC,
     DRM_IOCTL_MODE_GETENCODER, DRM_IOCTL_MODE_GETPROPERTY, DRM_IOCTL_MODE_GETRESOURCES,
-    DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_MODE_RMFB, DRM_IOCTL_MODE_SETCRTC,
+    DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_MODE_RMFB, DRM_IOCTL_MODE_SETCRTC,
     DRM_IOCTL_MODE_SETPROPERTY, DRM_IOCTL_SET_MASTER, DRM_MODE_CONNECTED,
     DRM_MODE_CONNECTOR_HDMIA, DRM_MODE_CONNECTOR_HDMIB, DRM_MODE_DPMS_ON,
-    DRM_MODE_FLAG_DBLSCAN, DRM_MODE_FLAG_INTERLACE, DRM_MODE_TYPE_PREFERRED,
-    DRM_MODE_UNKNOWNCONNECTION, MAP_SHARED, O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE,
+    DRM_MODE_FLAG_DBLSCAN, DRM_MODE_FLAG_INTERLACE, DRM_MODE_PAGE_FLIP_EVENT,
+    DRM_MODE_TYPE_PREFERRED, DRM_MODE_UNKNOWNCONNECTION, MAP_SHARED, O_CLOEXEC, O_RDWR, POLLIN,
+    PROT_READ, PROT_WRITE,
 };
 use std::ffi::CString;
 use std::io::ErrorKind;
@@ -191,6 +192,8 @@ pub struct DrmDisplay {
     saved_crtc: Option<DrmModeCrtc>,
     bufs: [DrmDumbBuf; 2],
     front: usize,
+    page_flip_supported: bool,
+    flip_pending: bool,
     blitter: Blitter,
     pub width: usize,
     pub height: usize,
@@ -476,6 +479,8 @@ impl DrmDisplay {
                                     saved_crtc,
                                     bufs,
                                     front: 0,
+                                    page_flip_supported: true,
+                                    flip_pending: false,
                                     blitter,
                                     width: width as usize,
                                     height: height as usize,
@@ -512,10 +517,28 @@ impl DrmDisplay {
         Err(last_err)
     }
 
+    fn wait_pending_flip(&mut self) {
+        if !self.flip_pending {
+            return;
+        }
+        let mut pfd = PollFd {
+            fd: self.fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let pr = unsafe { poll(&mut pfd, 1, 25) };
+        if pr > 0 && (pfd.revents & POLLIN) != 0 {
+            let mut ev_buf = [0u8; 64];
+            let _ = unsafe { read(self.fd, ev_buf.as_mut_ptr() as *mut std::ffi::c_void, ev_buf.len()) };
+        }
+        self.flip_pending = false;
+    }
+
     pub fn present(&mut self, rgb565: &[u16], src_w: usize, src_h: usize) -> bool {
         if !self.alive {
             return false;
         }
+        self.wait_pending_flip();
         if self.blitter.ensure_source(src_w, src_h) {
             for b in &self.bufs {
                 if !b.ptr.is_null() && b.size > 0 {
@@ -529,6 +552,39 @@ impl DrmDisplay {
         let buf = &self.bufs[back];
         self.blitter
             .blit_rgb565(rgb565, src_w, src_h, buf.ptr, buf.size);
+
+        if self.page_flip_supported {
+            let mut flip = DrmModeCrtcPageFlip {
+                crtc_id: self.crtc_id,
+                fb_id: buf.fb_id,
+                flags: DRM_MODE_PAGE_FLIP_EVENT,
+                reserved: 0,
+                user_data: back as u64,
+            };
+            match ioctl_retry_eintr(self.fd, DRM_IOCTL_MODE_PAGE_FLIP, &mut flip) {
+                Ok(()) => {
+                    self.flip_pending = true;
+                    let mut dirty = DrmModeFbDirtyCmd {
+                        fb_id: buf.fb_id,
+                        ..Default::default()
+                    };
+                    unsafe { ioctl(self.fd, DRM_IOCTL_MODE_DIRTYFB, &mut dirty) };
+                    self.front = back;
+                    return true;
+                }
+                Err(e) if is_transient_flip_err(&e) => {
+                    return true;
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(22 | 95 | 38)) => {
+                    // EINVAL / EOPNOTSUPP / ENOSYS: fall back to legacy SETCRTC.
+                    self.page_flip_supported = false;
+                }
+                Err(_) => {
+                    self.alive = false;
+                    return false;
+                }
+            }
+        }
 
         let mut conn = self.connector_id;
         let mut crtc = DrmModeCrtc {
@@ -562,6 +618,7 @@ impl DrmDisplay {
 
 impl Drop for DrmDisplay {
     fn drop(&mut self) {
+        self.wait_pending_flip();
         if let Some(mut saved) = self.saved_crtc {
             if saved.fb_id != 0 && saved.mode_valid != 0 {
                 let mut conn = self.connector_id;

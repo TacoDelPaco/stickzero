@@ -25,6 +25,7 @@ pub const FBIOPUT_VSCREENINFO: u64 = 0x4601;
 pub const FBIOGET_FSCREENINFO: u64 = 0x4602;
 pub const FBIOPAN_DISPLAY: u64 = 0x4606;
 pub const FBIOBLANK: u64 = 0x4611;
+pub const FBIO_WAITFORVSYNC: u64 = 0x4004_4620;
 pub const FB_BLANK_UNBLANK: usize = 0;
 pub const FB_ACTIVATE_NOW: u32 = 0;
 pub const FB_ACTIVATE_FORCE: u32 = 128;
@@ -40,11 +41,13 @@ pub const DRM_IOCTL_MODE_GETPROPERTY: u64 = 0xc040_64aa;
 pub const DRM_IOCTL_MODE_SETPROPERTY: u64 = 0xc010_64ab;
 pub const DRM_IOCTL_MODE_ADDFB: u64 = 0xc01c_64ae;
 pub const DRM_IOCTL_MODE_RMFB: u64 = 0xc004_64af;
+pub const DRM_IOCTL_MODE_PAGE_FLIP: u64 = 0xc018_64b0;
 pub const DRM_IOCTL_MODE_DIRTYFB: u64 = 0xc018_64b1;
 pub const DRM_IOCTL_MODE_CREATE_DUMB: u64 = 0xc020_64b2;
 pub const DRM_IOCTL_MODE_MAP_DUMB: u64 = 0xc010_64b3;
 pub const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = 0xc004_64b4;
 pub const DRM_IOCTL_MODE_ADDFB2: u64 = 0xc068_64b8;
+pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 
 pub const DRM_MODE_CONNECTED: u32 = 1;
 pub const DRM_MODE_UNKNOWNCONNECTION: u32 = 3;
@@ -435,6 +438,16 @@ pub struct DrmModeCrtc {
     pub gamma_size: u32,
     pub mode_valid: u32,
     pub mode: DrmModeModeInfo,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct DrmModeCrtcPageFlip {
+    pub crtc_id: u32,
+    pub fb_id: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub user_data: u64,
 }
 
 #[repr(C)]
