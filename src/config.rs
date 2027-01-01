@@ -120,6 +120,18 @@ impl QuadClass {
         }
     }
 
+    /// Single-propeller radius in meters for Glauert H-force, translational lift, and ground effect.
+    #[inline]
+    pub const fn prop_radius_m(self) -> f32 {
+        match self {
+            Self::Whoop65 | Self::Mobula6FreestyleHD => 0.0155,       // 31mm props
+            Self::Air75II | Self::Mobula7FreestyleHD => 0.0200,       // 40mm props
+            Self::Meteor75ProII => 0.0225,                            // 45mm props
+            Self::Toothpick3 => 0.0381,                               // 3" props
+            Self::Freestyle5 | Self::Racer5 => 0.0648,                // 5.1" props
+        }
+    }
+
     pub fn params(self) -> QuadParams {
         match self {
             // BetaFPV Air75 II Freestyle 75mm (~21g dry + 12g Stock 450mAh = 33g, 34g w/ Lava480, 35g w/ Lava580, 38g w/ Lava680)

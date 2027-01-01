@@ -1254,7 +1254,6 @@ fn main() {
                     }
 
                     let prev_score = quad.score;
-                    let prev_hit = quad.hit_flash;
                     phys_accum += dt;
                     const MAX_SUBSTEPS: usize = 24;
                     let mut substeps: usize = 0;
@@ -1296,8 +1295,9 @@ fn main() {
                     if quad.score > prev_score {
                         audio.trigger_gate();
                     }
-                    if quad.hit_flash > prev_hit + 0.10 {
-                        audio.trigger_hit();
+                    let hit_sound = quad.take_hit_sound();
+                    if hit_sound > 0.0 {
+                        audio.trigger_hit(hit_sound);
                     }
                     let low_batt = quad.armed && cfg.battery_pack != BatteryPack::Off && quad.cell_voltage < 3.45;
                     audio.update_telemetry(

@@ -13,37 +13,33 @@ use crate::tracks::{
 
 pub const PHYSICS_HZ: f32 = 240.0;
 pub const PHYSICS_DT: f32 = 1.0 / PHYSICS_HZ;
-/// ~1.55g world-scale planted FPV gravity (matched to 2.8m-3.6m track gate scale & wide FPV FOV
-/// so tinywhoops and 5" quads feel crisp, agile, and never floaty while preserving exact hover throttle)
-const GRAVITY: f32 = 15.2;
+/// ~1.80g world-scale planted FPV gravity (matched to 2.8m-4.8m track gate scale & wide FPV FOV
+/// so tinywhoops and 5" quads feel crisp, agile, and never floaty while preserving exact hover TWR)
+const GRAVITY: f32 = 17.6;
+const AIR_RHO: f32 = 1.225;
 /// Per-second drag applied while brushing tree canopy tops/upper sides (branch snag feel).
 const CANOPY_SNAG_DRAG: f32 = 7.0;
 
-// Ducted tinywhoop aero & propulsion tuning (Air75 II / Meteor75 Pro II / Mobula7 HD / 65mm Whoop)
+// Ducted tinywhoop & open-prop aero / propulsion tuning
 const WHOOP_EDGE_IDLE_K: f32 = 1.65;
 const WHOOP_EDGE_POWER_K: f32 = 1.30;
 const WHOOP_AXIAL_IDLE_K: f32 = 0.42;
 const WHOOP_AXIAL_K: f32 = 0.85;
 /// Shrouded-duct ram-intake momentum drag (`m_dot / m` from 4 cylindrical ducts ingesting air)
-const WHOOP_DUCT_LIN: f32 = 0.88;
-const WHOOP_DUCT_IDLE: f32 = 0.14;
+const WHOOP_DUCT_LIN: f32 = 0.62;
+const WHOOP_DUCT_IDLE: f32 = 0.08;
 const WHOOP_FALL_DRAG: f32 = 0.58;
-const WHOOP_BASE_GRIP: f32 = 1.72;
-const OPEN_BASE_GRIP: f32 = 0.96;
-const WHOOP_THR_EXP: f32 = 1.25;
-const OPEN_THR_EXP: f32 = 1.18;
+const WHOOP_H_FORCE_K: f32 = 1.95;
+const OPEN_H_FORCE_K: f32 = 1.55;
+const WHOOP_THR_EXP: f32 = 1.44;
+const OPEN_THR_EXP: f32 = 1.38;
 const WHOOP_CLIMB_INFLOW: f32 = 0.022;
 const WHOOP_PITCH_KNEE_MPS: f32 = 7.2;
 const WHOOP_PITCH_SPEED_K: f32 = 0.018;
 const WHOOP_YAW_RESP_SCALE: f32 = 0.82;
 
-// Sideways / banked / knife-edge flight aerodynamic & rotor lift tuning (active only under throttle,
-// thrust-coupled and non-ballooning so turns never float upward while steep sideways passes hold line)
-const SIDE_THR_LIFT_WHOOP: f32 = 0.46;
-const SIDE_THR_LIFT_OPEN: f32 = 0.44;
-const SIDE_AERO_LIFT_WHOOP: f32 = 0.42;
-const SIDE_AERO_LIFT_OPEN: f32 = 0.38;
-const FLARE_RAM_LIFT_K: f32 = 0.065;
+// Positive-AoA braking flare cushion when opposing horizontal velocity under power
+const FLARE_RAM_LIFT_K: f32 = 0.075;
 
 /// Normalized RC stick inputs.
 #[derive(Copy, Clone, Debug, Default)]
@@ -71,6 +67,9 @@ pub struct QuadState {
     pub inverted: bool,
     pub crashed: bool,
     pub hit_flash: f32,
+    pub hit_sound_cooldown: f32,
+    pub pending_hit_sound: f32,
+    pub object_proximity_age: f32,
     pub crash_penalty_cooldown: f32,
     pub prop_wash_phase: f32,
     pub prop_wash_level: f32,
@@ -156,6 +155,9 @@ impl QuadState {
             inverted: false,
             crashed: false,
             hit_flash: 0.0,
+            hit_sound_cooldown: 0.0,
+            pending_hit_sound: 0.0,
+            object_proximity_age: 10.0,
             crash_penalty_cooldown: 0.0,
             prop_wash_phase: 0.0,
             prop_wash_level: 0.0,
@@ -256,6 +258,50 @@ impl QuadState {
     /// True when the end-of-flight stats card should be displayed (only when out of battery).
     pub fn show_post_flight_stats(&self) -> bool {
         self.battery_empty
+    }
+
+    /// Consume the peak qualifying collision sound intensity (`0.0..=1.0`) accumulated since last frame.
+    #[inline]
+    pub fn take_hit_sound(&mut self) -> f32 {
+        let v = self.pending_hit_sound;
+        self.pending_hit_sound = 0.0;
+        v
+    }
+
+    fn maybe_record_hit_sound(
+        &mut self,
+        impact_speed: f32,
+        r_y: f32,
+        is_ground: bool,
+        was_on_ground: bool,
+        near_object_repeat: bool,
+    ) {
+        if impact_speed <= 0.0
+            || self.hit_sound_cooldown > 0.0
+            || self.turtle_active
+            || (!self.armed && impact_speed < 3.5)
+        {
+            return;
+        }
+        let near_ground = is_ground || self.on_ground || was_on_ground || self.pos.y <= r_y + 0.45;
+        let near_surface = near_ground || near_object_repeat;
+        let min_v = if is_ground {
+            5.5
+        } else if near_surface {
+            3.4
+        } else {
+            1.8
+        };
+        if impact_speed < min_v {
+            return;
+        }
+        let raw = ((impact_speed - min_v) / (11.5 - min_v)).clamp(0.0, 1.0);
+        let mut intensity = 0.22 + 0.78 * raw.sqrt();
+        if near_surface {
+            intensity *= 0.65;
+        }
+        self.pending_hit_sound = self.pending_hit_sound.max(intensity.clamp(0.05, 1.0));
+        self.hit_sound_cooldown = if near_surface { 0.65 } else { 0.35 };
     }
 
     /// Apply radio AUX switches / buttons and keyboard flight toggles.
@@ -509,20 +555,67 @@ impl QuadState {
         }
     }
 
-    /// Apply weight- and normal-force-scaled Coulomb + viscous horizontal ground/roof skid deceleration.
+    /// Apply immediate rigid-body Coulomb friction impulse on fresh touchdown (`Jt <= mu * Jn`).
     #[inline]
-    fn apply_surface_slide_friction(&mut self, weight_g: f32, vertical_lift: f32, dt: f32) {
+    fn apply_touchdown_friction_impulse(&mut self, impact_vn: f32, is_whoop: bool, is_roof: bool) {
+        let horiz_spd = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
+        if horiz_spd <= 1e-5 || impact_vn <= 0.15 {
+            return;
+        }
+        let mut mu = if is_roof {
+            0.85
+        } else if is_whoop {
+            1.15
+        } else {
+            1.25
+        };
+        if self.inverted {
+            mu *= 1.3;
+        }
+        let scrub = mu * impact_vn;
+        let new_spd = (horiz_spd - scrub).max(0.0);
+        if new_spd < 0.12 {
+            self.vel.x = 0.0;
+            self.vel.z = 0.0;
+        } else {
+            let scale = new_spd / horiz_spd;
+            self.vel.x *= scale;
+            self.vel.z *= scale;
+        }
+    }
+
+    /// Apply mass-independent Coulomb + static stiction horizontal ground/roof skid deceleration.
+    #[inline]
+    fn apply_surface_slide_friction(
+        &mut self,
+        is_whoop: bool,
+        is_roof: bool,
+        vertical_lift: f32,
+        dt: f32,
+    ) {
         let horiz_spd = (self.vel.x * self.vel.x + self.vel.z * self.vel.z).sqrt();
         if horiz_spd <= 1e-5 {
             self.vel.x = 0.0;
             self.vel.z = 0.0;
             return;
         }
-        let weight_slide_scale = (35.0 / weight_g.max(15.0)).powf(0.40).clamp(0.28, 1.35);
-        let normal_f = ((GRAVITY - vertical_lift.max(0.0)) / GRAVITY).clamp(0.12, 1.35);
-        let decel = (3.8 + horiz_spd * 1.35) * weight_slide_scale * normal_f * dt;
+        let mut mu = if is_roof {
+            0.95
+        } else if is_whoop {
+            1.28
+        } else {
+            1.38
+        };
+        if self.inverted {
+            mu *= 1.35;
+        }
+        if horiz_spd < 0.45 {
+            mu *= 1.25; // static stiction bite at low crawl speed
+        }
+        let normal_f = ((GRAVITY - vertical_lift.max(0.0) * 0.72) / GRAVITY).clamp(0.48, 1.35);
+        let decel = (mu * GRAVITY + horiz_spd * 2.4) * normal_f * dt;
         let new_spd = (horiz_spd - decel).max(0.0);
-        if new_spd < 0.02 {
+        if new_spd < 0.12 {
             self.vel.x = 0.0;
             self.vel.z = 0.0;
         } else {
@@ -587,21 +680,28 @@ impl QuadState {
         &mut self,
         normal: Vec3,
         quad_hh: f32,
-        weight_g: f32,
+        is_whoop: bool,
+        was_on_ground: bool,
         flying_away: bool,
         was_wall_sliding: bool,
         substep_wall_norm: &mut Vec3,
         substep_wall_hits: &mut u32,
         had_object_hit: &mut bool,
         max_impact_speed: &mut f32,
+        object_impact_speed: &mut f32,
     ) {
+        self.object_proximity_age = 0.0;
         let vn = self.vel.dot(normal);
 
         // Flat top / roof surface: settle cleanly on top instead of wall-sliding
         if normal.y >= 0.70 {
+            if !was_on_ground && vn < -0.15 {
+                self.apply_touchdown_friction_impulse(-vn, is_whoop, true);
+            }
             if vn < -1.35 {
                 *had_object_hit = true;
                 *max_impact_speed = max_impact_speed.max(-vn);
+                *object_impact_speed = object_impact_speed.max(-vn);
                 self.hit_flash = 0.25;
             }
             if vn < -5.5 {
@@ -610,7 +710,7 @@ impl QuadState {
             } else if vn < 0.0 {
                 self.vel = self.vel.sub(normal.scale(vn));
             }
-            self.apply_surface_slide_friction(weight_g, 0.0, PHYSICS_DT);
+            self.apply_surface_slide_friction(is_whoop, true, 0.0, PHYSICS_DT);
             if self.vel.y <= 0.1 {
                 self.on_ground = true;
                 self.support_y = self.pos.y;
@@ -632,6 +732,7 @@ impl QuadState {
                 self.hit_flash = 0.25;
                 *had_object_hit = true;
                 *max_impact_speed = max_impact_speed.max(-vn);
+                *object_impact_speed = object_impact_speed.max(-vn);
             }
             if vn < 0.0 {
                 self.vel = self.vel.sub(normal.scale(vn));
@@ -644,6 +745,7 @@ impl QuadState {
             self.hit_flash = 0.25;
             *had_object_hit = true;
             *max_impact_speed = max_impact_speed.max(-vn);
+            *object_impact_speed = object_impact_speed.max(-vn);
         }
 
         // Absorb inward velocity cleanly so the quad stops against the object instead of tunneling
@@ -708,13 +810,15 @@ impl QuadState {
         hz: f32,
         r_xy: f32,
         r_y: f32,
-        weight_g: f32,
+        is_whoop: bool,
+        was_on_ground: bool,
         flying_away: bool,
         was_wall_sliding: bool,
         substep_wall_norm: &mut Vec3,
         substep_wall_hits: &mut u32,
         had_object_hit: &mut bool,
         max_impact_speed: &mut f32,
+        object_impact_speed: &mut f32,
     ) {
         let rel = self.pos.sub(center);
         let lx = rel.dot(ax_x);
@@ -749,13 +853,15 @@ impl QuadState {
             self.resolve_object_contact(
                 normal,
                 r_y,
-                weight_g,
+                is_whoop,
+                was_on_ground,
                 flying_away,
                 was_wall_sliding,
                 substep_wall_norm,
                 substep_wall_hits,
                 had_object_hit,
                 max_impact_speed,
+                object_impact_speed,
             );
         }
     }
@@ -772,6 +878,10 @@ impl QuadState {
         if self.hit_flash > 0.0 {
             self.hit_flash = (self.hit_flash - dt).max(0.0);
         }
+        if self.hit_sound_cooldown > 0.0 {
+            self.hit_sound_cooldown = (self.hit_sound_cooldown - dt).max(0.0);
+        }
+        self.object_proximity_age = (self.object_proximity_age + dt).min(10.0);
         if self.crash_penalty_cooldown > 0.0 {
             self.crash_penalty_cooldown = (self.crash_penalty_cooldown - dt).max(0.0);
         }
@@ -920,11 +1030,9 @@ impl QuadState {
             {
                 0.0
             } else {
-                let roll_sin_sq_imu = (right.y * right.y) / (right.y * right.y + up.y * up.y + 0.08);
-                let side_thr_k = if is_whoop { SIDE_THR_LIFT_WHOOP } else { SIDE_THR_LIFT_OPEN };
-                let up_y_eff = (up.y + roll_sin_sq_imu * side_thr_k).clamp(0.55, 1.15);
+                let up_y_eff = up.y.clamp(0.55, 1.0);
                 let sag_est = if batt_on {
-                    (self.cell_voltage / 4.0).clamp(0.72, 1.05)
+                    (self.cell_voltage / 4.15).clamp(0.72, 1.03)
                 } else {
                     1.0
                 };
@@ -969,12 +1077,12 @@ impl QuadState {
 
         // 2. Thermal simulation, Vbat sag & battery depletion (LiHV 4.35V -> 3.30V for Lava II packs)
         //    Propulsion & Vbat Audit:
-        //    - Vbat Sag Compensation: Disabled / not active (`sag_factor = (cell_voltage / 4.0).clamp(0.72, 1.05)`
+        //    - Vbat Sag Compensation: Disabled / not active (`sag_factor = (cell_voltage / 4.15).clamp(0.72, 1.03)`
         //      naturally reduces motor thrust & rotational authority as cell voltage sags).
         //    - Thrust Linearization: Disabled / non-linear (`thr_curve = motor_thr.powf(thr_exp)` with
-        //      `WHOOP_THR_EXP = 1.22`, `OPEN_THR_EXP = 1.18` on top of Betaflight throttle mid + expo).
+        //      `WHOOP_THR_EXP = 1.44`, `OPEN_THR_EXP = 1.38` on top of Betaflight throttle mid + expo).
         let twr_est = (thrust_g / weight_g).max(1.5);
-        let hover_motor_est = (1.0 / twr_est).powf(1.0 / thr_exp).clamp(0.14, 0.40);
+        let hover_motor_est = (1.0 / twr_est).powf(1.0 / thr_exp).clamp(0.14, 0.42);
         let cut_floor = 0.04;
         let active_span = (hover_motor_est * 0.88 - cut_floor).max(0.08);
         let raw_prop = ((self.motor_thr - cut_floor) / active_span).clamp(0.0, 1.0);
@@ -1094,18 +1202,26 @@ impl QuadState {
         let edge_sq = v_right * v_right + v_fwd * v_fwd;
         let edge_speed = edge_sq.sqrt();
 
-        // Compute static + aerodynamic thrust (StickTime-style climb loss, descent cushion, translational lift)
+        // Rotor disc geometry for Cheeseman-Bennett ground effect, Glauert inflow, and H-force
+        let prop_r = cfg.quad.prop_radius_m();
+        let disc_area = 4.0 * std::f32::consts::PI * prop_r * prop_r;
+        let mass_kg = weight_g * 0.001;
+
+        // Compute static + aerodynamic thrust (Cheeseman-Bennett ground effect, climb inflow, VRS, Glauert ETL)
         let thr_curve = self.motor_thr.powf(thr_exp);
         let sag_factor = if batt_on {
-            (self.cell_voltage / 4.0).clamp(0.72, 1.05)
+            (self.cell_voltage / 4.15).clamp(0.72, 1.03)
         } else {
             1.0
         };
-        let (ge_span, ge_gain) = if is_whoop { (0.28, 0.09) } else { (0.42, 0.06) };
-        let ge = if up.y > 0.3 {
+        let ge = if up.y > 0.20 {
             let h = (self.pos.y - r_y).max(0.0);
-            if h < ge_span {
-                1.0 + ge_gain * (1.0 - h / ge_span).clamp(0.0, 1.0) / (1.0 + edge_sq / 64.0)
+            let r_eff = 2.0 * prop_r;
+            if h < r_eff * 6.0 {
+                let hh = h.max(0.5 * r_eff);
+                let x = r_eff / (4.0 * hh);
+                let ige = (1.0 / (1.0 - x * x).max(0.85)).min(1.10);
+                1.0 + (ige - 1.0) * up.y / (1.0 + edge_sq / 36.0)
             } else {
                 1.0
             }
@@ -1128,42 +1244,51 @@ impl QuadState {
             (idle_thrust_est + max_accel * thr_curve * sag_factor * ge) * thermal_thrust_mult
         };
 
-        // Scale axial inflow damping & translational lift with active prop throttle so
-        // 0% throttle drops, powerloop coasts, and zero-throttle dives fall freely with no cushion.
-        // Separate true vertical climb work from horizontal oblique crossflow so high-speed banked
-        // sideways flight never triggers vertical-climb pitch-speed thrust collapse and always
-        // receives vertical sink catch support whenever catching on active >=hover throttle.
+        // First-principles Glauert induced velocity & blade-element axial inflow + Vortex Ring State
+        // (derived from real SI units matching WebFPV plant.c; zero artificial descent parachute float).
+        let base_thrust_n = mass_kg * (base_thrust * (9.80665 / GRAVITY));
+        let vh_base = (base_thrust_n / (2.0 * AIR_RHO * disc_area)).max(0.0).sqrt();
+        let vi_base = if vh_base > 1e-4 && edge_speed > 1e-4 {
+            let x = edge_speed / vh_base;
+            let x2 = x * x;
+            let y2 = 2.0 / ((x2 * x2 + 4.0).sqrt() + x2);
+            vh_base * y2.sqrt()
+        } else {
+            vh_base
+        };
+
         let climb_inflow = if is_whoop { WHOOP_CLIMB_INFLOW } else { 0.028 };
         let pitch_sat = if is_whoop { WHOOP_PITCH_SPEED_K } else { 0.0 };
-        let catch_gain = (if is_whoop { 0.05 } else { 0.04 }) * (1.0 - cut_depth);
-        let v_vert_up = self.vel.y * up.y.max(0.0);
-        let v_horiz_up = (self.vel.x * up.x + self.vel.z * up.z).max(0.0);
-        let roll_sin_sq_pre = (right.y * right.y) / (right.y * right.y + up.y * up.y + 0.08);
-        let horiz_inflow_weight = 1.0 - 0.72 * roll_sin_sq_pre;
-        let eff_climb_v = v_vert_up + horiz_inflow_weight * v_horiz_up;
+        let eff_climb_v = v_up.max(0.0);
         let climb_loss = if eff_climb_v > 0.0 {
             let knee = (eff_climb_v - WHOOP_PITCH_KNEE_MPS).max(0.0);
             1.0 / (1.0 + eff_climb_v * climb_inflow + knee * knee * pitch_sat)
         } else {
             1.0
         };
-        let sink_cushion = if self.vel.y < 0.0 && up.y > 0.05 {
-            let sink = -self.vel.y * up.y.clamp(0.35, 1.0);
-            let x = (sink / 5.5).min(1.8);
-            (1.0 + catch_gain * (2.0 * x - x * x).max(-0.10)).clamp(0.90, 1.08)
+        let descent_vrs = if v_up < 0.0 && up.y > 0.10 && vh_base > 0.5 {
+            let sink_ratio = (-v_up) / vh_base;
+            let vrs_flush = 1.0 / (1.0 + (edge_speed / vh_base.max(1.2)).powi(2));
+            if sink_ratio <= 0.35 {
+                // Shallow windmill-brake efficiency gain (zero when dipping below hover)
+                1.0 + 0.025 * (1.0 - cut_depth) * (sink_ratio / 0.35)
+            } else {
+                // Vortex Ring State thrust dip in steep vertical descent, flushed by edgewise speed
+                let k = ((sink_ratio - 0.35) / 0.65).clamp(0.0, 1.0);
+                1.0 - 0.08 * k * vrs_flush
+            }
         } else {
             1.0
         };
-        let raw_inflow = climb_loss * sink_cushion;
+        let raw_inflow = climb_loss * descent_vrs;
         let inflow_factor = 1.0 + active_prop * (raw_inflow - 1.0);
-        // Modest, authentic rotor translational lift (kept subtle so turns never feel floaty)
-        let bank_factor = 1.0 + 0.35 * (1.0 - up.y.abs()).clamp(0.0, 1.0);
-        let trans_lift = 1.0
-            + active_prop
-                * 0.075
-                * bank_factor
-                * (edge_sq / (edge_sq + 28.0))
-                * (1.0 - 0.25 * self.motor_thr.powi(3));
+        // Subtle Glauert Effective Translational Lift (no bank-angle inflation)
+        let etl_frac = if vh_base > 0.3 {
+            ((vh_base - vi_base) / (vh_base * 1.45)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let trans_lift = 1.0 + active_prop * (if is_whoop { 0.055 } else { 0.075 }) * etl_frac;
 
         // Smooth prop wash buildup: vertical descent into own wake + opposing-underside braking washout
         // (clean sideways/backwards edgewise crossflow in a sideways throw or trippy spin clears propwash!)
@@ -1209,7 +1334,7 @@ impl QuadState {
         let aero_thrust = base_thrust * inflow_factor * trans_lift * wash_thrust_mult;
         let vertical_lift = up.y * aero_thrust;
         let pinned_on_ground =
-            self.on_ground && !turtle_flipping && (!self.armed || self.turtle_active || up.y < 0.25 || vertical_lift <= GRAVITY * 1.01);
+            self.on_ground && !turtle_flipping && (!self.armed || self.turtle_active || up.y < 0.25 || vertical_lift <= GRAVITY * 1.04);
 
         // 4. Rotational control (Acro / Horizon / Angle / Grounded Yaw / Turtle)
         let (roll_center, roll_max, roll_expo) = cfg.roll_rates.as_f32();
@@ -1483,6 +1608,12 @@ impl QuadState {
             let thrust_mag = if pinned_on_ground { 0.0 } else { aero_thrust };
 
             let mut thrust_accel = up_now.scale(thrust_mag);
+            // Surface drag resistance while ducts/skids are still touching the ground under marginal lift
+            // prevents pitching forward at partial throttle from skating like a hovercraft.
+            if self.on_ground && !turtle_flipping && !pinned_on_ground && up_now.y < 0.94 && vertical_lift < GRAVITY * 1.18 {
+                thrust_accel.x *= 0.30;
+                thrust_accel.z *= 0.30;
+            }
             if self.wall_escape_cooldown > 0.0 && flying_away {
                 let tn = thrust_accel.dot(self.wall_normal);
                 if tn < 0.0 {
@@ -1490,52 +1621,23 @@ impl QuadState {
                 }
             }
 
-            // Pitch-invariant lateral roll measure: sin²(roll) = r_y² / (r_y² + u_y² + eps),
-            // immune to FPV camera-uptilt forward pitch and zero when inverted (180° roll) or purely pitched.
-            let r_y_now = right_now.y;
             let u_y_now = up_now.y;
-            let roll_sin_sq = (r_y_now * r_y_now) / (r_y_now * r_y_now + u_y_now * u_y_now + 0.08);
-            let side_upright = ((u_y_now + 0.28) / 0.48).clamp(0.0, 1.0);
             let horiz_sq = self.vel.x * self.vel.x + self.vel.z * self.vel.z;
             let horiz_spd = horiz_sq.sqrt();
 
-            // Powered sideways & knife-edge aerodynamic lift:
-            // - Gated by `side_thr_gate` (`0.0` below `0.74 * hover`, `1.0` above `1.12 * hover`)
-            //   so low-throttle corner dips drop immediately into gate apexes with zero float,
-            //   while powered sideways strafes, carves, and knife-edge passes hold altitude cleanly.
+            // Authentic positive-AoA braking flare cushion when opposing horizontal velocity under throttle
+            // (all artificial banked anti-gravity lift removed so turns obey real T * cos(theta)).
             let side_thr_gate = ((self.motor_thr - hover_motor_est * 0.74)
                 / (hover_motor_est * 0.38).max(0.05))
             .clamp(0.0, 1.0);
-            let side_lift_y = if pinned_on_ground || side_thr_gate <= 1e-4 {
-                0.0
+            let oppose_horiz = (-(self.vel.x * up_now.x + self.vel.z * up_now.z)).max(0.0);
+            let flare_lift = if !pinned_on_ground && side_thr_gate > 1e-4 && u_y_now > 0.10 {
+                (oppose_horiz * FLARE_RAM_LIFT_K * side_thr_gate * u_y_now.clamp(0.0, 1.0))
+                    .min(thrust_mag * 0.28)
             } else {
-                let side_thr_k = if is_whoop { SIDE_THR_LIFT_WHOOP } else { SIDE_THR_LIFT_OPEN };
-                let side_aero_k = if is_whoop { SIDE_AERO_LIFT_WHOOP } else { SIDE_AERO_LIFT_OPEN };
-                let thr_support =
-                    thrust_mag * side_thr_gate * side_upright * roll_sin_sq * side_thr_k;
-
-                let lat_slip = if horiz_spd > 0.4 {
-                    (self.vel.dot(right_now).abs() / horiz_spd).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let side_exposure = roll_sin_sq.sqrt().max(lat_slip * u_y_now.clamp(0.0, 1.0));
-                let dyn_q = horiz_sq / (horiz_sq + 32.0);
-                let momentum_lift =
-                    thrust_mag * side_thr_gate * side_upright * side_exposure * dyn_q * side_aero_k;
-                let max_non_balloon = (0.88 * thrust_mag - u_y_now * thrust_mag).max(0.0);
-                let capped_side = (thr_support + momentum_lift).min(max_non_balloon);
-
-                let oppose_horiz = (-(self.vel.x * up_now.x + self.vel.z * up_now.z)).max(0.0);
-                let flare_lift = if u_y_now > 0.10 {
-                    (oppose_horiz * FLARE_RAM_LIFT_K * side_thr_gate * u_y_now.clamp(0.0, 1.0))
-                        .min(thrust_mag * 0.36)
-                } else {
-                    0.0
-                };
-                capped_side + flare_lift
+                0.0
             };
-            thrust_accel.y += side_lift_y;
+            thrust_accel.y += flare_lift;
 
             let v_axial = up_now.scale(self.vel.dot(up_now));
             let v_plane = right_now
@@ -1548,10 +1650,8 @@ impl QuadState {
                 (horiz_sq + (0.22 + 0.78 * active_prop) * self.vel.y * self.vel.y).sqrt();
 
             // Aerodynamic drag & shrouded-duct ram-intake momentum drag (`m_dot / m`):
-            // - Four circular whoop ducts ingest ~46g/s of air at hover (`m_dot / m > 1.2 s⁻¹`),
-            //   giving real tinywhoops instant, locked-in air bite all the way down to 0 m/s (no ice skating!).
-            // - On throttle cut (`active_prop == 0`), intake mass flow ceases so passive frame drag
-            //   lets battery mass sling along a clean ballistic arc.
+            // - Passive frame drag on throttle cut lets battery mass sling along a clean ballistic arc.
+            // - Powered duct intake drag combines with Glauert rotor H-force for locked-in whoop bite.
             let mass_drag_scale =
                 1.0 / (inertia_mult * if is_whoop { disc_loading.powf(0.25) } else { 1.0 });
             let base_area_ratio = (35.0 / ref_auw_g).cbrt();
@@ -1597,9 +1697,8 @@ impl QuadState {
             }
             let axial_drag = v_axial.scale(-k_axial * horiz_flow_spd);
 
-            // Vertical air drag opposes actual vertical velocity `vel.y` ONLY:
-            // - Uses `power_vert = (1 - cut_depth) * active_prop` so dipping throttle below hover
-            //   immediately drops vertical drag resistance instead of parachuting.
+            // Vertical quadratic air drag opposes actual vertical velocity `vel.y` ONLY
+            // (no artificial linear parachute drag on whoops).
             let flat_exposure = 0.45 + 0.55 * up_now.y.abs();
             let climb_flow_boost = if self.vel.y > 0.0 {
                 active_prop * 0.55 * horiz_spd * (self.vel.y / (self.vel.y + 2.0))
@@ -1615,57 +1714,62 @@ impl QuadState {
                 } else {
                     0.22 + 0.95 * power_vert
                 };
-            let vert_lin = if is_whoop {
-                duct_lin * power_vert * 0.40
-            } else {
-                0.0
-            };
-            let drag_y = -self.vel.y * (k_vert * eff_vert_spd + vert_lin);
+            let drag_y = -self.vel.y * (k_vert * eff_vert_spd);
             let drag_accel = Vec3::new(
                 plane_drag.x + axial_drag.x,
                 drag_y,
                 plane_drag.z + axial_drag.z,
             );
 
-            // In-plane rotor H-force & circular-duct cornering bite:
-            // - Shrouded tinywhoops retain crisp low-speed & lateral grip (`hover_bite >= 0.76`,
-            //   near-isotropic X-frame circular ducts) so they carve and stop cleanly instead of skating.
-            // - Heavier batteries (`inertia_mult`, `disc_loading`) naturally carry wider cornering arcs.
-            let active_g = ((thrust_mag - idle_thrust_est).max(0.0) / GRAVITY).clamp(0.0, 10.0);
+            // First-principles Glauert edgewise rotor H-force (cancellation-free quartic from WebFPV plant.c):
+            // - Linear damping at low speed stops whoops from ice-skating into a hover.
+            // - Saturates cleanly at high speed (`vi -> vh^2 / v_perp`) so top end stays crisp.
+            // - Strictly zero when `thrust_mag == 0.0` (throttle cut freefall carries real ballistic arcs).
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
-            let base_grip = if is_whoop { WHOOP_BASE_GRIP } else { OPEN_BASE_GRIP };
-            let hover_bite = if is_whoop {
-                (0.76 + 0.24 * (plane_speed / 1.8).max((active_g - 1.02) * 1.2)).clamp(0.76, 1.0)
+            let grip_mass_div = inertia_mult * if is_whoop { disc_loading.powf(0.35) } else { 1.0 };
+            let h_rate = if thrust_mag > 1e-4 {
+                let thrust_n = mass_kg * (thrust_mag * (9.80665 / GRAVITY));
+                let vh = (thrust_n / (2.0 * AIR_RHO * disc_area)).max(0.0).sqrt();
+                let vi = if vh > 1e-4 && plane_speed > 1e-4 {
+                    let x = plane_speed / vh;
+                    let x2 = x * x;
+                    let y2 = 2.0 / ((x2 * x2 + 4.0).sqrt() + x2);
+                    vh * y2.sqrt()
+                } else {
+                    vh
+                };
+                let k_h = eff_grip * if is_whoop { WHOOP_H_FORCE_K } else { OPEN_H_FORCE_K };
+                (k_h * AIR_RHO * disc_area * vi / mass_kg) / grip_mass_div
             } else {
-                (0.48 + 0.52 * (plane_speed / 2.2).max((active_g - 1.05) * 1.4)).clamp(0.48, 1.0)
+                0.0
             };
-            let slip_sat = if is_whoop {
-                1.0 / (1.0 + plane_speed * 0.055 * disc_loading)
-            } else {
-                1.0 / (1.0 + plane_speed * 0.045 * mass_ratio.sqrt())
-            };
-            let grip_mass_div = inertia_mult * if is_whoop { disc_loading.powf(0.45) } else { 1.0 };
-            let grip_coeff = eff_grip * base_grip * active_g.sqrt() * hover_bite * slip_sat / grip_mass_div;
             let horiz_grip_scale = 1.0 - 0.14 * lat_orbit;
-            let sin_tilt_sq = (1.0 - up_now.y * up_now.y).clamp(0.0, 1.0);
-            let grip_accel = Vec3::new(
-                -v_plane.x * grip_coeff * horiz_grip_scale,
-                -self.vel.y * grip_coeff * sin_tilt_sq * 0.40,
-                -v_plane.z * grip_coeff * horiz_grip_scale,
+            let mut grip_accel = Vec3::new(
+                -v_plane.x * h_rate * horiz_grip_scale,
+                -v_plane.y * h_rate * 0.20,
+                -v_plane.z * h_rate * horiz_grip_scale,
             );
 
-            // Organic stationary hover breath (fades completely by 2.4 m/s so forward/technical
-            // flight tracks strictly where pointed with zero uncommanded sideways drift).
+            // Subtle slender-body crossflow side-lift steers velocity gently toward nose in rudder turns
+            if horiz_spd > 1.5 {
+                let v_side_body = self.vel.dot(right_now);
+                let body_side_k = (if is_whoop { 0.012 } else { 0.008 }) * area_to_mass;
+                let s_mag = v_side_body * horiz_spd * body_side_k;
+                grip_accel.x -= right_now.x * s_mag;
+                grip_accel.z -= right_now.z * s_mag;
+            }
+
+            // Organic stationary hover breath (tight 0.42m ground-effect cushion so hovering low never skates)
             let hover_drift_accel = if !pinned_on_ground && !self.on_ground && self.armed && !self.turtle_active {
                 self.hover_drift_phase += dt * (0.85 + 0.45 * active_prop);
                 let hover_env =
-                    (1.0 - (horiz_spd / 2.4).min(1.0)).powi(2) * active_prop * up_now.y.clamp(0.0, 1.0);
+                    (1.0 - (horiz_spd / 1.8).min(1.0)).powi(2) * active_prop * up_now.y.clamp(0.0, 1.0);
                 if hover_env > 1e-3 {
                     let h = (self.pos.y - r_y).max(0.0);
-                    let ge_cushion = (1.0 - (h / 1.40).min(1.0)).powi(2);
+                    let ge_cushion = (1.0 - (h / 0.42).min(1.0)).powi(2);
                     let gain = hover_env
-                        * (1.0 + 0.95 * ge_cushion)
-                        * if is_whoop { 1.45 } else { 0.90 }
+                        * (1.0 + 0.70 * ge_cushion)
+                        * if is_whoop { 0.78 } else { 0.50 }
                         / mass_ratio.powf(0.30);
                     let p = self.hover_drift_phase;
                     let sx = self.pos.x * 0.31 + self.pos.z * 0.19;
@@ -1686,13 +1790,10 @@ impl QuadState {
                 Vec3::ZERO
             };
 
-            // Sub-hover & zero-throttle drop weight authority (`cut_depth`):
-            // - Engages smoothly as soon as throttle drops below hover (not only at 0.0% stick!) so
-            //   tinywhoops feel crisp and planted on partial throttle dips and drop hard on throttle cuts.
-            // - Scales monotonically across battery packs (`batt_over`) and drone classes (`weight_g`).
+            // Smooth sub-hover & zero-throttle drop weight authority (`cut_depth`) layered over planted 1.80g gravity
             let abs_mass_sink = 0.22 * (weight_g / 27.0).max(1.0).ln();
-            let batt_mass_sink = 0.48 * batt_over;
-            let cut_sink_bonus = (0.40 + abs_mass_sink + batt_mass_sink).min(1.18);
+            let batt_mass_sink = 0.42 * batt_over;
+            let cut_sink_bonus = (0.22 + abs_mass_sink + batt_mass_sink).min(1.08);
             let sink_mult = 1.0 + cut_sink_bonus * cut_depth;
             let gravity_accel = Vec3::new(0.0, -GRAVITY * sink_mult, 0.0);
 
@@ -1702,32 +1803,43 @@ impl QuadState {
                 .add(hover_drift_accel)
                 .add(gravity_accel);
             self.vel = self.vel.add(total_accel.scale(dt));
+            if pinned_on_ground && (self.vel.x * self.vel.x + self.vel.z * self.vel.z) < 0.12 * 0.12 {
+                self.vel.x = 0.0;
+                self.vel.z = 0.0;
+            }
             self.pos = self.pos.add(self.vel.scale(dt));
         }
 
-        // 6. Ground collision (smooth zero-bounce touchdown + weight-scaled surface skid drag)
+        // 6. Ground collision (smooth zero-bounce touchdown + immediate Coulomb impulse + static stiction)
         let was_on_ground = self.on_ground;
         let mut hard_ground_crash = false;
         let mut prev_vy_before_ground = 0.0_f32;
         let mut had_object_hit = false;
         let mut max_impact_speed = 0.0_f32;
+        let mut ground_impact_speed = 0.0_f32;
+        let mut object_impact_speed = 0.0_f32;
         if self.pos.y <= r_y {
             self.pos.y = r_y;
             prev_vy_before_ground = self.vel.y;
             let impact_vy = -self.vel.y;
+            if !was_on_ground && impact_vy > 0.15 {
+                self.apply_touchdown_friction_impulse(impact_vy, is_whoop, false);
+            }
             if self.vel.y < -5.5 {
                 self.hit_flash = 0.25;
                 self.vel.y = -self.vel.y * 0.08;
                 hard_ground_crash = true;
                 max_impact_speed = max_impact_speed.max(impact_vy);
+                ground_impact_speed = ground_impact_speed.max(impact_vy);
             } else if self.vel.y < 0.0 {
                 self.vel.y = 0.0;
             }
             if !was_on_ground && up.y < -0.35 {
                 hard_ground_crash = true;
                 max_impact_speed = max_impact_speed.max(impact_vy);
+                ground_impact_speed = ground_impact_speed.max(impact_vy);
             }
-            self.apply_surface_slide_friction(cfg.weight_g as f32, vertical_lift, dt);
+            self.apply_surface_slide_friction(is_whoop, false, vertical_lift, dt);
             self.on_ground = true;
             self.support_y = r_y;
             self.wall_slide = false;
@@ -1743,6 +1855,7 @@ impl QuadState {
 
         // 7. Structure AABB collisions (oblate quad envelope: r_xy horizontally, low-profile r_y vertically)
         let was_wall_sliding = self.wall_slide;
+        let prev_object_proximity_age = self.object_proximity_age;
         let mut substep_wall_norm = Vec3::ZERO;
         let mut substep_wall_hits: u32 = 0;
 
@@ -1785,13 +1898,15 @@ impl QuadState {
                 self.resolve_object_contact(
                     normal,
                     r_y,
-                    weight_g,
+                    is_whoop,
+                    was_on_ground,
                     flying_away,
                     was_wall_sliding,
                     &mut substep_wall_norm,
                     &mut substep_wall_hits,
                     &mut had_object_hit,
                     &mut max_impact_speed,
+                    &mut object_impact_speed,
                 );
                 // Tree canopy tops/upper sides snag like branches: heavy drag on contact so
                 // skimming or punching into foliage feels sticky; full throttle still drags free.
@@ -1834,13 +1949,15 @@ impl QuadState {
                         GATE_POST_HW,
                         r_xy,
                         r_y,
-                        weight_g,
+                        is_whoop,
+                        was_on_ground,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
                         &mut had_object_hit,
                         &mut max_impact_speed,
+                        &mut object_impact_speed,
                     );
 
                     // Left & right vertical posts running continuously from gate base to top crossbar
@@ -1861,13 +1978,15 @@ impl QuadState {
                             GATE_POST_HW,
                             r_xy,
                             r_y,
-                            weight_g,
+                            is_whoop,
+                            was_on_ground,
                             flying_away,
                             was_wall_sliding,
                             &mut substep_wall_norm,
                             &mut substep_wall_hits,
                             &mut had_object_hit,
                             &mut max_impact_speed,
+                            &mut object_impact_speed,
                         );
                         self.collide_oriented_box(
                             p_r,
@@ -1878,13 +1997,15 @@ impl QuadState {
                             GATE_POST_HW,
                             r_xy,
                             r_y,
-                            weight_g,
+                            is_whoop,
+                            was_on_ground,
                             flying_away,
                             was_wall_sliding,
                             &mut substep_wall_norm,
                             &mut substep_wall_hits,
                             &mut had_object_hit,
                             &mut max_impact_speed,
+                            &mut object_impact_speed,
                         );
                     }
 
@@ -1899,13 +2020,15 @@ impl QuadState {
                         GATE_POST_HW,
                         r_xy,
                         r_y,
-                        weight_g,
+                        is_whoop,
+                        was_on_ground,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
                         &mut had_object_hit,
                         &mut max_impact_speed,
+                        &mut object_impact_speed,
                     );
 
                     // Solid top banner whenever displayed (Freestyle or active Race gate) so drones
@@ -1923,13 +2046,15 @@ impl QuadState {
                             GATE_BANNER_HD,
                             r_xy,
                             r_y,
-                            weight_g,
+                            is_whoop,
+                            was_on_ground,
                             flying_away,
                             was_wall_sliding,
                             &mut substep_wall_norm,
                             &mut substep_wall_hits,
                             &mut had_object_hit,
                             &mut max_impact_speed,
+                            &mut object_impact_speed,
                         );
                     }
 
@@ -1951,13 +2076,15 @@ impl QuadState {
                                 GATE_STILT_HW,
                                 r_xy,
                                 r_y,
-                                weight_g,
+                                is_whoop,
+                                was_on_ground,
                                 flying_away,
                                 was_wall_sliding,
                                 &mut substep_wall_norm,
                                 &mut substep_wall_hits,
                                 &mut had_object_hit,
                                 &mut max_impact_speed,
+                                &mut object_impact_speed,
                             );
                             self.collide_oriented_box(
                                 s_r,
@@ -1968,13 +2095,15 @@ impl QuadState {
                                 GATE_STILT_HW,
                                 r_xy,
                                 r_y,
-                                weight_g,
+                                is_whoop,
+                                was_on_ground,
                                 flying_away,
                                 was_wall_sliding,
                                 &mut substep_wall_norm,
                                 &mut substep_wall_hits,
                                 &mut had_object_hit,
                                 &mut max_impact_speed,
+                                &mut object_impact_speed,
                             );
                         }
                     }
@@ -1993,13 +2122,15 @@ impl QuadState {
                         GATE_DIVE_HW,
                         r_xy,
                         r_y,
-                        weight_g,
+                        is_whoop,
+                        was_on_ground,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
                         &mut had_object_hit,
                         &mut max_impact_speed,
+                        &mut object_impact_speed,
                     );
                     self.collide_oriented_box(
                         Vec3::new(g.pos.x, g.pos.y, g.pos.z + hw),
@@ -2010,13 +2141,15 @@ impl QuadState {
                         GATE_DIVE_HW,
                         r_xy,
                         r_y,
-                        weight_g,
+                        is_whoop,
+                        was_on_ground,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
                         &mut had_object_hit,
                         &mut max_impact_speed,
+                        &mut object_impact_speed,
                     );
                     self.collide_oriented_box(
                         Vec3::new(g.pos.x + hw, g.pos.y, g.pos.z),
@@ -2027,13 +2160,15 @@ impl QuadState {
                         inner_hw,
                         r_xy,
                         r_y,
-                        weight_g,
+                        is_whoop,
+                        was_on_ground,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
                         &mut had_object_hit,
                         &mut max_impact_speed,
+                        &mut object_impact_speed,
                     );
                     self.collide_oriented_box(
                         Vec3::new(g.pos.x - hw, g.pos.y, g.pos.z),
@@ -2044,13 +2179,15 @@ impl QuadState {
                         inner_hw,
                         r_xy,
                         r_y,
-                        weight_g,
+                        is_whoop,
+                        was_on_ground,
                         flying_away,
                         was_wall_sliding,
                         &mut substep_wall_norm,
                         &mut substep_wall_hits,
                         &mut had_object_hit,
                         &mut max_impact_speed,
+                        &mut object_impact_speed,
                     );
                 }
             }
@@ -2081,6 +2218,23 @@ impl QuadState {
         if self.pos.y > 175.0 {
             self.pos.y = 175.0;
             self.vel.y = self.vel.y.min(0.0);
+        }
+
+        // Proximity-gated & cooldown-throttled hit sound recording (decoupled from visual hit_flash)
+        if hard_ground_crash && ground_impact_speed > 0.0 {
+            self.maybe_record_hit_sound(ground_impact_speed, r_y, true, was_on_ground, false);
+        }
+        if had_object_hit && object_impact_speed > 0.0 {
+            let near_object_repeat = was_wall_sliding
+                || prev_object_proximity_age < 0.45
+                || self.wall_escape_cooldown > 0.0;
+            self.maybe_record_hit_sound(
+                object_impact_speed,
+                r_y,
+                false,
+                was_on_ground,
+                near_object_repeat,
+            );
         }
 
         if hard_ground_crash || had_object_hit {
@@ -4049,8 +4203,8 @@ mod tests {
         q.pos = Vec3::new(0.0, 20.0, 0.0);
         q.rot = Quat::from_axis_angle(Vec3::FORWARD, -55.0_f32.to_radians());
         q.vel = Vec3::new(6.0, 0.0, 0.0);
-        q.motor_thr = 0.58;
-        let stick = StickInput { throttle: 0.58, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        q.motor_thr = 0.61;
+        let stick = StickInput { throttle: 0.68, yaw: 0.0, pitch: 0.0, roll: 0.0 };
         for _ in 0..240 {
             q.step(stick, &mut cfg, track);
         }
@@ -4067,29 +4221,45 @@ mod tests {
         use crate::config::QuadClass;
         let track = &TRACKS[0];
 
-        // 1. Zero-momentum hover -> full-roll sideways strafe in Angle mode (55 deg cap)
-        //    at normal 40% cruise throttle holds altitude while building clean sideways speed.
+        // 1. Angle mode 55-deg sideways strafe:
+        //    - At powered turn throttle (~58%), holds altitude cleanly while building sideways speed.
+        //    - At hover/low throttle (35%), drops naturally under gravity (no fake banked anti-gravity!).
         let mut cfg_ang = Config::default();
         cfg_ang.flight_mode = FlightMode::Angle;
         let mut q_hover_roll = QuadState::spawn(track, &cfg_ang);
         q_hover_roll.armed = true;
         q_hover_roll.on_ground = false;
         q_hover_roll.pos = Vec3::new(0.0, 20.0, 0.0);
-        q_hover_roll.motor_thr = 0.36;
-        let strafe_stick = StickInput { throttle: 0.40, yaw: 0.0, pitch: 0.0, roll: 1.0 };
+        q_hover_roll.motor_thr = 0.56;
+        let strafe_powered = StickInput { throttle: 0.58, yaw: 0.0, pitch: 0.0, roll: 1.0 };
         for _ in 0..360 {
-            q_hover_roll.step(strafe_stick, &mut cfg_ang, track);
+            q_hover_roll.step(strafe_powered, &mut cfg_ang, track);
         }
         assert!(
             q_hover_roll.pos.y > 18.5 && q_hover_roll.vel.x > 6.0,
-            "Angle-mode sideways strafe from hover at 40% throttle must not fall out of the sky: y={:.2}m vx={:.2}m/s vy={:.2}m/s",
+            "Angle-mode sideways strafe at powered turn throttle (58%) should hold altitude and accelerate: y={:.2}m vx={:.2}m/s vy={:.2}m/s",
             q_hover_roll.pos.y,
             q_hover_roll.vel.x,
             q_hover_roll.vel.y
         );
 
+        let mut q_hover_low = QuadState::spawn(track, &cfg_ang);
+        q_hover_low.armed = true;
+        q_hover_low.on_ground = false;
+        q_hover_low.pos = Vec3::new(0.0, 20.0, 0.0);
+        q_hover_low.motor_thr = 0.35;
+        let strafe_low = StickInput { throttle: 0.35, yaw: 0.0, pitch: 0.0, roll: 1.0 };
+        for _ in 0..360 {
+            q_hover_low.step(strafe_low, &mut cfg_ang, track);
+        }
+        assert!(
+            q_hover_low.pos.y < 18.0,
+            "Angle-mode 55-deg strafe at hover throttle (35%) must drop naturally without fake lift: y={:.2}m",
+            q_hover_low.pos.y
+        );
+
         // 2. Pitched-forward camera-uptilt cruise (28 deg pitch + 13 m/s forward momentum)
-        //    -> rolling 72 deg sideways at 45% cruise throttle carries altitude on momentum.
+        //    -> rolling 72 deg sideways at 45% cruise throttle drops naturally without artificial upward lift.
         let mut cfg_acro = Config::default();
         cfg_acro.flight_mode = FlightMode::Acro;
         let cam_pitch_plus_roll = Quat::from_axis_angle(Vec3::RIGHT, 28.0_f32.to_radians())
@@ -4107,8 +4277,8 @@ mod tests {
             q_cam_roll.step(cruise_stick, &mut cfg_acro, track);
         }
         assert!(
-            q_cam_roll.pos.y > 18.8 && q_cam_roll.vel.y > -2.0,
-            "Rolling 72 deg sideways out of 28-deg pitched forward cruise must carry altitude: y={:.2}m vy={:.2}m/s",
+            q_cam_roll.pos.y < 18.5,
+            "Rolling 72 deg sideways out of 28-deg pitched cruise at 45% throttle must drop naturally: y={:.2}m vy={:.2}m/s",
             q_cam_roll.pos.y,
             q_cam_roll.vel.y
         );
@@ -4124,8 +4294,8 @@ mod tests {
         q_flare.pos = Vec3::new(0.0, 20.0, 0.0);
         q_flare.rot = left_bank;
         q_flare.vel = Vec3::new(13.0, 0.0, 0.0);
-        q_flare.motor_thr = 0.44;
-        let flare_stick = StickInput { throttle: 0.45, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        q_flare.motor_thr = 0.52;
+        let flare_stick = StickInput { throttle: 0.54, yaw: 0.0, pitch: 0.0, roll: 0.0 };
         for _ in 0..144 {
             q_flare.rot = left_bank;
             q_flare.step(flare_stick, &mut cfg_flare, track);
@@ -4138,28 +4308,9 @@ mod tests {
             q_flare.vel.x
         );
 
-        // 4. Steep 84-deg knife-edge sideways pass with 14 m/s momentum holds line across 0.75s pass
-        let knife_rot = Quat::from_axis_angle(Vec3::FORWARD, -84.0_f32.to_radians());
-        let mut q_knife = QuadState::spawn(track, &cfg_acro);
-        q_knife.armed = true;
-        q_knife.on_ground = false;
-        q_knife.pos = Vec3::new(0.0, 20.0, 0.0);
-        q_knife.rot = knife_rot;
-        q_knife.vel = Vec3::new(14.0, 0.0, 0.0);
-        q_knife.motor_thr = 0.56;
-        let knife_stick = StickInput { throttle: 0.58, yaw: 0.0, pitch: 0.0, roll: 0.0 };
-        for _ in 0..180 {
-            q_knife.rot = knife_rot;
-            q_knife.step(knife_stick, &mut cfg_acro, track);
-        }
-        assert!(
-            q_knife.pos.y > 18.8 && q_knife.vel.y > -2.4,
-            "84-deg knife-edge pass with momentum must not abruptly drop: y={:.2}m vy={:.2}m/s",
-            q_knife.pos.y,
-            q_knife.vel.y
-        );
-
-        // 5. 5-inch Freestyle (630g) banked 62 deg sideways at normal 27% 5-inch cruise throttle sustains altitude
+        // 4. 5-inch Freestyle (630g) banked 62 deg sideways:
+        //    - Powered turn throttle (~64%, matching 1/cos(62°) + climb inflow) sustains altitude cleanly.
+        //    - Low 27% hover throttle drops naturally into the turn.
         let mut cfg_5 = Config::default();
         cfg_5.set_quad(QuadClass::Freestyle5);
         let bank_62 = Quat::from_axis_angle(Vec3::FORWARD, -62.0_f32.to_radians());
@@ -4169,17 +4320,36 @@ mod tests {
         q5_side.pos = Vec3::new(0.0, 25.0, 0.0);
         q5_side.rot = bank_62;
         q5_side.vel = Vec3::new(16.0, 0.0, 0.0);
-        q5_side.motor_thr = 0.27;
-        let stick_5 = StickInput { throttle: 0.27, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        q5_side.motor_thr = 0.57;
+        let stick_5_pwr = StickInput { throttle: 0.64, yaw: 0.0, pitch: 0.0, roll: 0.0 };
         for _ in 0..240 {
             q5_side.rot = bank_62;
-            q5_side.step(stick_5, &mut cfg_5, track);
+            q5_side.step(stick_5_pwr, &mut cfg_5, track);
         }
         assert!(
             q5_side.pos.y > 23.8 && q5_side.vel.y > -2.0,
-            "5-inch Freestyle sideways flight at 27% cruise throttle must hold altitude: y={:.2}m vy={:.2}m/s",
+            "5-inch Freestyle sideways flight at powered 64% turn throttle must hold altitude: y={:.2}m vy={:.2}m/s",
             q5_side.pos.y,
             q5_side.vel.y
+        );
+
+        let mut q5_low = QuadState::spawn(track, &cfg_5);
+        q5_low.armed = true;
+        q5_low.on_ground = false;
+        q5_low.pos = Vec3::new(0.0, 25.0, 0.0);
+        q5_low.rot = bank_62;
+        q5_low.vel = Vec3::new(16.0, 0.0, 0.0);
+        q5_low.motor_thr = 0.27;
+        let stick_5_low = StickInput { throttle: 0.27, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..240 {
+            q5_low.rot = bank_62;
+            q5_low.step(stick_5_low, &mut cfg_5, track);
+        }
+        assert!(
+            q5_low.pos.y < 23.0,
+            "5-inch Freestyle banked 62 deg at 27% hover throttle must drop naturally into turn: y={:.2}m vy={:.2}m/s",
+            q5_low.pos.y,
+            q5_low.vel.y
         );
     }
 
@@ -4391,6 +4561,262 @@ mod tests {
             20.0 - q_chop.pos.y > 6.0,
             "Zero-throttle chop in a whoop turn must drop hard (>6.0m in 0.8s), got {:.2}m",
             20.0 - q_chop.pos.y
+        );
+    }
+
+    #[test]
+    fn test_ground_friction_stops_skating_across_whoops_and_5inch() {
+        use crate::config::QuadClass;
+        let track = &TRACKS[0];
+
+        // 1. Touchdown from 8 m/s horizontal + -2 m/s sink stops crisply (< 0.05 m/s in 0.6s, < 1.8m slide)
+        for quad_cls in [
+            QuadClass::Whoop65,
+            QuadClass::Air75II,
+            QuadClass::Meteor75ProII,
+            QuadClass::Freestyle5,
+        ] {
+            let mut cfg = Config::default();
+            cfg.set_quad(quad_cls);
+            let mut q = QuadState::spawn(track, &cfg);
+            let r_y = cfg.quad.collision_half_height();
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, r_y + 0.02, 0.0);
+            q.vel = Vec3::new(0.0, -2.0, 8.0);
+            q.motor_thr = 0.0;
+            let zero = StickInput::default();
+            for _ in 0..144 {
+                q.step(zero, &mut cfg, track);
+            }
+            let horiz_spd = (q.vel.x * q.vel.x + q.vel.z * q.vel.z).sqrt();
+            assert!(
+                q.on_ground && horiz_spd < 0.05 && q.pos.z < 1.8,
+                "{:?}: touchdown at 8 m/s must bite instead of skating (spd={:.3} m/s, slide={:.2}m)",
+                quad_cls,
+                horiz_spd,
+                q.pos.z
+            );
+        }
+
+        // 2. Partial-throttle (30%) tilted ground contact does not hovercraft-skate
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Air75II);
+        let mut qt = QuadState::spawn(track, &cfg);
+        qt.armed = true;
+        qt.on_ground = true;
+        qt.rot = Quat::from_axis_angle(Vec3::RIGHT, 24.0_f32.to_radians());
+        let partial_tilt = StickInput { throttle: 0.30, yaw: 0.0, pitch: 0.4, roll: 0.0 };
+        for _ in 0..120 {
+            qt.step(partial_tilt, &mut cfg, track);
+        }
+        assert!(
+            qt.pos.z < 0.30,
+            "Tilted partial-throttle whoop on ground must not hovercraft-skate, got z={:.2}m",
+            qt.pos.z
+        );
+
+        // 3. Grounded pad stability at 0-25% throttle with sticks pushed (< 0.01m drift)
+        let mut qp = QuadState::spawn(track, &cfg);
+        qp.armed = true;
+        qp.on_ground = true;
+        let pad_push = StickInput { throttle: 0.25, yaw: 0.0, pitch: 1.0, roll: 1.0 };
+        let start_x = qp.pos.x;
+        let start_z = qp.pos.z;
+        for _ in 0..120 {
+            qp.step(pad_push, &mut cfg, track);
+        }
+        let drift = ((qp.pos.x - start_x).powi(2) + (qp.pos.z - start_z).powi(2)).sqrt();
+        assert!(
+            qp.on_ground && drift < 0.01,
+            "Grounded drone at <=25% throttle must stay planted on pad, got drift={:.4}m",
+            drift
+        );
+    }
+
+    #[test]
+    fn test_hit_sound_throttled_near_ground_and_objects() {
+        let track = &TRACKS[2]; // Dive Tower front wall at z = 44.0
+        let mut cfg = Config::default();
+        let r_xy = cfg.quad.collision_radius_xy();
+        let r_y = cfg.quad.collision_half_height();
+
+        // 1. Soft ground landing (vy = -2.5 m/s) is silent
+        let mut q_soft = QuadState::spawn(track, &cfg);
+        q_soft.armed = true;
+        q_soft.on_ground = false;
+        q_soft.pos = Vec3::new(0.0, r_y + 0.01, 0.0);
+        q_soft.vel = Vec3::new(0.0, -2.5, 0.0);
+        for _ in 0..10 {
+            q_soft.step(StickInput::default(), &mut cfg, track);
+        }
+        assert_eq!(q_soft.take_hit_sound(), 0.0, "Soft landing must not emit hit sound");
+
+        // 2. Low-altitude minor bump near ground (y = 0.20m, vn = -1.8 m/s) is suppressed
+        let mut q_low = QuadState::spawn(track, &cfg);
+        q_low.armed = true;
+        q_low.on_ground = false;
+        q_low.pos = Vec3::new(0.0, 0.20, 44.0 - r_xy + 0.01);
+        q_low.vel = Vec3::new(0.0, 0.0, 1.8);
+        q_low.step(StickInput::default(), &mut cfg, track);
+        assert_eq!(q_low.take_hit_sound(), 0.0, "Minor bump near ground must be suppressed");
+
+        // 3. Sustained wall-slide / scrape over 1.0s triggers at most 1-2 times with attenuated intensity
+        let mut q_wall = QuadState::spawn(track, &cfg);
+        q_wall.armed = true;
+        q_wall.on_ground = false;
+        q_wall.pos = Vec3::new(0.0, 6.0, 44.0 - r_xy - 0.02);
+        q_wall.vel = Vec3::new(0.0, 0.0, 5.0);
+        let hover = StickInput { throttle: 0.36, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        let mut wall_triggers = 0u32;
+        let mut wall_max_int = 0.0f32;
+        for _ in 0..240 {
+            q_wall.step(hover, &mut cfg, track);
+            let s = q_wall.take_hit_sound();
+            if s > 0.0 {
+                wall_triggers += 1;
+                wall_max_int = wall_max_int.max(s);
+            }
+        }
+        assert!(
+            wall_triggers <= 2 && wall_max_int <= 0.72,
+            "Wall slide/scrape must stay rare & quiet (triggers={wall_triggers}, max_int={wall_max_int:.2})"
+        );
+
+        // 4. Crash Flip pivoting never triggers hit sound
+        let mut q_turtle = QuadState::spawn(track, &cfg);
+        q_turtle.armed = true;
+        q_turtle.turtle_mode = true;
+        q_turtle.turtle_active = true;
+        q_turtle.rot = Quat::from_axis_angle(Vec3::FORWARD, std::f32::consts::PI);
+        q_turtle.on_ground = true;
+        let flip = StickInput { throttle: 0.0, yaw: 0.0, pitch: 0.0, roll: 1.0 };
+        let mut turtle_sound = 0.0f32;
+        for _ in 0..120 {
+            q_turtle.step(flip, &mut cfg, track);
+            turtle_sound = turtle_sound.max(q_turtle.take_hit_sound());
+        }
+        assert_eq!(turtle_sound, 0.0, "Crash Flip pivoting must never emit hit sound");
+
+        // 5. Open-air hard slam (10 m/s) is strictly louder than moderate airborne bump (3.0 m/s)
+        let mut q_mod = QuadState::spawn(track, &cfg);
+        q_mod.armed = true;
+        q_mod.on_ground = false;
+        q_mod.pos = Vec3::new(0.0, 8.0, 44.0 - r_xy + 0.01);
+        q_mod.vel = Vec3::new(0.0, 0.0, 3.0);
+        q_mod.step(hover, &mut cfg, track);
+        let mod_int = q_mod.take_hit_sound();
+
+        let mut q_hard = QuadState::spawn(track, &cfg);
+        q_hard.armed = true;
+        q_hard.on_ground = false;
+        q_hard.pos = Vec3::new(0.0, 8.0, 44.0 - r_xy + 0.01);
+        q_hard.vel = Vec3::new(0.0, 0.0, 10.0);
+        q_hard.step(hover, &mut cfg, track);
+        let hard_int = q_hard.take_hit_sound();
+        assert!(
+            mod_int > 0.0 && hard_int > mod_int,
+            "Hard slam ({hard_int:.2}) must exceed moderate airborne bump ({mod_int:.2})"
+        );
+
+        // Second immediate impact inside cooldown must be suppressed
+        q_hard.pos = Vec3::new(0.0, 8.0, 44.0 - r_xy + 0.01);
+        q_hard.vel = Vec3::new(0.0, 0.0, 10.0);
+        q_hard.step(hover, &mut cfg, track);
+        assert_eq!(q_hard.take_hit_sound(), 0.0, "Repeat hit inside cooldown must be throttled");
+    }
+
+    #[test]
+    fn test_the_zone_whoop_non_floaty_banked_and_subhover_physics() {
+        use crate::config::QuadClass;
+        let track = &TRACKS[0];
+
+        // 1. Authentic ~34-39% hover band across whoops (small net vertical drift at 36% stick)
+        for quad_cls in [
+            QuadClass::Whoop65,
+            QuadClass::Air75II,
+            QuadClass::Meteor75ProII,
+            QuadClass::Mobula7FreestyleHD,
+            QuadClass::Mobula6FreestyleHD,
+        ] {
+            let mut cfg = Config::default();
+            cfg.set_quad(quad_cls);
+            let mut q = QuadState::spawn(track, &cfg);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 20.0, 0.0);
+            let hover = StickInput { throttle: 0.36, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+            for _ in 0..240 {
+                q.step(hover, &mut cfg, track);
+            }
+            assert!(
+                q.vel.y.abs() < 2.5,
+                "{:?}: should sit near hover band around 36% throttle, got vy={:.2} m/s",
+                quad_cls,
+                q.vel.y
+            );
+        }
+
+        // 2. Decisive drop at 20% throttle (>2.5m in 0.75s)
+        let mut cfg = Config::default();
+        cfg.set_quad(QuadClass::Air75II);
+        cfg.set_battery_pack(BatteryPack::LavaII580);
+        let mut q_sub = QuadState::spawn(track, &cfg);
+        q_sub.armed = true;
+        q_sub.on_ground = false;
+        q_sub.pos = Vec3::new(0.0, 25.0, 0.0);
+        q_sub.motor_thr = 0.34;
+        let sub_stick = StickInput { throttle: 0.20, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..180 {
+            q_sub.step(sub_stick, &mut cfg, track);
+        }
+        assert!(
+            25.0 - q_sub.pos.y > 2.5,
+            "Air75 II at 20% sub-hover throttle must drop decisively (>2.5m in 0.75s), got {:.2}m",
+            25.0 - q_sub.pos.y
+        );
+
+        // 3. Banking 60 deg at hover throttle (36%) drops decisively (zero fake anti-gravity)
+        let bank_60 = Quat::from_axis_angle(Vec3::FORWARD, -60.0_f32.to_radians());
+        let mut q_bank = QuadState::spawn(track, &cfg);
+        q_bank.armed = true;
+        q_bank.on_ground = false;
+        q_bank.pos = Vec3::new(0.0, 25.0, 0.0);
+        q_bank.rot = bank_60;
+        q_bank.vel = Vec3::new(9.0, 0.0, 0.0);
+        q_bank.motor_thr = 0.36;
+        let hover_stick = StickInput { throttle: 0.36, yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        for _ in 0..180 {
+            q_bank.rot = bank_60;
+            q_bank.step(hover_stick, &mut cfg, track);
+        }
+        assert!(
+            25.0 - q_bank.pos.y > 2.0,
+            "Banking 60 deg at hover throttle must drop decisively without fake lift, got {:.2}m drop",
+            25.0 - q_bank.pos.y
+        );
+
+        // 4. Zero H-force drag on 0% throttle cut (only passive frame drag acts)
+        let mut q_cut = QuadState::spawn(track, &cfg);
+        q_cut.armed = true;
+        q_cut.on_ground = false;
+        q_cut.pos = Vec3::new(0.0, 30.0, 0.0);
+        q_cut.vel = Vec3::new(10.0, 0.0, 0.0);
+        q_cut.motor_thr = 0.0;
+        q_cut.step(StickInput::default(), &mut cfg, track);
+        let ax_cut = (q_cut.vel.x - 10.0) / PHYSICS_DT;
+        // Compare against powered hover (same speed, active H-force adds large deceleration)
+        let mut q_pwr = QuadState::spawn(track, &cfg);
+        q_pwr.armed = true;
+        q_pwr.on_ground = false;
+        q_pwr.pos = Vec3::new(0.0, 30.0, 0.0);
+        q_pwr.vel = Vec3::new(10.0, 0.0, 0.0);
+        q_pwr.motor_thr = 0.36;
+        q_pwr.step(hover_stick, &mut cfg, track);
+        let ax_pwr = (q_pwr.vel.x - 10.0) / PHYSICS_DT;
+        assert!(
+            ax_pwr < ax_cut - 6.0,
+            "Powered Glauert H-force ({ax_pwr:.2} m/s²) must grip far harder than 0% throttle cut ({ax_cut:.2} m/s²)"
         );
     }
 }

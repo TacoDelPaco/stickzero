@@ -250,6 +250,12 @@ fn quad_from_u8(v: u8) -> QuadClass {
     }
 }
 
+/// Bounded peak linear gain for collision audio (`0.04..=0.17`, ~12 dB quieter than prior noise blast).
+#[inline]
+pub(crate) fn hit_sound_gain(intensity: f32) -> f32 {
+    0.04 + 0.13 * intensity.clamp(0.05, 1.0)
+}
+
 /// Lock-free telemetry snapshot shared from physics/main loop to the audio synth thread.
 pub struct AudioShared {
     pub enabled: AtomicBool,
@@ -264,7 +270,7 @@ pub struct AudioShared {
     pub low_batt: AtomicBool,
     pub event_arm: AtomicBool,
     pub event_gate: AtomicBool,
-    pub event_hit: AtomicBool,
+    pub event_hit_bits: AtomicU32,
     pub quit: AtomicBool,
 }
 
@@ -283,7 +289,7 @@ impl AudioShared {
             low_batt: AtomicBool::new(false),
             event_arm: AtomicBool::new(false),
             event_gate: AtomicBool::new(false),
-            event_hit: AtomicBool::new(false),
+            event_hit_bits: AtomicU32::new(0),
             quit: AtomicBool::new(false),
         }
     }
@@ -343,8 +349,10 @@ impl AudioEngine {
         self.shared.event_gate.store(true, Ordering::Relaxed);
     }
 
-    pub fn trigger_hit(&self) {
-        self.shared.event_hit.store(true, Ordering::Relaxed);
+    pub fn trigger_hit(&self, intensity: f32) {
+        let clamped = intensity.clamp(0.05, 1.0);
+        // Positive IEEE-754 f32 values preserve monotonic ordering as u32 bits.
+        self.shared.event_hit_bits.fetch_max(clamped.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -398,6 +406,10 @@ fn audio_thread(shared: Arc<AudioShared>) {
     let mut arm_timer = 0.0f32;
     let mut gate_timer = 0.0f32;
     let mut hit_timer = 0.0f32;
+    let mut hit_dur = 0.10f32;
+    let mut hit_intensity = 0.0f32;
+    let mut hit_phase = 0.0f32;
+    let mut hit_lp = 0.0f32;
     let mut batt_beep_accum = 0.0f32;
     let mut beep_phase = 0.0f32;
 
@@ -443,8 +455,15 @@ fn audio_thread(shared: Arc<AudioShared>) {
         if shared.event_gate.swap(false, Ordering::Relaxed) {
             gate_timer = 0.18;
         }
-        if shared.event_hit.swap(false, Ordering::Relaxed) {
-            hit_timer = 0.20;
+        let hit_bits = shared.event_hit_bits.swap(0, Ordering::Relaxed);
+        if hit_bits != 0 {
+            let inten = f32::from_bits(hit_bits).clamp(0.05, 1.0);
+            if hit_timer <= 0.0 || inten >= hit_intensity {
+                hit_intensity = inten;
+                hit_dur = 0.085 + 0.045 * inten;
+                hit_timer = hit_dur;
+                hit_phase = 0.0;
+            }
         }
 
         let quad = quad_from_u8(shared.quad_class.load(Ordering::Relaxed));
@@ -576,11 +595,24 @@ fn audio_thread(shared: Arc<AudioShared>) {
                 sample += beep_phase.sin() * 0.18;
             }
 
-            // Wall impact thud + analog static crackle
+            // Wall/ground impact damped low-frequency thock (quiet, velocity-scaled)
             if hit_timer > 0.0 {
                 hit_timer = (hit_timer - dt).max(0.0);
-                let env = hit_timer / 0.20;
-                sample += (lp_noise * 0.45 + white * 0.22) * env;
+                let u = (hit_timer / hit_dur.max(0.01)).clamp(0.0, 1.0);
+                let env = u * u;
+                let thock_hz = 48.0 + (75.0 + 45.0 * hit_intensity) * env;
+                hit_phase += dt * thock_hz * std::f32::consts::TAU;
+                if hit_phase > std::f32::consts::TAU {
+                    hit_phase -= std::f32::consts::TAU;
+                }
+                hit_lp += (white - hit_lp) * 0.11;
+                let gain = hit_sound_gain(hit_intensity);
+                let crackle = if analog_fx && hit_intensity > 0.55 {
+                    white * 0.018 * (hit_intensity - 0.55)
+                } else {
+                    0.0
+                };
+                sample += (hit_phase.sin() * 0.55 + hit_lp * 0.75) * gain * env + crackle * env;
             }
 
             // Soft clip and convert to S16_LE
@@ -651,5 +683,35 @@ mod tests {
         ] {
             assert_eq!(quad_from_u8(quad_to_u8(q)), q);
         }
+    }
+
+    #[test]
+    fn test_hit_audio_intensity_scaling_and_bounded_gain() {
+        let shared = Arc::new(AudioShared::new(false, QuadClass::Air75II));
+        let engine = AudioEngine {
+            shared: Arc::clone(&shared),
+            handle: None,
+        };
+
+        // Retains maximum intensity across multiple triggers within a frame and clamps to 0.05..=1.0
+        engine.trigger_hit(0.25);
+        engine.trigger_hit(0.72);
+        engine.trigger_hit(0.40);
+        let bits = shared.event_hit_bits.swap(0, Ordering::Relaxed);
+        let peak = f32::from_bits(bits);
+        assert!((peak - 0.72).abs() < 1e-5, "Expected max retained intensity 0.72, got {peak}");
+        assert_eq!(shared.event_hit_bits.load(Ordering::Relaxed), 0, "Swap must clear pending hit");
+
+        // Clamping lower and upper bounds
+        engine.trigger_hit(0.0);
+        assert!((f32::from_bits(shared.event_hit_bits.swap(0, Ordering::Relaxed)) - 0.05).abs() < 1e-5);
+        engine.trigger_hit(2.5);
+        assert!((f32::from_bits(shared.event_hit_bits.swap(0, Ordering::Relaxed)) - 1.0).abs() < 1e-5);
+
+        // Gain is strictly monotonic and softly bounded <= 0.20
+        let g_lo = hit_sound_gain(0.05);
+        let g_mid = hit_sound_gain(0.5);
+        let g_hi = hit_sound_gain(1.0);
+        assert!(g_lo > 0.0 && g_lo < g_mid && g_mid < g_hi && g_hi <= 0.20);
     }
 }
