@@ -394,6 +394,11 @@ impl ReplayClip {
         quad.turtle_active = (f.flags & FLAG_TURTLE_ACTIVE) != 0;
         quad.turtle_mode = (f.flags & FLAG_TURTLE_MODE) != 0;
         quad.hit_flash = if (f.flags & FLAG_HIT_FLASH) != 0 { 0.2 } else { 0.0 };
+        quad.hit_edge_left = 0.0;
+        quad.hit_edge_right = 0.0;
+        quad.hit_edge_top = 0.0;
+        quad.hit_edge_bottom = 0.0;
+        quad.fall_peak_y = quad.pos.y;
         quad.has_flown = (f.flags & FLAG_HAS_FLOWN) != 0;
         quad.battery_empty = (f.flags & FLAG_BATTERY_EMPTY) != 0;
         quad.arm_blocked_throttle = false;

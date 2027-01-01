@@ -93,6 +93,31 @@ impl QuadClass {
         matches!(self, Self::Mobula7FreestyleHD | Self::Mobula6FreestyleHD)
     }
 
+    /// Stock camera uptilt angle (degrees, matching the 5° Camera Tilt slider step).
+    #[inline]
+    pub const fn stock_camera_tilt_deg(self) -> u8 {
+        match self {
+            Self::Whoop65 | Self::Mobula6FreestyleHD => 20,
+            Self::Air75II | Self::Meteor75ProII | Self::Mobula7FreestyleHD => 25,
+            Self::Toothpick3 | Self::Freestyle5 => 30,
+            Self::Racer5 => 45,
+        }
+    }
+
+    /// Authentic stock camera lens FOV preset matching `CameraProfile::Auto.resolve(self)`.
+    #[inline]
+    pub const fn stock_fov_preset(self) -> FovPreset {
+        match self {
+            Self::Air75II => FovPreset::Air4x3_141,
+            Self::Meteor75ProII => FovPreset::C03_160,
+            Self::Mobula7FreestyleHD | Self::Mobula6FreestyleHD => FovPreset::HdZero130,
+            Self::Whoop65 => FovPreset::C03_160,
+            Self::Toothpick3 => FovPreset::Freestyle120,
+            Self::Freestyle5 => FovPreset::Dji155,
+            Self::Racer5 => FovPreset::Freestyle120,
+        }
+    }
+
     /// Horizontal (XZ) collision radius in meters (compact for 65mm/75mm tinywhoops, wider for 3"/5").
     #[inline]
     pub const fn collision_radius_xy(self) -> f32 {
@@ -2095,7 +2120,7 @@ impl Default for Config {
             roll_rates,
             pitch_rates,
             yaw_rates,
-            camera_tilt_deg: 25,
+            camera_tilt_deg: QuadClass::Air75II.stock_camera_tilt_deg(),
             camera_profile: CameraProfile::Auto,
             theme: VisualTheme::Summer,
             render_style: RenderStyle::CelShaded,
@@ -2116,7 +2141,7 @@ impl Default for Config {
             osd_warnings: true,
             osd_bot_names: true,
             debug_osd: false,
-            fov_deg: 90,
+            fov_deg: QuadClass::Air75II.stock_fov_preset().deg(),
             game_mode: GameMode::Freestyle,
             race_laps: DEFAULT_RACE_LAPS,
             bot_difficulty: BotDifficulty::Off,
@@ -2199,6 +2224,14 @@ impl Config {
             self.battery_pack = BatteryPack::Stock;
         }
         self.reset_drone_tuning();
+        self.apply_quad_stock_camera();
+    }
+
+    /// Apply the active quadcopter's authentic stock camera tilt, lens FOV preset, and Auto optics profile.
+    pub fn apply_quad_stock_camera(&mut self) {
+        self.camera_tilt_deg = self.quad.stock_camera_tilt_deg();
+        self.fov_deg = self.quad.stock_fov_preset().deg();
+        self.camera_profile = CameraProfile::Auto;
     }
 
     /// Switch battery pack and adjust total `weight_g` by the real battery mass delta without rounding drift.
@@ -3331,5 +3364,46 @@ mod tests {
         }
         assert_eq!(cfg.battery_pack, BatteryPack::LavaII680);
         assert_eq!(cfg.weight_g, 38);
+    }
+
+    #[test]
+    fn test_set_quad_auto_adjusts_stock_camera_and_preserves_saved_overrides() {
+        let cases = [
+            (QuadClass::Air75II, 25, FovPreset::Air4x3_141),
+            (QuadClass::Meteor75ProII, 25, FovPreset::C03_160),
+            (QuadClass::Mobula7FreestyleHD, 25, FovPreset::HdZero130),
+            (QuadClass::Mobula6FreestyleHD, 20, FovPreset::HdZero130),
+            (QuadClass::Whoop65, 20, FovPreset::C03_160),
+            (QuadClass::Toothpick3, 30, FovPreset::Freestyle120),
+            (QuadClass::Freestyle5, 30, FovPreset::Dji155),
+            (QuadClass::Racer5, 45, FovPreset::Freestyle120),
+        ];
+
+        let mut cfg = Config::default();
+        assert_eq!(cfg.camera_tilt_deg, 25);
+        assert_eq!(cfg.fov_deg, FovPreset::Air4x3_141.deg());
+        assert_eq!(cfg.camera_profile, CameraProfile::Auto);
+
+        for (quad, exp_tilt, exp_fov) in cases {
+            cfg.camera_tilt_deg = 10;
+            cfg.fov_deg = FovPreset::Classic90.deg();
+            cfg.camera_profile = CameraProfile::Pinchy;
+            cfg.set_quad(quad);
+            assert_eq!(cfg.camera_tilt_deg, exp_tilt, "{quad:?} stock camera tilt");
+            assert_eq!(cfg.fov_deg, exp_fov.deg(), "{quad:?} stock FOV preset");
+            assert_eq!(cfg.camera_profile, CameraProfile::Auto, "{quad:?} resets camera profile to Auto");
+        }
+
+        // Custom user camera overrides survive serialize/parse roundtrip
+        cfg.set_quad(QuadClass::Racer5);
+        cfg.camera_tilt_deg = 35;
+        cfg.fov_deg = FovPreset::Classic90.deg();
+        cfg.camera_profile = CameraProfile::C03;
+        let text = cfg.serialize_to_string();
+        let loaded = Config::parse_from_str(&text);
+        assert_eq!(loaded.quad, QuadClass::Racer5);
+        assert_eq!(loaded.camera_tilt_deg, 35);
+        assert_eq!(loaded.fov_deg, FovPreset::Classic90.deg());
+        assert_eq!(loaded.camera_profile, CameraProfile::C03);
     }
 }

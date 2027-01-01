@@ -1170,6 +1170,7 @@ fn main() {
                             }
                             13 if act.select => {
                                 cfg.reset_drone_tuning();
+                                cfg.apply_quad_stock_camera();
                             }
                             _ => {}
                         }

@@ -3838,13 +3838,13 @@ impl Renderer {
     }
 
     /// Render foreshortened front-left and front-right propellers, motor bell nubs, and whoop ducts
-    /// creeping into the bottom corners of the camera view at low camera tilt (`<= 24°`, zero heap allocs).
+    /// creeping into the bottom corners of the camera view at low/stock camera tilt (`< 35°`, zero heap allocs).
     fn draw_low_angle_props(&mut self, quad: &QuadState, cfg: &Config) {
-        if cfg.camera_tilt_deg > 24 {
+        if cfg.camera_tilt_deg >= 35 {
             return;
         }
-        let fov_boost = (FovPreset::effective_hfov_deg(cfg.fov_deg) / 100.0).clamp(0.9, 1.25);
-        let base_vis = ((25.0 - cfg.camera_tilt_deg as f32) / 25.0).clamp(0.0, 1.0);
+        let fov_boost = (FovPreset::effective_hfov_deg(cfg.fov_deg) / 100.0).clamp(0.9, 1.32);
+        let base_vis = ((35.0 - cfg.camera_tilt_deg as f32) / 35.0).clamp(0.0, 1.0);
         let vis = (base_vis * fov_boost).clamp(0.0, 1.25);
         if vis <= 0.01 {
             return;
@@ -3873,7 +3873,7 @@ impl Renderer {
             let v_clamped = vis.min(1.0);
             let rx = (wf * (0.142 + 0.026 * v_clamped)).max(8.0);
             let ry = (hf * (0.052 + 0.036 * v_clamped)).max(4.0);
-            let cy = hf + ry * 0.50 - (hf * 0.165) * vis;
+            let cy = hf + ry * 0.50 - (hf * 0.175) * vis;
 
             let max_rx = if ducted { rx * 1.18 } else { rx * 1.02 };
             let max_ry = if ducted { ry * 1.30 } else { ry * 1.06 };
@@ -4251,6 +4251,108 @@ impl Renderer {
         self.render_flight_with_bots(quad, cfg, track, sticks, fps, frame_ms, None);
     }
 
+    /// Draw a zero-allocation, impact-scaled directional red vignette along only the hit edge(s).
+    /// Falls back gently when replaying legacy DVR frames that only encode `hit_flash`.
+    fn draw_directional_hit_indicator(&mut self, quad: &QuadState) {
+        let mut l = quad.hit_edge_left.clamp(0.0, 1.0);
+        let mut r = quad.hit_edge_right.clamp(0.0, 1.0);
+        let mut t = quad.hit_edge_top.clamp(0.0, 1.0);
+        let mut b = quad.hit_edge_bottom.clamp(0.0, 1.0);
+        if l <= 0.01 && r <= 0.01 && t <= 0.01 && b <= 0.01 {
+            if quad.hit_flash > 0.0 {
+                let fb = (quad.hit_flash / 0.25).clamp(0.0, 0.45);
+                l = fb;
+                r = fb;
+                t = fb;
+                b = fb;
+            } else {
+                return;
+            }
+        }
+
+        let w = self.width;
+        let h = self.height;
+        let s = self.ui_scale().max(1) as usize;
+        let red = rgb565(255, 36, 36);
+
+        let edge_depth = |span: usize, intensity: f32, min_frac: f32, max_frac: f32| -> usize {
+            let frac = min_frac + (max_frac - min_frac) * intensity;
+            ((span as f32 * frac).round() as usize)
+                .max(2 * s)
+                .min(span / 2)
+        };
+        let edge_alpha = |intensity: f32| -> u16 {
+            (1.0 + intensity * 6.0).round().clamp(1.0, 7.0) as u16
+        };
+
+        if t > 0.01 {
+            let depth = edge_depth(h, t, 0.04, 0.15);
+            let peak = edge_alpha(t);
+            let inv_d = 1.0 / depth as f32;
+            for y in 0..depth {
+                let u = 1.0 - (y as f32) * inv_d;
+                let a = (peak as f32 * u * u).round().clamp(0.0, 7.0) as u16;
+                if a == 0 {
+                    continue;
+                }
+                let row = y * w;
+                for x in 0..w {
+                    self.fb[row + x] = blend_rgb565(self.fb[row + x], red, a);
+                }
+            }
+        }
+        if b > 0.01 {
+            let depth = edge_depth(h, b, 0.04, 0.15);
+            let peak = edge_alpha(b);
+            let inv_d = 1.0 / depth as f32;
+            for k in 0..depth {
+                let u = 1.0 - (k as f32) * inv_d;
+                let a = (peak as f32 * u * u).round().clamp(0.0, 7.0) as u16;
+                if a == 0 {
+                    continue;
+                }
+                let y = h - 1 - k;
+                let row = y * w;
+                for x in 0..w {
+                    self.fb[row + x] = blend_rgb565(self.fb[row + x], red, a);
+                }
+            }
+        }
+        if l > 0.01 {
+            let depth = edge_depth(w, l, 0.03, 0.12);
+            let peak = edge_alpha(l);
+            let inv_d = 1.0 / depth as f32;
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..depth {
+                    let u = 1.0 - (x as f32) * inv_d;
+                    let a = (peak as f32 * u * u).round().clamp(0.0, 7.0) as u16;
+                    if a == 0 {
+                        continue;
+                    }
+                    self.fb[row + x] = blend_rgb565(self.fb[row + x], red, a);
+                }
+            }
+        }
+        if r > 0.01 {
+            let depth = edge_depth(w, r, 0.03, 0.12);
+            let peak = edge_alpha(r);
+            let inv_d = 1.0 / depth as f32;
+            for y in 0..h {
+                let row = y * w;
+                for k in 0..depth {
+                    let u = 1.0 - (k as f32) * inv_d;
+                    let a = (peak as f32 * u * u).round().clamp(0.0, 7.0) as u16;
+                    if a == 0 {
+                        continue;
+                    }
+                    let x = w - 1 - k;
+                    self.fb[row + x] = blend_rgb565(self.fb[row + x], red, a);
+                }
+            }
+        }
+    }
+
     /// Render the full 3D FPV scene + optional AI competition bots + Betaflight OSD!
     #[allow(clippy::too_many_arguments)]
     pub fn render_flight_with_bots(
@@ -4282,16 +4384,12 @@ impl Renderer {
         }
 
         // 4D. Low-angle front propeller / whoop-duct visibility (before camera optics & RF post-FX)
-        if cfg.camera_tilt_deg <= 24 {
+        if cfg.camera_tilt_deg < 35 {
             self.draw_low_angle_props(quad, cfg);
         }
 
-        // 5. Hit flash border
-        if quad.hit_flash > 0.0 {
-            let red = rgb565(255, 45, 45);
-            let s = self.ui_scale();
-            self.draw_rect_thick(0, 0, self.w(), self.h(), 2 * s, red);
-        }
+        // 5. Directional, impact-scaled hit indicator
+        self.draw_directional_hit_indicator(quad);
 
         // 6. Next-gate screen-space beacon / off-screen edge pointer (Race mode)
         if cfg.game_mode == GameMode::Race && !track.gates.is_empty() {
@@ -5986,9 +6084,9 @@ impl Renderer {
             } else if quad.turtle_active && quad.turtle_mode {
                 self.draw_text(cx - 30 * s, cy - 22 * s, "CRASH FLIP", yellow, s, true);
                 let sub = if quad.inverted {
-                    "PUSH ROLL / PITCH"
+                    "BLIP ROLL/PITCH TO FLIP"
                 } else if quad.arm_aux_connected {
-                    "DISENGAGE CRASH FLIP + REARM"
+                    "DISARM + TURTLE OFF + REARM"
                 } else if quad.turtle_aux_connected {
                     "DISARM + RELEASE CRASH FLIP"
                 } else {
@@ -9811,6 +9909,114 @@ mod tests {
         assert_ne!(
             r_stopped.fb, r_spin.fb,
             "stationary 3-blade silhouette must differ from spinning prop blur disc"
+        );
+
+        // Stock 25 deg camera tilt must also show front props/ducts in both bottom corners (less than 0 deg)
+        cfg.camera_tilt_deg = 25;
+        let mut r_25_stopped = Renderer::with_size(320, 170);
+        r_25_stopped.fb.fill(backdrop);
+        quad.armed = false;
+        quad.motor_thr = 0.0;
+        r_25_stopped.draw_low_angle_props(&quad, &cfg);
+
+        let mut r_25_spin = Renderer::with_size(320, 170);
+        r_25_spin.fb.fill(backdrop);
+        quad.armed = true;
+        quad.motor_thr = 0.60;
+        r_25_spin.draw_low_angle_props(&quad, &cfg);
+
+        let mut left_25 = 0usize;
+        let mut right_25 = 0usize;
+        for y in 125..170 {
+            for x in 0..115 {
+                if r_25_spin.fb[y * 320 + x] != backdrop {
+                    left_25 += 1;
+                }
+            }
+            for x in 205..320 {
+                if r_25_spin.fb[y * 320 + x] != backdrop {
+                    right_25 += 1;
+                }
+            }
+        }
+        assert!(
+            left_25 > 40 && right_25 > 40,
+            "25 deg stock camera tilt must render front-left ({left_25}) and front-right ({right_25}) props in bottom corners"
+        );
+        assert!(
+            left_corner_px > left_25 && right_corner_px > right_25,
+            "0 deg tilt ({left_corner_px}/{right_corner_px}) must show more prop intrusion than 25 deg ({left_25}/{right_25})"
+        );
+        assert_ne!(
+            r_25_stopped.fb, r_25_spin.fb,
+            "25 deg stationary and spinning props must render distinctly"
+        );
+    }
+
+    #[test]
+    fn test_directional_hit_indicator_renders_only_hit_side_and_scales_with_impact() {
+        let track = &TRACKS[0];
+        let cfg = Config::default();
+        let backdrop = rgb565(60, 110, 140);
+
+        // 1. Left-only hit modifies left edge exclusively
+        let mut q_left = QuadState::spawn(track, &cfg);
+        q_left.hit_edge_left = 0.8;
+        let mut r_left = Renderer::with_size(320, 170);
+        r_left.fb.fill(backdrop);
+        r_left.draw_directional_hit_indicator(&q_left);
+
+        let count_rect = |fb: &[u16], x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
+            let mut n = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if fb[y * 320 + x] != backdrop {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert!(count_rect(&r_left.fb, 0, 40, 60, 110) > 100, "Left edge must glow red");
+        assert_eq!(count_rect(&r_left.fb, 280, 320, 60, 110), 0, "Right edge must stay untouched");
+        assert_eq!(count_rect(&r_left.fb, 120, 200, 0, 30), 0, "Top center must stay untouched");
+        assert_eq!(count_rect(&r_left.fb, 120, 200, 140, 170), 0, "Bottom center must stay untouched");
+
+        // 2. Bottom-only hit modifies bottom edge exclusively
+        let mut q_bot = QuadState::spawn(track, &cfg);
+        q_bot.hit_edge_bottom = 0.8;
+        let mut r_bot = Renderer::with_size(320, 170);
+        r_bot.fb.fill(backdrop);
+        r_bot.draw_directional_hit_indicator(&q_bot);
+
+        assert!(count_rect(&r_bot.fb, 120, 200, 140, 170) > 100, "Bottom edge must glow red");
+        assert_eq!(count_rect(&r_bot.fb, 120, 200, 0, 30), 0, "Top edge must stay untouched");
+        assert_eq!(count_rect(&r_bot.fb, 0, 40, 60, 110), 0, "Left edge center must stay untouched");
+        assert_eq!(count_rect(&r_bot.fb, 280, 320, 60, 110), 0, "Right edge center must stay untouched");
+
+        // 3. Stronger impact intensity paints more pixels / deeper red shift than weaker impact
+        let mut q_weak = QuadState::spawn(track, &cfg);
+        q_weak.hit_edge_left = 0.25;
+        let mut r_weak = Renderer::with_size(320, 170);
+        r_weak.fb.fill(backdrop);
+        r_weak.draw_directional_hit_indicator(&q_weak);
+
+        let mut q_strong = QuadState::spawn(track, &cfg);
+        q_strong.hit_edge_left = 0.95;
+        let mut r_strong = Renderer::with_size(320, 170);
+        r_strong.fb.fill(backdrop);
+        r_strong.draw_directional_hit_indicator(&q_strong);
+
+        let weak_px = count_rect(&r_weak.fb, 0, 50, 60, 110);
+        let strong_px = count_rect(&r_strong.fb, 0, 50, 60, 110);
+        let red_ch = |c: u16| (c >> 11) & 0x1F;
+        assert!(
+            strong_px > weak_px,
+            "Stronger hit ({strong_px} px) must span deeper than weaker hit ({weak_px} px)"
+        );
+        assert!(
+            red_ch(r_strong.fb[85 * 320]) > red_ch(r_weak.fb[85 * 320]),
+            "Stronger hit must produce deeper red intensity at edge"
         );
     }
 
