@@ -250,10 +250,51 @@ fn quad_from_u8(v: u8) -> QuadClass {
     }
 }
 
-/// Bounded peak linear gain for collision audio (`0.04..=0.17`, ~12 dB quieter than prior noise blast).
+/// Bounded peak linear gain for collision audio (`0.152..=0.38`, clearly audible on small speakers).
 #[inline]
 pub(crate) fn hit_sound_gain(intensity: f32) -> f32 {
-    0.04 + 0.13 * intensity.clamp(0.05, 1.0)
+    0.14 + 0.24 * intensity.clamp(0.05, 1.0)
+}
+
+/// Soft linear gain for gate/score chimes (~10 dB quieter than prior `0.18`).
+#[inline]
+pub(crate) const fn gate_sound_gain() -> f32 {
+    0.062
+}
+
+const SIN_LUT_LEN: usize = 2048;
+
+/// Precompute one full cycle of `sin(2π·x)` in a compact L1-resident table (zero per-sample trig).
+fn build_sin_lut() -> [f32; SIN_LUT_LEN] {
+    let mut lut = [0.0f32; SIN_LUT_LEN];
+    let step = std::f32::consts::TAU / SIN_LUT_LEN as f32;
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = (i as f32 * step).sin();
+    }
+    lut
+}
+
+/// Linearly interpolated sine lookup taking `cycles` in any range (typically `0.0..2.0`).
+#[inline(always)]
+fn fast_sin(lut: &[f32; SIN_LUT_LEN], cycles: f32) -> f32 {
+    let idx_f = cycles * SIN_LUT_LEN as f32;
+    let i0 = (idx_f.floor() as i32).rem_euclid(SIN_LUT_LEN as i32) as usize;
+    let i1 = (i0 + 1) & (SIN_LUT_LEN - 1);
+    let frac = idx_f - idx_f.floor();
+    lut[i0] + (lut[i1] - lut[i0]) * frac
+}
+
+/// Fast rational Pade soft-clip approximating `x.tanh()` without libm calls.
+#[inline(always)]
+fn fast_tanh(x: f32) -> f32 {
+    if x <= -3.0 {
+        -1.0
+    } else if x >= 3.0 {
+        1.0
+    } else {
+        let x2 = x * x;
+        x * (27.0 + x2) / (27.0 + 9.0 * x2)
+    }
 }
 
 /// Lock-free telemetry snapshot shared from physics/main loop to the audio synth thread.
@@ -379,8 +420,8 @@ fn spawn_aplay() -> Option<Child> {
             "-f", "S16_LE",
             "-c", "1",
             "-r", "22050",
-            "--buffer-time=25000",
-            "--period-time=8000",
+            "--buffer-time=80000",
+            "--period-time=16000",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -390,31 +431,35 @@ fn spawn_aplay() -> Option<Child> {
 }
 
 fn audio_thread(shared: Arc<AudioShared>) {
+    let sin_lut = build_sin_lut();
     let mut child: Option<Child> = None;
     let mut pcm = [0u8; CHUNK_SAMPLES * 2];
     let chunk_dur = Duration::from_secs_f64(CHUNK_SAMPLES as f64 / SAMPLE_RATE as f64);
     let mut next_chunk_at = Instant::now();
 
-    // 4 brushless motor oscillators (FL, FR, RL, RR) wrapped at 2*TAU so 0.5x sub-harmonics stay click-free
+    // 4 brushless motor oscillators (FL, FR, RL, RR) in cycles wrapped at 2.0 so 0.5x sub-harmonics stay click-free
     let mut phases = [0.0f32; 4];
     let detune = [1.000f32, 1.019, 0.984, 1.033];
     let mut wash_lfo = 0.0f32;
     let mut lp_noise = 0.0f32;
     let mut rng: u32 = 0x9E37_79B9;
 
-    // Event envelopes
+    // Event envelopes with independent phase accumulators to avoid inter-tone clicks
     let mut arm_timer = 0.0f32;
+    let mut arm_phase = 0.0f32;
     let mut gate_timer = 0.0f32;
+    let mut gate_phase = 0.0f32;
     let mut hit_timer = 0.0f32;
     let mut hit_dur = 0.10f32;
     let mut hit_intensity = 0.0f32;
     let mut hit_phase = 0.0f32;
     let mut hit_lp = 0.0f32;
     let mut batt_beep_accum = 0.0f32;
-    let mut beep_phase = 0.0f32;
+    let mut batt_phase = 0.0f32;
 
-    // Smoothed throttle for click-free RPM transitions
+    // Smoothed throttle and flying envelope for click-free RPM & arm/disarm transitions
     let mut smooth_thr = 0.0f32;
+    let mut motor_env = 0.0f32;
 
     while !shared.quit.load(Ordering::Relaxed) {
         let enabled = shared.enabled.load(Ordering::Relaxed);
@@ -432,18 +477,21 @@ fn audio_thread(shared: Arc<AudioShared>) {
 
         if child.is_none() {
             child = spawn_aplay();
-            next_chunk_at = Instant::now();
+            // Pre-fill ~35 ms (3 chunks) immediately so ALSA starts with underrun headroom
+            next_chunk_at = Instant::now()
+                .checked_sub(chunk_dur * 3)
+                .unwrap_or_else(Instant::now);
             if child.is_none() {
                 thread::sleep(Duration::from_millis(1000));
                 continue;
             }
         }
 
-        // Wall-clock pacing prevents filling the 64 KB Linux pipe buffer (~1.5s delay!)
+        // Wall-clock pacing prevents filling the 64 KB Linux pipe buffer while keeping ~35 ms cushion
         let now = Instant::now();
         if next_chunk_at > now {
             thread::sleep(next_chunk_at - now);
-        } else if now.duration_since(next_chunk_at) > Duration::from_millis(80) {
+        } else if now.duration_since(next_chunk_at) > Duration::from_millis(45) {
             next_chunk_at = now;
         }
         next_chunk_at += chunk_dur;
@@ -451,16 +499,18 @@ fn audio_thread(shared: Arc<AudioShared>) {
         // Check one-shot triggers
         if shared.event_arm.swap(false, Ordering::Relaxed) {
             arm_timer = 0.42;
+            arm_phase = 0.0;
         }
         if shared.event_gate.swap(false, Ordering::Relaxed) {
             gate_timer = 0.18;
+            gate_phase = 0.0;
         }
         let hit_bits = shared.event_hit_bits.swap(0, Ordering::Relaxed);
         if hit_bits != 0 {
             let inten = f32::from_bits(hit_bits).clamp(0.05, 1.0);
             if hit_timer <= 0.0 || inten >= hit_intensity {
                 hit_intensity = inten;
-                hit_dur = 0.085 + 0.045 * inten;
+                hit_dur = 0.095 + 0.050 * inten;
                 hit_timer = hit_dur;
                 hit_phase = 0.0;
             }
@@ -478,7 +528,28 @@ fn audio_thread(shared: Arc<AudioShared>) {
         let analog_fx = shared.analog_fx.load(Ordering::Relaxed);
 
         let dt = 1.0 / SAMPLE_RATE;
-        let two_tau = std::f32::consts::TAU * 2.0;
+        let norm = 1.0 / (1.0 + prof.sub_amp + prof.h2_amp + prof.h3_amp + prof.h4_amp);
+        let motor_norm = 0.25 * norm * 1.45;
+        let dm = prof.diff_mix;
+        let mixes = [
+            1.0 + dm * pitch_mix + dm * roll_mix,
+            1.0 + dm * pitch_mix - dm * roll_mix,
+            1.0 - dm * pitch_mix + dm * roll_mix,
+            1.0 - dm * pitch_mix - dm * roll_mix,
+        ];
+        let speed_wind = (speed / 30.0).clamp(0.0, 1.0) * prof.wind_gain + prop_wash * prof.wash_noise_gain;
+        let ctrl_spool = (prof.spool_alpha * 16.0).min(1.0);
+        let motor_env_target = if flying { 1.0 } else { 0.0 };
+        let use_grit = prof.grit > 0.05;
+        let use_sub = prof.sub_amp > 0.0;
+        let hit_gain = hit_sound_gain(hit_intensity);
+        let gate_gain = gate_sound_gain();
+
+        let mut drive = 1.0f32;
+        let mut inv_sqrt_drive = 1.0f32;
+        let mut motor_vol = prof.motor_gain_idle;
+        let mut wind_vol = 0.0f32;
+        let mut freq_steps = [0.0f32; 4];
 
         for i in 0..CHUNK_SAMPLES {
             // Fast xorshift32 white noise in -1..1
@@ -488,64 +559,62 @@ fn audio_thread(shared: Arc<AudioShared>) {
             let white = ((rng as i32) as f32) * (1.0 / 2147483648.0);
             lp_noise += (white - lp_noise) * prof.noise_lp;
 
-            let mut sample = 0.0f32;
-
-            if flying {
-                smooth_thr += (target_thr - smooth_thr) * prof.spool_alpha;
-                let base_freq = prof.idle_hz + smooth_thr.powf(prof.thr_exp) * prof.span_hz;
-
-                // Drone-specific prop wash flutter LFO
-                wash_lfo += dt * prof.wash_lfo_hz * std::f32::consts::TAU;
-                if wash_lfo > std::f32::consts::TAU {
-                    wash_lfo -= std::f32::consts::TAU;
+            // Update expensive nonlinear curves at 16-sample control rate (~1.38 kHz)
+            if (i & 15) == 0 {
+                if flying {
+                    smooth_thr += (target_thr - smooth_thr) * ctrl_spool;
+                } else {
+                    smooth_thr *= 0.923;
                 }
-                let wash_mod = 1.0 + wash_lfo.sin() * prop_wash * prof.wash_depth;
+                let base_freq = prof.idle_hz + smooth_thr.powf(prof.thr_exp) * prof.span_hz;
+                drive = 1.0 + prof.grit * (0.35 + 1.45 * smooth_thr);
+                inv_sqrt_drive = 1.0 / drive.sqrt();
+                motor_vol = prof.motor_gain_idle + smooth_thr * prof.motor_gain_full;
+                wind_vol = speed_wind;
 
-                // Betaflight-style 4-motor pitch/roll differential
-                let dm = prof.diff_mix;
-                let mixes = [
-                    1.0 + dm * pitch_mix + dm * roll_mix,
-                    1.0 + dm * pitch_mix - dm * roll_mix,
-                    1.0 - dm * pitch_mix + dm * roll_mix,
-                    1.0 - dm * pitch_mix - dm * roll_mix,
-                ];
-
-                let mut motor_sum = 0.0f32;
-                let drive = 1.0 + prof.grit * (0.35 + 1.45 * smooth_thr);
+                wash_lfo += dt * 16.0 * prof.wash_lfo_hz;
+                if wash_lfo >= 1.0 {
+                    wash_lfo -= 1.0;
+                }
+                let wash_mod = 1.0 + fast_sin(&sin_lut, wash_lfo) * prop_wash * prof.wash_depth;
                 for m in 0..4 {
                     let f = (base_freq * detune[m] * mixes[m] * wash_mod).clamp(90.0, prof.max_hz);
-                    phases[m] += dt * f * std::f32::consts::TAU;
-                    if phases[m] >= two_tau {
-                        phases[m] -= two_tau;
+                    freq_steps[m] = f * dt;
+                }
+            }
+
+            motor_env += (motor_env_target - motor_env) * 0.0030;
+            let mut sample = 0.0f32;
+
+            if motor_env > 0.001 {
+                let mut motor_sum = 0.0f32;
+                for m in 0..4 {
+                    let mut p = phases[m] + freq_steps[m];
+                    if p >= 2.0 {
+                        p -= 2.0;
                     }
-                    let p = phases[m];
-                    let mut tone = p.sin()
-                        + (p * 2.0).sin() * prof.h2_amp
-                        + (p * 3.0).sin() * prof.h3_amp
-                        + (p * 4.0).sin() * prof.h4_amp;
-                    if prof.sub_amp > 0.0 {
-                        tone += (p * 0.5).sin() * prof.sub_amp;
+                    phases[m] = p;
+                    let mut tone = fast_sin(&sin_lut, p)
+                        + fast_sin(&sin_lut, p * 2.0) * prof.h2_amp
+                        + fast_sin(&sin_lut, p * 3.0) * prof.h3_amp
+                        + fast_sin(&sin_lut, p * 4.0) * prof.h4_amp;
+                    if use_sub {
+                        tone += fast_sin(&sin_lut, p * 0.5) * prof.sub_amp;
                     }
-                    if prof.grit > 0.05 {
-                        tone = (tone * drive).tanh() / drive.sqrt();
+                    if use_grit {
+                        tone = fast_tanh(tone * drive) * inv_sqrt_drive;
                     }
                     motor_sum += tone;
                 }
-                let norm = 1.0 / (1.0 + prof.sub_amp + prof.h2_amp + prof.h3_amp + prof.h4_amp);
-                let motor_vol = prof.motor_gain_idle + smooth_thr * prof.motor_gain_full;
-                sample += (motor_sum * 0.25 * norm) * motor_vol * 1.45;
-
-                // Air rush / prop wash turbulence noise scaled to drone class
-                let wind_vol = (speed / 30.0).clamp(0.0, 1.0) * prof.wind_gain
-                    + prop_wash * prof.wash_noise_gain;
-                sample += lp_noise * wind_vol;
+                let prop_sample = motor_sum * motor_norm * motor_vol + lp_noise * wind_vol;
+                sample += prop_sample * motor_env;
 
                 // Subtle 5.8GHz analog VTX audio hiss floor
                 if analog_fx {
-                    sample += white * 0.011;
+                    sample += white * 0.009 * motor_env;
                 }
 
-                // Low battery Betaflight double-beep
+                // Low battery Betaflight double-beep (softened)
                 if low_batt {
                     batt_beep_accum += dt;
                     if batt_beep_accum > 2.6 {
@@ -554,69 +623,75 @@ fn audio_thread(shared: Arc<AudioShared>) {
                     let beep_on = (batt_beep_accum < 0.07)
                         || (batt_beep_accum > 0.13 && batt_beep_accum < 0.20);
                     if beep_on {
-                        beep_phase += dt * 2350.0 * std::f32::consts::TAU;
-                        if beep_phase > std::f32::consts::TAU {
-                            beep_phase -= std::f32::consts::TAU;
+                        batt_phase += dt * 2100.0;
+                        if batt_phase >= 1.0 {
+                            batt_phase -= 1.0;
                         }
-                        sample += beep_phase.sin() * 0.14;
+                        sample += fast_sin(&sin_lut, batt_phase) * 0.08;
                     }
                 } else {
                     batt_beep_accum = 0.5;
                 }
-            } else {
-                smooth_thr *= 0.995;
             }
 
-            // Bluejay / BLHeli / AM32 arming chirp tuned to the drone's motor/ESC pitch
+            // Bluejay / BLHeli / AM32 arming chirp (softened with smooth per-note envelope)
             if arm_timer > 0.0 {
                 arm_timer = (arm_timer - dt).max(0.0);
-                let freq = if arm_timer > 0.28 {
-                    prof.arm_freqs[0]
+                let (freq, local_u) = if arm_timer > 0.28 {
+                    (prof.arm_freqs[0], (0.42 - arm_timer) / 0.14)
                 } else if arm_timer > 0.14 {
-                    prof.arm_freqs[1]
+                    (prof.arm_freqs[1], (0.28 - arm_timer) / 0.14)
                 } else {
-                    prof.arm_freqs[2]
+                    (prof.arm_freqs[2], (0.14 - arm_timer) / 0.14)
                 };
-                beep_phase += dt * freq * std::f32::consts::TAU;
-                if beep_phase > std::f32::consts::TAU {
-                    beep_phase -= std::f32::consts::TAU;
+                let lu = local_u.clamp(0.0, 1.0);
+                let note_env = (lu * 9.0).min(1.0) * (1.0 - lu).max(0.0).sqrt();
+                arm_phase += dt * freq;
+                if arm_phase >= 1.0 {
+                    arm_phase -= 1.0;
                 }
-                sample += beep_phase.sin() * 0.16;
+                sample += fast_sin(&sin_lut, arm_phase) * 0.10 * note_env;
             }
 
-            // Gate / loop score chime (bright dual-tone)
+            // Gate / loop score chime (warm quiet dual-tone with smooth per-note envelope)
             if gate_timer > 0.0 {
                 gate_timer = (gate_timer - dt).max(0.0);
-                let freq = if gate_timer > 0.09 { 1320.0 } else { 1760.0 };
-                beep_phase += dt * freq * std::f32::consts::TAU;
-                if beep_phase > std::f32::consts::TAU {
-                    beep_phase -= std::f32::consts::TAU;
+                let (freq, local_u) = if gate_timer > 0.09 {
+                    (880.0, (0.18 - gate_timer) / 0.09)
+                } else {
+                    (1175.0, (0.09 - gate_timer) / 0.09)
+                };
+                let lu = local_u.clamp(0.0, 1.0);
+                let note_env = (lu * 8.0).min(1.0) * (1.0 - lu).max(0.0).sqrt();
+                gate_phase += dt * freq;
+                if gate_phase >= 1.0 {
+                    gate_phase -= 1.0;
                 }
-                sample += beep_phase.sin() * 0.18;
+                sample += fast_sin(&sin_lut, gate_phase) * gate_gain * note_env;
             }
 
-            // Wall/ground impact damped low-frequency thock (quiet, velocity-scaled)
+            // Wall/ground impact speaker-audible polycarbonate frame thump + duct slap transient
             if hit_timer > 0.0 {
                 hit_timer = (hit_timer - dt).max(0.0);
                 let u = (hit_timer / hit_dur.max(0.01)).clamp(0.0, 1.0);
                 let env = u * u;
-                let thock_hz = 48.0 + (75.0 + 45.0 * hit_intensity) * env;
-                hit_phase += dt * thock_hz * std::f32::consts::TAU;
-                if hit_phase > std::f32::consts::TAU {
-                    hit_phase -= std::f32::consts::TAU;
+                let thock_hz = 115.0 + (155.0 + 85.0 * hit_intensity) * env;
+                hit_phase += dt * thock_hz;
+                if hit_phase >= 1.0 {
+                    hit_phase -= 1.0;
                 }
-                hit_lp += (white - hit_lp) * 0.11;
-                let gain = hit_sound_gain(hit_intensity);
+                hit_lp += (white - hit_lp) * 0.28;
                 let crackle = if analog_fx && hit_intensity > 0.55 {
-                    white * 0.018 * (hit_intensity - 0.55)
+                    white * 0.025 * (hit_intensity - 0.55)
                 } else {
                     0.0
                 };
-                sample += (hit_phase.sin() * 0.55 + hit_lp * 0.75) * gain * env + crackle * env;
+                sample += (fast_sin(&sin_lut, hit_phase) * 0.62 + hit_lp * 0.65) * hit_gain * env
+                    + crackle * env;
             }
 
-            // Soft clip and convert to S16_LE
-            let clipped = (sample * 1.4).tanh().clamp(-0.98, 0.98);
+            // Gentle master soft clip and convert to S16_LE
+            let clipped = fast_tanh(sample * 1.05).clamp(-0.98, 0.98);
             let s16 = (clipped * 30000.0) as i16;
             let bytes = s16.to_le_bytes();
             pcm[i * 2] = bytes[0];
@@ -708,10 +783,27 @@ mod tests {
         engine.trigger_hit(2.5);
         assert!((f32::from_bits(shared.event_hit_bits.swap(0, Ordering::Relaxed)) - 1.0).abs() < 1e-5);
 
-        // Gain is strictly monotonic and softly bounded <= 0.20
+        // Hit gain is strictly monotonic and audible on small speakers (0.14..=0.40)
         let g_lo = hit_sound_gain(0.05);
         let g_mid = hit_sound_gain(0.5);
         let g_hi = hit_sound_gain(1.0);
-        assert!(g_lo > 0.0 && g_lo < g_mid && g_mid < g_hi && g_hi <= 0.20);
+        assert!(g_lo >= 0.14 && g_lo < g_mid && g_mid < g_hi && g_hi <= 0.40);
+
+        // Gate chime must stay soft and noticeably quieter than a mid-strength hit
+        let g_gate = gate_sound_gain();
+        assert!(g_gate > 0.0 && g_gate <= 0.08 && g_gate < g_mid);
+
+        // Fast sine LUT and Pade tanh accuracy checks
+        let lut = build_sin_lut();
+        for k in 0..=400 {
+            let cyc = k as f32 / 200.0; // 0.0..=2.0 cycles
+            let err = (fast_sin(&lut, cyc) - (cyc * std::f32::consts::TAU).sin()).abs();
+            assert!(err < 2e-3, "fast_sin error {err} too large at cycle {cyc}");
+        }
+        for k in -60..=60 {
+            let x = k as f32 / 20.0; // -3.0..=3.0
+            let err = (fast_tanh(x) - x.tanh()).abs();
+            assert!(err < 0.025, "fast_tanh error {err} too large at x={x}");
+        }
     }
 }

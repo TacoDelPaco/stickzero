@@ -174,12 +174,12 @@ impl QuadClass {
                 full_amp: 15.5,
             },
             // BetaFPV Meteor75 Pro II 75mm (~31g dry + 13.5g Stock 550mAh = 45g, 44g w/ Lava480, 45g w/ Lava580, 48g w/ Lava680)
-            // 1102 22000KV + 45mm props: ~205g static thrust (~4.5:1 TWR on 580mAh, ~4.3:1 on 680mAh)
+            // 1102 22000KV + 45mm props: ~184g effective static thrust (~4.09:1 on 580mAh, ~3.83:1 on heavy 680mAh)
             Self::Meteor75ProII => QuadParams {
-                thrust_g: 205,
-                air_drag: 44,     // 0.44
-                rotor_grip: 56,   // 0.56 heavier 45mm Pro frame carries wider cornering arc
-                motor_lag_ms: 14, // 14 ms
+                thrust_g: 184,
+                air_drag: 42,     // 0.42 realistic 45mm ducted bluff drag
+                rotor_grip: 54,   // 0.54 heavier 45mm Pro frame carries wider cornering arc
+                motor_lag_ms: 15, // 15 ms chunkier 1102/45mm spool
                 thr_mid: 32,      // 0.32
                 idle_accel: 0.22,
                 dry_mass_g: 31.0,
@@ -2571,25 +2571,27 @@ impl Config {
                 "imu_briefing_seen" => cfg.imu_briefing_seen = v == "1",
                 "bt_wifi_autopause" => cfg.bt_wifi_autopause = v == "1",
                 "auto_dvr" => cfg.auto_dvr = v == "1",
-                "best0" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[0] = ms; },
-                "best1" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[1] = ms; },
-                "best2" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[2] = ms; },
-                "best3" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[3] = ms; },
-                "best4" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[4] = ms; },
-                "best5" => if let Ok(ms) = v.parse() { cfg.best_laps_ms[5] = ms; },
-                "best_fs0" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[0] = s; },
-                "best_fs1" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[1] = s; },
-                "best_fs2" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[2] = s; },
-                "best_fs3" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[3] = s; },
-                "best_fs4" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[4] = s; },
-                "best_fs5" => if let Ok(s) = v.parse() { cfg.best_freestyle_scores[5] = s; },
-                "best_race0" => if let Ok(s) = v.parse() { cfg.best_race_scores[0] = s; },
-                "best_race1" => if let Ok(s) = v.parse() { cfg.best_race_scores[1] = s; },
-                "best_race2" => if let Ok(s) = v.parse() { cfg.best_race_scores[2] = s; },
-                "best_race3" => if let Ok(s) = v.parse() { cfg.best_race_scores[3] = s; },
-                "best_race4" => if let Ok(s) = v.parse() { cfg.best_race_scores[4] = s; },
-                "best_race5" => if let Ok(s) = v.parse() { cfg.best_race_scores[5] = s; },
-                _ => {}
+                key => {
+                    if let Some(rest) = key.strip_prefix("best_fs") {
+                        if let (Ok(i), Ok(s)) = (rest.parse::<usize>(), v.parse::<u32>()) {
+                            if i < NUM_TRACKS {
+                                cfg.best_freestyle_scores[i] = s;
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("best_race") {
+                        if let (Ok(i), Ok(s)) = (rest.parse::<usize>(), v.parse::<u32>()) {
+                            if i < NUM_TRACKS {
+                                cfg.best_race_scores[i] = s;
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("best") {
+                        if let (Ok(i), Ok(ms)) = (rest.parse::<usize>(), v.parse::<u32>()) {
+                            if i < NUM_TRACKS {
+                                cfg.best_laps_ms[i] = ms;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2743,8 +2745,8 @@ impl Config {
             ThrottleMode::GamepadCenter => "pad",
         };
         let fmt_opt = |o: Option<u16>| o.map(|x| x.to_string()).unwrap_or_else(|| "auto".to_string());
-        format!(
-            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nvtx_power={vtx}\nvtx_antenna={vtx_ant}\nvtx_channel={vtx_ch}\nvtx_channel_sim={}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ncamera_profile={cam_prof}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\noled_care={oled_care}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_temp={}\nosd_vtx_channel={}\nosd_craft_speed={}\nosd_warnings={}\nosd_bot_names={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\naux_respawn={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_output_mode={hdmi_out}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\nbest0={}\nbest1={}\nbest2={}\nbest3={}\nbest4={}\nbest5={}\nbest_fs0={}\nbest_fs1={}\nbest_fs2={}\nbest_fs3={}\nbest_fs4={}\nbest_fs5={}\nbest_race0={}\nbest_race1={}\nbest_race2={}\nbest_race3={}\nbest_race4={}\nbest_race5={}\n",
+        let mut out = format!(
+            "tuning_ver=2\nquad={quad}\nbattery_pack={batt}\nprop_wash={pw}\nvtx_power={vtx}\nvtx_antenna={vtx_ant}\nvtx_channel={vtx_ch}\nvtx_channel_sim={}\nweight_g={}\nthrust_g={}\nair_drag={}\nrotor_grip={}\nmotor_lag_ms={}\nthr_mid={}\nthr_expo={}\nflight_mode={fm}\nrates={rates}\nrate_center={}\nrate_max={}\nrate_expo={}\nroll_center={}\nroll_max={}\nroll_expo={}\npitch_center={}\npitch_max={}\npitch_expo={}\nyaw_center={}\nyaw_max={}\nyaw_expo={}\ncamera_tilt={}\ncamera_profile={cam_prof}\ntheme={theme}\nrender_style={render_style}\nui_theme={ui}\noled_care={oled_care}\ndetail_high={}\nsky_detail={}\nanalog_filter={}\nsound_on={}\nosd_enabled={}\nosd_crosshair={}\nosd_mode_score={}\nosd_timer={}\nosd_throttle={}\nosd_battery={}\nosd_temp={}\nosd_vtx_channel={}\nosd_craft_speed={}\nosd_warnings={}\nosd_bot_names={}\ndebug_osd={}\nfov_deg={}\ngame_mode={gm}\nrace_laps={}\nbots={bots}\ntrack={}\nstick_mode={sm}\nthrottle_mode={tm}\ninvert_pitch={}\ninvert_throttle={}\ninvert_yaw={}\ninvert_roll={}\naxis_thr={}\naxis_yaw={}\naxis_pit={}\naxis_rol={}\naux_arm={}\naux_mode={}\naux_turtle={}\naux_respawn={}\nstick_overlay={so}\ndisplay_output={disp}\nhdmi_output_mode={hdmi_out}\nhdmi_resolution={hdmi_res}\nhdmi_lcd_backlight={hdmi_bl}\nbt_briefing_seen={}\nimu_briefing_seen={}\nbt_wifi_autopause={}\nauto_dvr={}\n",
             self.vtx_channel_sim as u8,
             self.weight_g,
             self.thrust_g,
@@ -2801,25 +2803,18 @@ impl Config {
             self.imu_briefing_seen as u8,
             self.bt_wifi_autopause as u8,
             self.auto_dvr as u8,
-            self.best_laps_ms[0],
-            self.best_laps_ms[1],
-            self.best_laps_ms[2],
-            self.best_laps_ms[3],
-            self.best_laps_ms[4],
-            self.best_laps_ms[5],
-            self.best_freestyle_scores[0],
-            self.best_freestyle_scores[1],
-            self.best_freestyle_scores[2],
-            self.best_freestyle_scores[3],
-            self.best_freestyle_scores[4],
-            self.best_freestyle_scores[5],
-            self.best_race_scores[0],
-            self.best_race_scores[1],
-            self.best_race_scores[2],
-            self.best_race_scores[3],
-            self.best_race_scores[4],
-            self.best_race_scores[5],
-        )
+        );
+        use std::fmt::Write as _;
+        for (i, &ms) in self.best_laps_ms.iter().enumerate() {
+            let _ = writeln!(out, "best{i}={ms}");
+        }
+        for (i, &score) in self.best_freestyle_scores.iter().enumerate() {
+            let _ = writeln!(out, "best_fs{i}={score}");
+        }
+        for (i, &score) in self.best_race_scores.iter().enumerate() {
+            let _ = writeln!(out, "best_race{i}={score}");
+        }
+        out
     }
 
     pub fn save_to_path(&self, path: &std::path::Path) {

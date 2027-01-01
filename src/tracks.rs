@@ -219,6 +219,7 @@ impl Track {
             "Whoop PVC" => 0.90,
             "Bando" => 0.82,
             "Playground" => 0.68,
+            "Trippy Spin" => 0.35,
             "Figure 8" => 0.30,
             "Dive Tower" => 0.22,
             "Meadow Loop" => 0.15,
@@ -339,11 +340,13 @@ static FIG8_GATES: [Gate; 8] = [
     Gate::box_gate(-12.0, 0.0, -6.0, 15.0, 4.6, 3.5),
 ];
 
-static FIG8_STRUCTURES: [Structure; 40] = [
-    // Center crossover bridge (two steel pillars + overhead bridge deck at y=9.5..11.2)
+static FIG8_STRUCTURES: [Structure; 42] = [
+    // Center crossover bridge (two steel pillars + overhead bridge deck at y=9.5..11.2 + guardrails)
     Structure::aabb(10.0, 0.0, 26.0, 12.5, 9.5, 29.0, StructureColor::Steel),
     Structure::aabb(-14.5, 0.0, 26.0, -12.0, 9.5, 29.0, StructureColor::Steel),
     Structure::aabb(-15.0, 9.5, 25.5, 13.0, 11.2, 29.5, StructureColor::Concrete),
+    Structure::aabb(-15.0, 11.2, 25.5, 13.0, 12.1, 25.9, StructureColor::Steel),
+    Structure::aabb(-15.0, 11.2, 29.1, 13.0, 12.1, 29.5, StructureColor::Steel),
 
     // Split-rail wooden fences lining the start & crossover chutes
     Structure::aabb(-8.0, 0.0, 6.0, -7.5, 1.35, 20.0, StructureColor::DarkWood),
@@ -577,7 +580,7 @@ static WHOOP_PVC_GATES: [Gate; 10] = [
     Gate::box_gate(-8.0, 0.0, -2.0, 28.0, 3.6, 2.8),
 ];
 
-static WHOOP_PVC_STRUCTURES: [Structure; 82] = [
+static WHOOP_PVC_STRUCTURES: [Structure; 86] = [
     // Start/Finish PVC Arch Gantry (z = 7.0, wide opening x = -5.40..+5.40, y = 0..4.80)
     Structure::aabb(-5.50, 0.0, 6.95, -5.40, 4.80, 7.05, StructureColor::PvcWhite),
     Structure::aabb(5.40, 0.0, 6.95, 5.50, 4.80, 7.05, StructureColor::PvcWhite),
@@ -619,6 +622,8 @@ static WHOOP_PVC_STRUCTURES: [Structure; 82] = [
     Structure::aabb(17.955, 0.0, 29.955, 18.045, 4.40, 30.045, StructureColor::PvcWhite),
     Structure::aabb(17.93, 4.40, 29.93, 18.07, 6.00, 30.07, StructureColor::PlasticYellow),
     Structure::aabb(12.00, 0.0, 45.64, 12.09, 0.85, 45.73, StructureColor::PvcWhite),
+    Structure::aabb(19.30, 0.0, 45.64, 19.39, 0.85, 45.73, StructureColor::PvcWhite),
+    Structure::aabb(26.60, 0.0, 45.64, 26.69, 0.85, 45.73, StructureColor::PvcWhite),
     Structure::aabb(33.91, 0.0, 45.64, 34.00, 0.85, 45.73, StructureColor::PvcWhite),
     Structure::aabb(12.00, 0.85, 45.64, 34.00, 0.94, 45.73, StructureColor::PvcWhite),
     Structure::aabb(14.00, 0.94, 45.62, 32.00, 1.10, 45.75, StructureColor::PlasticBlue),
@@ -655,6 +660,8 @@ static WHOOP_PVC_STRUCTURES: [Structure; 82] = [
     Structure::aabb(5.95, 4.40, -31.80, 6.05, 4.50, -24.20, StructureColor::PvcWhite),
     Structure::aabb(5.96, 4.50, -31.20, 6.04, 4.82, -24.80, StructureColor::PlasticBlue),
     Structure::aabb(-20.00, 0.0, -37.06, -19.91, 0.85, -36.97, StructureColor::PvcWhite),
+    Structure::aabb(-9.50, 0.0, -37.06, -9.41, 0.85, -36.97, StructureColor::PvcWhite),
+    Structure::aabb(1.50, 0.0, -37.06, 1.59, 0.85, -36.97, StructureColor::PvcWhite),
     Structure::aabb(11.91, 0.0, -37.06, 12.00, 0.85, -36.97, StructureColor::PvcWhite),
     Structure::aabb(-20.00, 0.85, -37.06, 12.00, 0.94, -36.97, StructureColor::PvcWhite),
     Structure::aabb(-18.00, 0.94, -37.08, 10.00, 1.10, -36.95, StructureColor::RedWhite),
@@ -697,7 +704,7 @@ static PLAYGROUND_GATES: [Gate; 8] = [
     Gate::box_gate(-14.0, 0.0, -2.0, 38.0, 4.8, 3.6),
 ];
 
-static PLAYGROUND_STRUCTURES: [Structure; 126] = [
+static PLAYGROUND_STRUCTURES: [Structure; 136] = [
     // Centerpiece Timber Play Fort — West Tower (open ground bay y=0..3.2 + upper window y=3.65..6.4)
     Structure::aabb(-10.0, 0.0, 26.0, -9.5, 3.2, 26.5, StructureColor::DarkWood),
     Structure::aabb(-4.5, 0.0, 26.0, -4.0, 3.2, 26.5, StructureColor::DarkWood),
@@ -724,35 +731,47 @@ static PLAYGROUND_STRUCTURES: [Structure; 126] = [
     Structure::aabb(3.5, 7.6, 25.5, 10.5, 8.5, 32.5, StructureColor::PlasticBlue),
     Structure::aabb(4.8, 8.5, 26.8, 9.2, 9.5, 31.2, StructureColor::PlasticBlue),
 
-    // Skybridge connecting West & East Towers (huge 7.6m x 3.5m fly-under & powerloop gap!)
-    Structure::aabb(-3.8, 3.5, 27.6, 3.8, 4.0, 30.4, StructureColor::Wood),
-    Structure::aabb(-3.8, 4.0, 27.6, 3.8, 4.65, 27.9, StructureColor::PlasticYellow),
-    Structure::aabb(-3.8, 4.0, 30.1, 3.8, 4.65, 30.4, StructureColor::PlasticYellow),
+    // Skybridge connecting West & East Towers (deck overlaps both tower deck faces cleanly)
+    Structure::aabb(-3.8, 3.45, 27.6, 3.8, 4.15, 30.4, StructureColor::Wood),
+    Structure::aabb(-3.8, 4.15, 27.6, 3.8, 4.80, 27.9, StructureColor::PlasticYellow),
+    Structure::aabb(-3.8, 4.15, 30.1, 3.8, 4.80, 30.4, StructureColor::PlasticYellow),
 
-    // Stepped Blue Playground Slide off West Tower (gap right underneath!)
-    Structure::aabb(-12.4, 2.5, 28.1, -10.2, 3.2, 29.9, StructureColor::PlasticBlue),
-    Structure::aabb(-14.6, 1.5, 28.1, -12.4, 2.5, 29.9, StructureColor::PlasticBlue),
-    Structure::aabb(-16.8, 0.35, 28.1, -14.6, 1.5, 29.9, StructureColor::PlasticBlue),
-    Structure::aabb(-13.7, 0.0, 28.8, -13.3, 1.5, 29.2, StructureColor::Steel),
+    // Stepped Blue Playground Slide off West Tower (4 face-joined steps anchored to ground + post)
+    Structure::aabb(-12.4, 2.65, 28.1, -10.2, 3.50, 29.9, StructureColor::PlasticBlue),
+    Structure::aabb(-14.6, 1.75, 28.1, -12.4, 3.00, 29.9, StructureColor::PlasticBlue),
+    Structure::aabb(-16.8, 0.85, 28.1, -14.6, 2.10, 29.9, StructureColor::PlasticBlue),
+    Structure::aabb(-18.6, 0.0, 28.1, -16.8, 1.20, 29.9, StructureColor::PlasticBlue),
+    Structure::aabb(-13.7, 0.0, 28.8, -13.3, 1.75, 29.2, StructureColor::Steel),
 
-    // Stepped Yellow Wave Slide off East Tower (another clean under-slide gap!)
-    Structure::aabb(10.2, 3.1, 28.1, 12.6, 4.0, 29.9, StructureColor::PlasticYellow),
-    Structure::aabb(12.6, 1.8, 28.1, 15.0, 3.1, 29.9, StructureColor::PlasticYellow),
-    Structure::aabb(15.0, 0.35, 28.1, 17.4, 1.8, 29.9, StructureColor::PlasticYellow),
-    Structure::aabb(13.6, 0.0, 28.8, 14.0, 1.8, 29.2, StructureColor::Steel),
+    // Stepped Yellow Wave Slide off East Tower (4 face-joined steps anchored to ground + post)
+    Structure::aabb(10.2, 3.20, 28.1, 12.6, 4.35, 29.9, StructureColor::PlasticYellow),
+    Structure::aabb(12.6, 2.10, 28.1, 15.0, 3.60, 29.9, StructureColor::PlasticYellow),
+    Structure::aabb(15.0, 1.00, 28.1, 17.4, 2.50, 29.9, StructureColor::PlasticYellow),
+    Structure::aabb(17.4, 0.0, 28.1, 19.2, 1.40, 29.9, StructureColor::PlasticYellow),
+    Structure::aabb(13.6, 0.0, 28.8, 14.0, 2.10, 29.2, StructureColor::Steel),
 
-    // Giant Swing Set (2 outer swings + center hollow 1.56m x 1.56m fly-through Tire Swing!)
+    // West Tower Back Access Steps (4 face-joined timber stairs anchored to ground + support legs)
+    Structure::aabb(-8.2, 0.0, 34.6, -5.8, 0.90, 35.4, StructureColor::Wood),
+    Structure::aabb(-8.2, 0.60, 33.8, -5.8, 1.75, 34.6, StructureColor::Wood),
+    Structure::aabb(-8.2, 1.45, 33.0, -5.8, 2.60, 33.8, StructureColor::Wood),
+    Structure::aabb(-8.2, 2.30, 32.2, -5.8, 3.45, 33.0, StructureColor::Wood),
+    Structure::aabb(-8.2, 0.0, 32.4, -7.85, 2.30, 32.8, StructureColor::DarkWood),
+    Structure::aabb(-6.15, 0.0, 32.4, -5.8, 2.30, 32.8, StructureColor::DarkWood),
+
+    // Giant Swing Set (2 outer swings with twin chains + center hollow 1.56m x 1.56m fly-through Tire Swing!)
     Structure::aabb(-34.0, 0.0, 15.75, -33.5, 6.2, 16.25, StructureColor::RedWhite),
     Structure::aabb(-18.5, 0.0, 15.75, -18.0, 6.2, 16.25, StructureColor::RedWhite),
     Structure::aabb(-34.2, 6.2, 15.7, -17.8, 6.65, 16.3, StructureColor::Steel),
-    Structure::aabb(-29.85, 1.85, 15.9, -29.65, 6.2, 16.1, StructureColor::Steel),
+    Structure::aabb(-30.52, 1.85, 15.92, -30.36, 6.2, 16.08, StructureColor::Steel),
+    Structure::aabb(-29.14, 1.85, 15.92, -28.98, 6.2, 16.08, StructureColor::Steel),
     Structure::aabb(-30.6, 1.5, 15.5, -28.9, 1.85, 16.5, StructureColor::PlasticYellow),
     Structure::aabb(-26.08, 3.40, 15.92, -25.92, 6.20, 16.08, StructureColor::Steel),
     Structure::aabb(-27.00, 3.18, 15.82, -25.00, 3.40, 16.18, StructureColor::PlasticBlue),
     Structure::aabb(-27.00, 1.40, 15.82, -25.00, 1.62, 16.18, StructureColor::PlasticBlue),
     Structure::aabb(-27.00, 1.62, 15.82, -26.78, 3.18, 16.18, StructureColor::PlasticBlue),
     Structure::aabb(-25.22, 1.62, 15.82, -25.00, 3.18, 16.18, StructureColor::PlasticBlue),
-    Structure::aabb(-22.3, 1.85, 15.9, -22.1, 6.2, 16.1, StructureColor::Steel),
+    Structure::aabb(-22.92, 1.85, 15.92, -22.76, 6.2, 16.08, StructureColor::Steel),
+    Structure::aabb(-21.64, 1.85, 15.92, -21.48, 6.2, 16.08, StructureColor::Steel),
     Structure::aabb(-23.0, 1.5, 15.5, -21.4, 1.85, 16.5, StructureColor::PlasticYellow),
 
     // Overhead Monkey Bars / Jungle Tunnel (fly through tunnel or weave between rungs!)
@@ -861,7 +880,112 @@ static PLAYGROUND_STRUCTURES: [Structure; 126] = [
     Structure::aabb(-18.0, 0.0, -36.4, 14.0, 1.35, -36.0, StructureColor::DarkWood),
 ];
 
-pub const NUM_TRACKS: usize = 6;
+// ---------------------------------------------------------------------------
+// Track 6: Trippy Spin (4-tier practice map: Beginner, Intermediate, Advanced, Pro)
+// ---------------------------------------------------------------------------
+static TRIPPY_GATES: [Gate; 8] = [
+    Gate::box_gate(0.0, 0.0, 10.0, 0.0, 5.0, 3.8),
+    Gate::box_gate(0.0, 3.5, 42.0, 0.0, 5.0, 3.8),
+    Gate::dive_gate(0.0, 13.0, 60.0, 0.0, 6.0),
+    Gate::box_gate(22.0, 1.5, 36.0, 135.0, 5.0, 3.8),
+    Gate::box_gate(34.0, 0.0, 2.0, 180.0, 5.0, 3.8),
+    Gate::box_gate(14.0, 0.0, -24.0, 255.0, 5.0, 3.8),
+    Gate::box_gate(-18.0, 0.0, -16.0, 300.0, 5.0, 3.8),
+    Gate::box_gate(-16.0, 2.0, 16.0, 50.0, 5.0, 3.8),
+];
+
+static TRIPPY_STRUCTURES: [Structure; 73] = [
+    // Start pad wooden fences
+    Structure::aabb(-8.5, 0.0, -5.0, -8.0, 1.35, 6.0, StructureColor::DarkWood),
+    Structure::aabb(8.0, 0.0, -5.0, 8.5, 1.35, 6.0, StructureColor::DarkWood),
+
+    // Section 1 — Beginner (center-north (0, 24)): wide 1.90m solo tower + 8 ground orbit ring markers (r = 8.0m)
+    Structure::aabb(-1.35, 0.0, 22.65, 1.35, 0.60, 25.35, StructureColor::Concrete),
+    Structure::aabb(-0.95, 0.60, 23.05, 0.95, 6.00, 24.95, StructureColor::RedWhite),
+    Structure::aabb(-0.95, 6.00, 23.05, 0.95, 12.00, 24.95, StructureColor::Steel),
+    Structure::aabb(-0.95, 12.00, 23.05, 0.95, 15.20, 24.95, StructureColor::RedWhite),
+    Structure::aabb(-1.25, 15.20, 22.75, 1.25, 16.00, 25.25, StructureColor::PlasticYellow),
+    Structure::aabb(-0.45, 0.0, 15.55, 0.45, 0.55, 16.45, StructureColor::PlasticYellow),
+    Structure::aabb(-0.45, 0.0, 31.55, 0.45, 0.55, 32.45, StructureColor::PlasticYellow),
+    Structure::aabb(7.55, 0.0, 23.55, 8.45, 0.55, 24.45, StructureColor::PlasticYellow),
+    Structure::aabb(-8.45, 0.0, 23.55, -7.55, 0.55, 24.45, StructureColor::PlasticYellow),
+    Structure::aabb(5.25, 0.0, 17.95, 6.05, 0.45, 18.75, StructureColor::PlasticBlue),
+    Structure::aabb(-6.05, 0.0, 17.95, -5.25, 0.45, 18.75, StructureColor::PlasticBlue),
+    Structure::aabb(5.25, 0.0, 29.25, 6.05, 0.45, 30.05, StructureColor::PlasticBlue),
+    Structure::aabb(-6.05, 0.0, 29.25, -5.25, 0.45, 30.05, StructureColor::PlasticBlue),
+
+    // Section 2 — Intermediate (east): 1.10m pole at (34, 18) + 4 reference masts (r = 9.0m)
+    Structure::aabb(33.15, 0.0, 17.15, 34.85, 0.55, 18.85, StructureColor::Concrete),
+    Structure::aabb(33.45, 0.55, 17.45, 34.55, 7.50, 18.55, StructureColor::PlasticBlue),
+    Structure::aabb(33.45, 7.50, 17.45, 34.55, 14.50, 18.55, StructureColor::PvcWhite),
+    Structure::aabb(33.25, 14.50, 17.25, 34.75, 15.20, 18.75, StructureColor::PlasticYellow),
+    Structure::aabb(42.75, 0.0, 17.75, 43.25, 9.50, 18.25, StructureColor::Steel),
+    Structure::aabb(24.75, 0.0, 17.75, 25.25, 9.50, 18.25, StructureColor::Steel),
+    Structure::aabb(33.75, 0.0, 26.75, 34.25, 9.50, 27.25, StructureColor::Steel),
+    Structure::aabb(33.75, 0.0, 8.75, 34.25, 9.50, 9.25, StructureColor::Steel),
+
+    // Section 2 — Intermediate twin (34, -14): 0.96m pole + 4 ground bollards (r = 6.0m) for Figure-8 transitions
+    Structure::aabb(33.25, 0.0, -14.75, 34.75, 0.50, -13.25, StructureColor::Concrete),
+    Structure::aabb(33.52, 0.50, -14.48, 34.48, 7.20, -13.52, StructureColor::PlasticYellow),
+    Structure::aabb(33.52, 7.20, -14.48, 34.48, 13.80, -13.52, StructureColor::RedWhite),
+    Structure::aabb(33.30, 13.80, -14.70, 34.70, 14.50, -13.30, StructureColor::PlasticBlue),
+    Structure::aabb(39.70, 0.0, -14.30, 40.30, 0.70, -13.70, StructureColor::PlasticBlue),
+    Structure::aabb(27.70, 0.0, -14.30, 28.30, 0.70, -13.70, StructureColor::PlasticBlue),
+    Structure::aabb(33.70, 0.0, -8.30, 34.30, 0.70, -7.70, StructureColor::PlasticBlue),
+    Structure::aabb(33.70, 0.0, -20.30, 34.30, 0.70, -19.70, StructureColor::PlasticBlue),
+
+    // Section 3 — Advanced (west (-32, 18)): slim 0.64m pole inside open-sided 13m x 13m steel/blue cage
+    Structure::aabb(-32.55, 0.0, 17.45, -31.45, 0.45, 18.55, StructureColor::Concrete),
+    Structure::aabb(-32.32, 0.45, 17.68, -31.68, 7.20, 18.32, StructureColor::RedWhite),
+    Structure::aabb(-32.32, 7.20, 17.68, -31.68, 13.90, 18.32, StructureColor::Steel),
+    Structure::aabb(-32.48, 13.90, 17.52, -31.52, 14.60, 18.48, StructureColor::PlasticYellow),
+    Structure::aabb(-38.75, 0.0, 11.25, -38.25, 13.20, 11.75, StructureColor::Steel),
+    Structure::aabb(-25.75, 0.0, 11.25, -25.25, 13.20, 11.75, StructureColor::Steel),
+    Structure::aabb(-38.75, 0.0, 24.25, -38.25, 13.20, 24.75, StructureColor::Steel),
+    Structure::aabb(-25.75, 0.0, 24.25, -25.25, 13.20, 24.75, StructureColor::Steel),
+    Structure::aabb(-38.25, 12.80, 11.30, -25.75, 13.20, 11.70, StructureColor::PlasticBlue),
+    Structure::aabb(-38.25, 12.80, 24.30, -25.75, 13.20, 24.70, StructureColor::PlasticBlue),
+    Structure::aabb(-38.70, 12.80, 11.75, -38.30, 13.20, 24.25, StructureColor::PlasticBlue),
+    Structure::aabb(-25.70, 12.80, 11.75, -25.30, 13.20, 24.25, StructureColor::PlasticBlue),
+
+    // Section 3 — Advanced whoop corner (-30, -16): low-altitude 0.46m PVC spin pole + 4 corner posts (r = 5.5m)
+    Structure::aabb(-30.45, 0.0, -16.45, -29.55, 0.35, -15.55, StructureColor::Concrete),
+    Structure::aabb(-30.23, 0.35, -16.23, -29.77, 4.20, -15.77, StructureColor::PvcWhite),
+    Structure::aabb(-30.23, 4.20, -16.23, -29.77, 7.60, -15.77, StructureColor::PlasticYellow),
+    Structure::aabb(-30.36, 7.60, -16.36, -29.64, 8.20, -15.64, StructureColor::RedWhite),
+    Structure::aabb(-35.62, 0.0, -21.62, -35.38, 4.80, -21.38, StructureColor::PvcWhite),
+    Structure::aabb(-24.62, 0.0, -21.62, -24.38, 4.80, -21.38, StructureColor::PvcWhite),
+    Structure::aabb(-35.62, 0.0, -10.62, -35.38, 4.80, -10.38, StructureColor::PvcWhite),
+    Structure::aabb(-24.62, 0.0, -10.62, -24.38, 4.80, -10.38, StructureColor::PvcWhite),
+    Structure::aabb(-35.66, 4.80, -21.66, -35.34, 5.40, -21.34, StructureColor::PlasticBlue),
+    Structure::aabb(-24.66, 4.80, -21.66, -24.34, 5.40, -21.34, StructureColor::PlasticBlue),
+    Structure::aabb(-35.66, 4.80, -10.66, -35.34, 5.40, -10.34, StructureColor::PlasticBlue),
+    Structure::aabb(-24.66, 4.80, -10.66, -24.34, 5.40, -10.34, StructureColor::PlasticBlue),
+
+    // Section 4 — Pro / Expert (far north): twin ultra-skinny 0.38m steel needles at (-7, 60) & (+7, 60)
+    Structure::aabb(-7.42, 0.0, 59.58, -6.58, 0.45, 60.42, StructureColor::Concrete),
+    Structure::aabb(-7.19, 0.45, 59.81, -6.81, 14.00, 60.19, StructureColor::Steel),
+    Structure::aabb(-7.19, 14.00, 59.81, -6.81, 18.20, 60.19, StructureColor::RedWhite),
+    Structure::aabb(-7.28, 18.20, 59.72, -6.72, 19.00, 60.28, StructureColor::PlasticYellow),
+    Structure::aabb(6.58, 0.0, 59.58, 7.42, 0.45, 60.42, StructureColor::Concrete),
+    Structure::aabb(6.81, 0.45, 59.81, 7.19, 14.00, 60.19, StructureColor::Steel),
+    Structure::aabb(6.81, 14.00, 59.81, 7.19, 18.20, 60.19, StructureColor::RedWhite),
+    Structure::aabb(6.72, 18.20, 59.72, 7.28, 19.00, 60.28, StructureColor::PlasticYellow),
+    Structure::aabb(-17.10, 0.0, 50.90, -15.90, 14.00, 52.10, StructureColor::Concrete),
+    Structure::aabb(-17.15, 14.00, 50.85, -15.85, 15.00, 52.15, StructureColor::RedWhite),
+    Structure::aabb(15.90, 0.0, 50.90, 17.10, 14.00, 52.10, StructureColor::Concrete),
+    Structure::aabb(15.85, 14.00, 50.85, 17.15, 15.00, 52.15, StructureColor::RedWhite),
+    Structure::aabb(-17.10, 0.0, 67.90, -15.90, 14.00, 69.10, StructureColor::Concrete),
+    Structure::aabb(-17.15, 14.00, 67.85, -15.85, 15.00, 69.15, StructureColor::RedWhite),
+    Structure::aabb(15.90, 0.0, 67.90, 17.10, 14.00, 69.10, StructureColor::Concrete),
+    Structure::aabb(15.85, 14.00, 67.85, 17.15, 15.00, 69.15, StructureColor::RedWhite),
+
+    // South landmark tower
+    Structure::aabb(-1.60, 0.0, -35.60, 1.60, 10.50, -32.40, StructureColor::Concrete),
+    Structure::aabb(-1.80, 10.50, -35.80, 1.80, 12.20, -32.20, StructureColor::RedWhite),
+];
+
+pub const NUM_TRACKS: usize = 7;
 
 pub static TRACKS: [Track; NUM_TRACKS] = [
     Track {
@@ -911,6 +1035,14 @@ pub static TRACKS: [Track; NUM_TRACKS] = [
         start_yaw: 0.0,
         gates: &PLAYGROUND_GATES,
         structures: &PLAYGROUND_STRUCTURES,
+    },
+    Track {
+        name: "Trippy Spin",
+        subtitle: "4 tiers: wide to pro spin",
+        start_pos: Vec3::new(0.0, 0.35, 0.0),
+        start_yaw: 0.0,
+        gates: &TRIPPY_GATES,
+        structures: &TRIPPY_STRUCTURES,
     },
 ];
 
@@ -982,6 +1114,12 @@ mod tests {
                 assert!(track.structures.iter().any(|s| s.color == StructureColor::PlasticBlue));
                 assert!(track.structures.iter().any(|s| s.color == StructureColor::PlasticYellow));
                 assert!(track.structures.iter().any(|s| s.color == StructureColor::Wood));
+            } else if ti == 6 {
+                assert!(track.structures.iter().any(|s| s.color == StructureColor::Steel));
+                assert!(track.structures.iter().any(|s| s.color == StructureColor::RedWhite));
+                assert!(track.structures.iter().any(|s| s.color == StructureColor::PlasticBlue));
+                assert!(track.structures.iter().any(|s| s.color == StructureColor::PlasticYellow));
+                assert!(track.structures.iter().any(|s| s.color == StructureColor::PvcWhite));
             }
 
             // Spawn point must have clean takeoff clearance
@@ -1195,6 +1333,132 @@ mod tests {
                     fly_pt,
                     s
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_track_structures_are_face_connected_to_ground_without_overlaps() {
+        const EPS: f32 = 0.015;
+        let faces_touch = |a: &Structure, b: &Structure| -> bool {
+            let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
+            let oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y);
+            let oz = a.max.z.min(b.max.z) - a.min.z.max(b.min.z);
+            let x_touch = ((a.max.x - b.min.x).abs() <= EPS || (b.max.x - a.min.x).abs() <= EPS)
+                && oy > EPS
+                && oz > EPS;
+            let y_touch = ((a.max.y - b.min.y).abs() <= EPS || (b.max.y - a.min.y).abs() <= EPS)
+                && ox > EPS
+                && oz > EPS;
+            let z_touch = ((a.max.z - b.min.z).abs() <= EPS || (b.max.z - a.min.z).abs() <= EPS)
+                && ox > EPS
+                && oy > EPS;
+            x_touch || y_touch || z_touch
+        };
+
+        for track in &TRACKS {
+            let n = track.structures.len();
+            // Zero strict AABB volume overlaps across all 7 maps
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    assert!(
+                        !aabbs_overlap_strictly(&track.structures[i], &track.structures[j]),
+                        "Track '{}' structures {} {:?} and {} {:?} overlap!",
+                        track.name,
+                        i,
+                        track.structures[i],
+                        j,
+                        track.structures[j]
+                    );
+                }
+            }
+
+            // BFS from grounded structures (`min.y <= 0.015`) through real 2D face contacts
+            let mut visited = vec![false; n];
+            let mut queue = Vec::new();
+            for (i, s) in track.structures.iter().enumerate() {
+                if s.min.y <= EPS {
+                    visited[i] = true;
+                    queue.push(i);
+                }
+            }
+            while let Some(u) = queue.pop() {
+                for v in 0..n {
+                    if !visited[v] && faces_touch(&track.structures[u], &track.structures[v]) {
+                        visited[v] = true;
+                        queue.push(v);
+                    }
+                }
+            }
+            for (i, &ok) in visited.iter().enumerate() {
+                assert!(
+                    ok,
+                    "Track '{}' structure #{} {:?} is NOT face-connected to the ground!",
+                    track.name,
+                    i,
+                    track.structures[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_trippy_spin_practice_map_has_four_difficulty_sections() {
+        let track = &TRACKS[6];
+        assert_eq!(track.name, "Trippy Spin");
+
+        // Locate main shaft width at mid-height (`y = 4.0m`) for each difficulty section center
+        let shaft_width_at = |cx: f32, cz: f32, y: f32| -> f32 {
+            let s = track
+                .structures
+                .iter()
+                .find(|s| {
+                    cx >= s.min.x
+                        && cx <= s.max.x
+                        && cz >= s.min.z
+                        && cz <= s.max.z
+                        && y >= s.min.y
+                        && y <= s.max.y
+                })
+                .unwrap_or_else(|| panic!("Expected Trippy Spin pole shaft at ({cx}, {y}, {cz})"));
+            (s.max.x - s.min.x).max(s.max.z - s.min.z)
+        };
+
+        let w_beg = shaft_width_at(0.0, 24.0, 4.0);
+        let w_int_a = shaft_width_at(34.0, 18.0, 4.0);
+        let w_int_b = shaft_width_at(34.0, -14.0, 4.0);
+        let w_adv_a = shaft_width_at(-32.0, 18.0, 4.0);
+        let w_adv_b = shaft_width_at(-30.0, -16.0, 4.0);
+        let w_pro_l = shaft_width_at(-7.0, 60.0, 4.0);
+        let w_pro_r = shaft_width_at(7.0, 60.0, 4.0);
+
+        assert!(
+            w_beg > w_int_a && w_int_a > w_int_b && w_int_b > w_adv_a && w_adv_a > w_adv_b && w_adv_b > w_pro_l,
+            "Trippy Spin poles must narrow monotonically across difficulty tiers: beg={w_beg:.2} > intA={w_int_a:.2} > intB={w_int_b:.2} > advA={w_adv_a:.2} > advB={w_adv_b:.2} > pro={w_pro_l:.2}"
+        );
+        assert!((w_pro_l - w_pro_r).abs() < 1e-4, "Twin pro needles should have matching shaft widths");
+
+        // Verify clear orbital airspace around every pole at typical Trippy Spin radius (3.0m) and height (4.0m)
+        for (cx, cz, r, h) in [
+            (0.0_f32, 24.0_f32, 3.0_f32, 4.0_f32),
+            (34.0, 18.0, 3.0, 4.0),
+            (34.0, -14.0, 3.0, 4.0),
+            (-32.0, 18.0, 3.0, 4.0),
+            (-30.0, -16.0, 3.0, 3.5),
+            (-7.0, 60.0, 2.5, 6.0),
+            (7.0, 60.0, 2.5, 6.0),
+        ] {
+            for deg in [0.0_f32, 90.0, 180.0, 270.0] {
+                let rad = deg.to_radians();
+                let p = Vec3::new(cx + r * rad.cos(), h, cz + r * rad.sin());
+                for s in track.structures {
+                    assert!(
+                        !point_inside_expanded(p, s, 0.85),
+                        "Trippy Spin orbit point {:?} around ({cx},{cz}) obstructed by {:?}",
+                        p,
+                        s
+                    );
+                }
             }
         }
     }

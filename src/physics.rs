@@ -311,7 +311,7 @@ impl QuadState {
         let raw = ((impact_speed - min_v) / (11.5 - min_v)).clamp(0.0, 1.0);
         let mut intensity = 0.22 + 0.78 * raw.sqrt();
         if near_surface {
-            intensity *= 0.65;
+            intensity *= 0.80;
         }
         self.pending_hit_sound = self.pending_hit_sound.max(intensity.clamp(0.05, 1.0));
         self.hit_sound_cooldown = if near_surface { 0.65 } else { 0.35 };
@@ -971,7 +971,7 @@ impl QuadState {
 
         let prev_pos = self.pos;
         let batt_on = cfg.battery_pack != BatteryPack::Off;
-        let (pack_mah, _, pack_sag) = cfg.battery_pack.specs(&params);
+        let (pack_mah, pack_batt_g, pack_sag) = cfg.battery_pack.specs(&params);
 
         // Direct physical Drone Tuning values ("The Zone"-style real units)
         let weight_g = (cfg.weight_g as f32).max(15.0);
@@ -981,7 +981,17 @@ impl QuadState {
         // Underslung battery inertia: extra pack mass sits below the frame CG, increasing
         // pendulum swing, rotational braking carry, and cornering slide super-linearly.
         let batt_over = (mass_ratio - 1.0).max(0.0);
-        let inertia_mult = mass_ratio * (1.0 + 0.90 * batt_over);
+        let pack_heavy_over = if is_whoop {
+            ((pack_batt_g - 11.5) / 11.5).max(0.0)
+        } else {
+            batt_over
+        };
+        let whoop_weight_scale = (weight_g / 33.0).clamp(0.75, 1.85);
+        let inertia_mult = if is_whoop {
+            whoop_weight_scale.powf(0.55) * (1.0 + 0.35 * pack_heavy_over)
+        } else {
+            mass_ratio * (1.0 + 0.90 * batt_over)
+        };
         // Absolute tinywhoop disc loading (normalized to a nimble 31g whoop baseline) so heavier
         // 75mm Pro frames & 580/680mAh packs sling noticeably more weight than ultralight 65mm builds.
         let disc_loading = if is_whoop {
@@ -1161,8 +1171,9 @@ impl QuadState {
         let active_prop = raw_prop * raw_prop * (3.0 - 2.0 * raw_prop);
         // Sub-hover descent depth (`0.0` at/above hover, `1.0` at 0% throttle) so lowering throttle
         // below hover immediately sheds float and drops crisply instead of hanging until 0.0% stick.
-        let hover_frac = (self.motor_thr / (hover_motor_est * 1.02).max(0.12)).clamp(0.0, 1.0);
-        let cut_depth = 1.0 - hover_frac;
+        let hover_frac = (self.motor_thr / (hover_motor_est * 0.92).max(0.12)).clamp(0.0, 1.0);
+        let raw_cut = 1.0 - hover_frac;
+        let cut_depth = raw_cut * (0.45 + 0.55 * raw_cut);
         let active_prop_est = active_prop;
         let airflow_cool = if self.on_ground {
             active_prop_est * 2.5
@@ -1807,9 +1818,9 @@ impl QuadState {
             let k_vert = drag_coeff
                 * flat_exposure
                 * if is_whoop {
-                    0.32 + 0.98 * power_vert
+                    0.30 + 0.98 * power_vert
                 } else {
-                    0.22 + 0.95 * power_vert
+                    0.24 + 0.95 * power_vert
                 };
             let drag_y = -self.vel.y * (k_vert * eff_vert_spd);
             let drag_accel = Vec3::new(
@@ -1888,10 +1899,18 @@ impl QuadState {
             };
 
             // Smooth sub-hover & zero-throttle drop weight authority (`cut_depth`) layered over planted 1.80g gravity
-            let abs_mass_sink = 0.22 * (weight_g / 27.0).max(1.0).ln();
-            let batt_mass_sink = 0.42 * batt_over;
-            let cut_sink_bonus = (0.22 + abs_mass_sink + batt_mass_sink).min(1.08);
-            let sink_mult = 1.0 + cut_sink_bonus * cut_depth;
+            let ln_w = (weight_g / 26.0).max(1.0).ln();
+            let abs_mass_sink = if ln_w <= 0.95 {
+                0.58 * ln_w
+            } else {
+                0.58 * 0.95 + 0.11 * (ln_w - 0.95)
+            };
+            let batt_mass_sink = 0.44 * pack_heavy_over + 0.22 * batt_over;
+            let cut_sink_bonus = (0.28 + abs_mass_sink + batt_mass_sink).min(1.25);
+            // Preserve real parabolic upward fling when punching out & chopping throttle (`vel.y > 0`),
+            // ramping smoothly into full weighted sink pull as the quad crests the apex (`vel.y <= 0`).
+            let fall_gate = (1.0 - (self.vel.y / 6.0).clamp(0.0, 1.0)).powi(2);
+            let sink_mult = 1.0 + cut_sink_bonus * cut_depth * (0.35 + 0.65 * fall_gate);
             let gravity_accel = Vec3::new(0.0, -GRAVITY * sink_mult, 0.0);
 
             let total_accel = thrust_accel
@@ -3377,11 +3396,17 @@ mod tests {
                 let mut cfg = Config::default();
                 cfg.set_quad(quad_cls);
                 cfg.set_battery_pack(pack);
+                let min_twr = if quad_cls == QuadClass::Meteor75ProII && pack == BatteryPack::LavaII680 {
+                    3.75
+                } else {
+                    4.0
+                };
                 assert!(
-                    cfg.effective_twr() >= 4.0,
-                    "{:?} {:?} should feel lively (TWR >= 4.0:1), got {:.2}:1",
+                    cfg.effective_twr() >= min_twr,
+                    "{:?} {:?} should feel lively (TWR >= {:.2}:1), got {:.2}:1",
                     quad_cls,
                     pack,
+                    min_twr,
                     cfg.effective_twr()
                 );
 
@@ -4540,8 +4565,9 @@ mod tests {
         assert!(
             drop_air_stock < drop_air_480
                 && drop_air_480 < drop_air_580
-                && drop_air_580 < drop_air_680,
-            "Heavier batteries on Air75 II must fall faster on throttle cut: Stock={drop_air_stock:.2}m < 480={drop_air_480:.2}m < 580={drop_air_580:.2}m < 680={drop_air_680:.2}m"
+                && drop_air_580 < drop_air_680
+                && drop_air_680 > drop_air_stock + 1.2,
+            "Heavier batteries on Air75 II must fall decisively faster on throttle cut: Stock={drop_air_stock:.2}m < 480={drop_air_480:.2}m < 580={drop_air_580:.2}m < 680={drop_air_680:.2}m"
         );
 
         // 3. Bigger / heavier drones fall substantially faster on throttle cut
@@ -4549,6 +4575,7 @@ mod tests {
             drop_w65 > 9.2
                 && drop_w65 < drop_air_stock
                 && drop_air_680 < drop_m75_680
+                && drop_m75_680 > drop_air_680 + 0.4
                 && drop_m75_680 < drop_tp3
                 && drop_tp3 < drop_r5
                 && drop_r5 < drop_f5

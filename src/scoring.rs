@@ -655,13 +655,13 @@ mod tests {
 
     #[test]
     fn test_per_map_and_mode_isolation_roundtrip_and_helpers() {
-        assert_eq!(NUM_TRACKS, 6);
+        assert_eq!(NUM_TRACKS, 7);
         let path = temp_cfg_path("all_maps_roundtrip");
         let _ = std::fs::remove_file(&path);
 
         let mut cfg = Config::default();
-        let fs_scores: [u32; NUM_TRACKS] = [350, 1200, 825, 0, 1950, 640];
-        let race_scores: [u32; NUM_TRACKS] = [500, 900, 0, 1450, 1100, 640];
+        let fs_scores: [u32; NUM_TRACKS] = [350, 1200, 825, 0, 1950, 640, 910];
+        let race_scores: [u32; NUM_TRACKS] = [500, 900, 0, 1450, 1100, 640, 775];
 
         for i in 0..NUM_TRACKS {
             if fs_scores[i] > 0 {
@@ -684,7 +684,7 @@ mod tests {
             }
         }
 
-        // Reload from disk and verify complete per-map & per-mode isolation across all 6 maps
+        // Reload from disk and verify complete per-map & per-mode isolation across all 7 maps
         let loaded = Config::load_from_path(&path);
         for i in 0..NUM_TRACKS {
             assert_eq!(map_high_score(&loaded, i, GameMode::Freestyle), fs_scores[i]);
@@ -695,9 +695,9 @@ mod tests {
             );
         }
 
-        // Out-of-range track_index clamps safely to NUM_TRACKS - 1 (index 5)
+        // Out-of-range track_index clamps safely to NUM_TRACKS - 1 (index 6)
         let mut clamped_cfg = loaded;
-        assert_eq!(map_high_score(&clamped_cfg, 99, GameMode::Freestyle), 640);
+        assert_eq!(map_high_score(&clamped_cfg, 99, GameMode::Freestyle), 910);
         assert!(record_and_persist_map_high_score(
             &mut clamped_cfg,
             99,

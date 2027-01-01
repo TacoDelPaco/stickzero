@@ -724,6 +724,7 @@ pub fn track_slug(track_idx: usize) -> &'static str {
         3 => "bando",
         4 => "whooppvc",
         5 => "playground",
+        6 => "trippyspin",
         _ => "track",
     }
 }
