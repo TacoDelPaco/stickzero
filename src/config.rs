@@ -292,46 +292,169 @@ pub struct QuadParams {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BatteryBrand {
+    BetaFpv,
+    WeBleed,
+    Tattu,
+    Gnb,
+    Stock,
+}
+
+impl BatteryBrand {
+    pub const ALL: [BatteryBrand; 5] = [
+        Self::BetaFpv,
+        Self::WeBleed,
+        Self::Tattu,
+        Self::Gnb,
+        Self::Stock,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::BetaFpv => "BetaFPV",
+            Self::WeBleed => "weBLEED",
+            Self::Tattu => "Tattu",
+            Self::Gnb => "GNB",
+            Self::Stock => "Stock",
+        }
+    }
+
+    pub const fn card_header(self) -> &'static str {
+        match self {
+            Self::BetaFpv => "BETAFPV LAVA II",
+            Self::WeBleed => "WEBLEED FPV",
+            Self::Tattu => "TATTU R-LINE",
+            Self::Gnb => "GNB GAONENG",
+            Self::Stock => "STOCK / SIM",
+        }
+    }
+
+    pub const fn packs(self) -> &'static [BatteryPack] {
+        match self {
+            Self::BetaFpv => &[
+                BatteryPack::LavaII480,
+                BatteryPack::LavaII580,
+                BatteryPack::LavaII680,
+            ],
+            Self::WeBleed => &[BatteryPack::WeBleed300, BatteryPack::WeBleed450],
+            Self::Tattu => &[BatteryPack::Tattu300, BatteryPack::Tattu450],
+            Self::Gnb => &[BatteryPack::Gnb340, BatteryPack::Gnb530],
+            Self::Stock => &[BatteryPack::Stock, BatteryPack::Off],
+        }
+    }
+
+    pub fn is_compatible(self, quad: QuadClass) -> bool {
+        self.packs().iter().any(|p| p.is_compatible(quad))
+    }
+
+    pub fn default_pack_for_quad(self, quad: QuadClass) -> BatteryPack {
+        self.packs()
+            .iter()
+            .copied()
+            .find(|p| p.is_compatible(quad))
+            .unwrap_or(BatteryPack::Stock)
+    }
+
+    pub fn next_for_quad(self, quad: QuadClass) -> Self {
+        let idx = Self::ALL.iter().position(|&b| b == self).unwrap_or(0);
+        for step in 1..=Self::ALL.len() {
+            let cand = Self::ALL[(idx + step) % Self::ALL.len()];
+            if cand.is_compatible(quad) {
+                return cand;
+            }
+        }
+        Self::Stock
+    }
+
+    pub fn prev_for_quad(self, quad: QuadClass) -> Self {
+        let idx = Self::ALL.iter().position(|&b| b == self).unwrap_or(0);
+        for step in 1..=Self::ALL.len() {
+            let cand = Self::ALL[(idx + Self::ALL.len() - step) % Self::ALL.len()];
+            if cand.is_compatible(quad) {
+                return cand;
+            }
+        }
+        Self::Stock
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BatteryPack {
-    WeBleed300,
-    Tattu300,
-    Gnb340,
-    WeBleed450,
-    Tattu450,
+    // BetaFPV Lava II
     LavaII480,
-    Gnb530,
     LavaII580,
     LavaII680,
+    // weBLEEDfpv
+    WeBleed300,
+    WeBleed450,
+    // Tattu
+    Tattu300,
+    Tattu450,
+    // GNB
+    Gnb340,
+    Gnb530,
+    // Stock / Sim
     Stock,
     Off,
 }
 
 impl BatteryPack {
     pub const ALL: [BatteryPack; 11] = [
-        Self::WeBleed300,
-        Self::Tattu300,
-        Self::Gnb340,
-        Self::WeBleed450,
-        Self::Tattu450,
+        // BetaFPV Lava II
         Self::LavaII480,
-        Self::Gnb530,
         Self::LavaII580,
         Self::LavaII680,
+        // weBLEEDfpv
+        Self::WeBleed300,
+        Self::WeBleed450,
+        // Tattu
+        Self::Tattu300,
+        Self::Tattu450,
+        // GNB
+        Self::Gnb340,
+        Self::Gnb530,
+        // Stock / Sim
         Self::Stock,
         Self::Off,
     ];
 
+    pub const fn brand(self) -> BatteryBrand {
+        match self {
+            Self::LavaII480 | Self::LavaII580 | Self::LavaII680 => BatteryBrand::BetaFpv,
+            Self::WeBleed300 | Self::WeBleed450 => BatteryBrand::WeBleed,
+            Self::Tattu300 | Self::Tattu450 => BatteryBrand::Tattu,
+            Self::Gnb340 | Self::Gnb530 => BatteryBrand::Gnb,
+            Self::Stock | Self::Off => BatteryBrand::Stock,
+        }
+    }
+
+    pub const fn pack_label(self) -> &'static str {
+        match self {
+            Self::LavaII480 => "Lava 480mAh",
+            Self::LavaII580 => "Lava 580mAh",
+            Self::LavaII680 => "Lava 680mAh",
+            Self::WeBleed300 => "300mAh BT2",
+            Self::WeBleed450 => "450mAh BT2",
+            Self::Tattu300 => "300mAh BT2",
+            Self::Tattu450 => "450mAh BT2",
+            Self::Gnb340 => "340mAh HV",
+            Self::Gnb530 => "530mAh HV",
+            Self::Stock => "Stock Pack",
+            Self::Off => "Off (Inf)",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
-            Self::WeBleed300 => "weBLEED 300mAh BT2",
-            Self::Tattu300 => "Tattu 300mAh BT2",
-            Self::Gnb340 => "GNB 340mAh HV",
-            Self::WeBleed450 => "weBLEED 450mAh BT2",
-            Self::Tattu450 => "Tattu 450mAh BT2",
             Self::LavaII480 => "Lava II 480mAh",
-            Self::Gnb530 => "GNB 530mAh HV",
             Self::LavaII580 => "Lava II 580mAh",
             Self::LavaII680 => "Lava II 680mAh",
+            Self::WeBleed300 => "weBLEED 300mAh BT2",
+            Self::WeBleed450 => "weBLEED 450mAh BT2",
+            Self::Tattu300 => "Tattu 300mAh BT2",
+            Self::Tattu450 => "Tattu 450mAh BT2",
+            Self::Gnb340 => "GNB 340mAh HV",
+            Self::Gnb530 => "GNB 530mAh HV",
             Self::Stock => "Stock Pack",
             Self::Off => "Off (Infinite)",
         }
@@ -339,15 +462,15 @@ impl BatteryPack {
 
     pub fn short_name(self) -> &'static str {
         match self {
-            Self::WeBleed300 => "weBLEED300",
-            Self::Tattu300 => "Tattu300",
-            Self::Gnb340 => "GNB340",
-            Self::WeBleed450 => "weBLEED450",
-            Self::Tattu450 => "Tattu450",
             Self::LavaII480 => "Lava480",
-            Self::Gnb530 => "GNB530",
             Self::LavaII580 => "Lava580",
             Self::LavaII680 => "Lava680",
+            Self::WeBleed300 => "weBLEED300",
+            Self::WeBleed450 => "weBLEED450",
+            Self::Tattu300 => "Tattu300",
+            Self::Tattu450 => "Tattu450",
+            Self::Gnb340 => "GNB340",
+            Self::Gnb530 => "GNB530",
             Self::Stock => "Stock",
             Self::Off => "Inf",
         }
@@ -3647,5 +3770,80 @@ mod tests {
         assert_eq!(loaded.camera_tilt_deg, 35);
         assert_eq!(loaded.fov_deg, FovPreset::Classic90.deg());
         assert_eq!(loaded.camera_profile, CameraProfile::C03);
+    }
+
+    #[test]
+    fn test_batteries_organized_by_brand_and_brand_cycling() {
+        // 1. BatteryPack::ALL is grouped contiguously by brand with ascending mAh inside each brand
+        let mut seen_brands: Vec<BatteryBrand> = Vec::new();
+        let mut prev_brand: Option<BatteryBrand> = None;
+        let mut prev_mah: Option<u16> = None;
+        for &pack in &BatteryPack::ALL {
+            let brand = pack.brand();
+            if prev_brand != Some(brand) {
+                assert!(
+                    !seen_brands.contains(&brand),
+                    "Brand {brand:?} appears in multiple non-contiguous runs in BatteryPack::ALL"
+                );
+                seen_brands.push(brand);
+                prev_brand = Some(brand);
+                prev_mah = None;
+            }
+            if let Some(mah) = pack.capacity_mah_1s() {
+                if let Some(pm) = prev_mah {
+                    assert!(
+                        mah > pm,
+                        "Capacities within {brand:?} must ascend ({pm} -> {mah})"
+                    );
+                }
+                prev_mah = Some(mah);
+            }
+        }
+        assert_eq!(seen_brands, BatteryBrand::ALL.to_vec());
+
+        // Every brand's packs() slice matches the packs whose .brand() == brand
+        for &brand in &BatteryBrand::ALL {
+            assert!(!brand.packs().is_empty());
+            for &pack in brand.packs() {
+                assert_eq!(pack.brand(), brand);
+            }
+            let matching: Vec<BatteryPack> = BatteryPack::ALL
+                .iter()
+                .copied()
+                .filter(|p| p.brand() == brand)
+                .collect();
+            assert_eq!(brand.packs(), matching.as_slice());
+        }
+
+        // 2. 75mm cycles all 5 brands forward and backward
+        let mut b = BatteryBrand::ALL[0];
+        for &exp in &BatteryBrand::ALL {
+            assert_eq!(b, exp);
+            assert_eq!(b.next_for_quad(QuadClass::Air75II).prev_for_quad(QuadClass::Air75II), b);
+            b = b.next_for_quad(QuadClass::Air75II);
+        }
+        assert_eq!(b, BatteryBrand::ALL[0]);
+
+        // 3. 65mm skips BetaFpv (>340mAh only) and cycles WeBleed -> Tattu -> Gnb -> Stock
+        let expected_65 = [
+            BatteryBrand::WeBleed,
+            BatteryBrand::Tattu,
+            BatteryBrand::Gnb,
+            BatteryBrand::Stock,
+        ];
+        assert!(!BatteryBrand::BetaFpv.is_compatible(QuadClass::Whoop65));
+        let mut b65 = expected_65[0];
+        for &exp in &expected_65 {
+            assert_eq!(b65, exp);
+            assert_eq!(b65.next_for_quad(QuadClass::Whoop65).prev_for_quad(QuadClass::Whoop65), b65);
+            b65 = b65.next_for_quad(QuadClass::Whoop65);
+        }
+        assert_eq!(b65, expected_65[0]);
+
+        // 4. 5-inch only allows Stock
+        assert_eq!(BatteryBrand::Stock.next_for_quad(QuadClass::Freestyle5), BatteryBrand::Stock);
+        assert_eq!(BatteryBrand::Stock.prev_for_quad(QuadClass::Freestyle5), BatteryBrand::Stock);
+        assert_eq!(BatteryBrand::BetaFpv.default_pack_for_quad(QuadClass::Air75II), BatteryPack::LavaII480);
+        assert_eq!(BatteryBrand::BetaFpv.default_pack_for_quad(QuadClass::Whoop65), BatteryPack::Stock);
     }
 }

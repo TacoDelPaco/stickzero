@@ -7629,8 +7629,9 @@ impl Renderer {
         let badge = format!("{q_name} | {}g", cfg.weight_g);
         self.draw_topbar("WORKBENCH", &badge, Some(ui.ok), ui);
 
-        let rows: [(&str, String, Option<f32>); 14] = [
+        let rows: [(&str, String, Option<f32>); 15] = [
             ("Quad", cfg.quad.craft_name().to_string(), None),
+            ("Brand", cfg.battery_pack.brand().name().to_string(), None),
             ("Battery", cfg.battery_pack.short_name().to_string(), None),
             ("Antenna", cfg.vtx_antenna.short_name().to_string(), None),
             ("VTX Power", cfg.vtx_power.name().to_string(), None),
@@ -7675,12 +7676,12 @@ impl Renderer {
             if let Some(f) = frac {
                 self.draw_slider_bar(lx + 78, ry + 2, 54, 7, f, if is_sel { ui.ok } else { ui.tag }, ui, is_sel);
                 self.ui_draw_text(lx + 137, ry + 2, v, vcol, 1, false);
-            } else if i == 2 {
+            } else if i == 3 {
                 // Give long FPV antenna names generous width without crowding the scrollbar
                 let disp = if is_sel { format!("<{v}>") } else { v.clone() };
                 self.ui_draw_text(lx + 62, ry + 2, &disp, vcol, 1, false);
             } else {
-                let disp = if is_sel && i < 13 { format!("< {v} >") } else { v.clone() };
+                let disp = if is_sel && i < 14 { format!("< {v} >") } else { v.clone() };
                 self.ui_draw_text(lx + 78, ry + 2, &disp, vcol, 1, false);
             }
         }
@@ -7724,8 +7725,61 @@ impl Renderer {
         self.ui_draw_text(rx + 6, ry + 54, ant_s, ant_col, 1, false);
 
         self.ui_draw_hline(rx + 4, rx + rw - 5, ry + 64, ui.muted);
-        self.ui_draw_text(rx + 6, ry + 68, "THR CURVE", ui.tag, 1, false);
-        self.draw_throttle_curve(rx + 6, ry + 78, rw - 12, 44, cfg, ui);
+        if selected == 1 || selected == 2 {
+            let brand = cfg.battery_pack.brand();
+            let qparams = cfg.quad.params();
+            self.ui_draw_text(rx + 6, ry + 67, brand.card_header(), ui.tag, 1, false);
+            for (idx, &pack) in brand.packs().iter().enumerate() {
+                let py = ry + 79 + (idx as i32) * 12;
+                let active = pack == cfg.battery_pack;
+                let compat = pack.is_compatible(cfg.quad);
+                if active {
+                    self.ui_fill_rect(rx + 4, py - 1, rw - 8, 10, ui.sel_bg);
+                    self.ui_fill_rect(rx + 4, py - 1, 2, 10, ui.sel_border);
+                }
+                let lbl_col = if !compat {
+                    ui.muted
+                } else if active {
+                    ui.sel_label
+                } else {
+                    ui.label
+                };
+                self.ui_draw_text(rx + 8, py, pack.pack_label(), lbl_col, 1, false);
+
+                let (spec, spec_col) = if !compat {
+                    ("75mm".to_string(), ui.muted)
+                } else if pack == BatteryPack::Off {
+                    ("NoSag".to_string(), if active { ui.sel_val } else { ui.val })
+                } else {
+                    let (_, g, _) = pack.specs(&qparams);
+                    let s = if g >= 100.0 {
+                        format!("{g:.0}g")
+                    } else {
+                        format!("{g:.1}g")
+                    };
+                    (s, if active { ui.ok } else { ui.val })
+                };
+                self.ui_draw_text(
+                    rx + rw - 5 - (spec.len() as i32) * 6,
+                    py,
+                    &spec,
+                    spec_col,
+                    1,
+                    false,
+                );
+            }
+            let chem = if cfg.battery_pack.is_lihv() {
+                "4.35V 1S LiHV"
+            } else if cfg.battery_pack == BatteryPack::Stock {
+                "4.20V Stock"
+            } else {
+                "Infinite Sim"
+            };
+            self.ui_draw_text(rx + 6, ry + 116, chem, ui.muted, 1, false);
+        } else {
+            self.ui_draw_text(rx + 6, ry + 68, "THR CURVE", ui.tag, 1, false);
+            self.draw_throttle_curve(rx + 6, ry + 78, rw - 12, 44, cfg, ui);
+        }
 
         self.draw_footer("[F/X] Row | [Z/C] Tune | [Esc] Save", None, ui);
     }
@@ -9358,7 +9412,7 @@ mod tests {
                     r.render_settings_menu(&cfg, SettingsTab::Rates, 0, false, ax, None, false, None, 0.5);
                     r.render_settings_menu(&cfg, SettingsTab::Rates, 3, false, ax, Some("720"), false, None, 0.0);
                 }
-                for row in 0..14 {
+                for row in 0..15 {
                     r.render_drone_tuning_menu(&cfg, row, 0.5);
                 }
                 r.render_pause_menu(&cfg, &quad, 0);

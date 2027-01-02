@@ -274,7 +274,7 @@ fn generate_previews(dir: &Path) -> Result<(), String> {
     // 3. Monokai Drone Workbench (Telemetry + Live Throttle Curve)
     cfg.ui_theme = UiTheme::Monokai;
     cfg.set_battery_pack(BatteryPack::LavaII680);
-    renderer.render_drone_tuning_menu(&cfg, 3, 0.8);
+    renderer.render_drone_tuning_menu(&cfg, 4, 0.8);
     png::save_rgb565_png(&dir.join("monokai-drone-tuning.png"), SCREEN_W, SCREEN_H, &renderer.fb)?;
 
     // 4. Monokai Settings — Rates Tab (ALL + independent YAW + manual typing box)
@@ -1057,7 +1057,7 @@ fn main() {
                 }
             }
             AppScreen::DroneTuning => {
-                const NUM_DRONE: usize = 14;
+                const NUM_DRONE: usize = 15;
                 if act.back {
                     cfg.save();
                     if sub_return == AppScreen::Flying {
@@ -1079,6 +1079,17 @@ fn main() {
                                 }
                             }
                             1 => {
+                                let cur_brand = cfg.battery_pack.brand();
+                                let next_brand = if act.left {
+                                    cur_brand.prev_for_quad(cfg.quad)
+                                } else {
+                                    cur_brand.next_for_quad(cfg.quad)
+                                };
+                                if next_brand != cur_brand {
+                                    cfg.set_battery_pack(next_brand.default_pack_for_quad(cfg.quad));
+                                }
+                            }
+                            2 => {
                                 let next_b = if act.left {
                                     cfg.battery_pack.prev_for_quad(cfg.quad)
                                 } else {
@@ -1086,7 +1097,7 @@ fn main() {
                                 };
                                 cfg.set_battery_pack(next_b);
                             }
-                            2 => {
+                            3 => {
                                 let next_ant: VtxAntenna = if act.left {
                                     cfg.vtx_antenna.prev()
                                 } else {
@@ -1094,7 +1105,7 @@ fn main() {
                                 };
                                 cfg.set_antenna(next_ant);
                             }
-                            3 => {
+                            4 => {
                                 let next_vtx: VtxPower = if act.left {
                                     cfg.vtx_power.prev()
                                 } else {
@@ -1102,7 +1113,7 @@ fn main() {
                                 };
                                 cfg.vtx_power = next_vtx;
                             }
-                            4 => {
+                            5 => {
                                 let next_ch: VtxChannel = if act.left {
                                     cfg.vtx_channel.prev()
                                 } else {
@@ -1110,14 +1121,14 @@ fn main() {
                                 };
                                 cfg.vtx_channel = next_ch;
                             }
-                            5 => {
+                            6 => {
                                 cfg.prop_wash = if act.left {
                                     cfg.prop_wash.prev()
                                 } else {
                                     cfg.prop_wash.next()
                                 };
                             }
-                            6 => {
+                            7 => {
                                 let step: u16 = if cfg.weight_g <= 100 { 1 } else if cfg.weight_g <= 250 { 5 } else { 10 };
                                 cfg.weight_g = if act.left {
                                     cfg.weight_g.saturating_sub(step).max(15)
@@ -1125,7 +1136,7 @@ fn main() {
                                     (cfg.weight_g + step).min(1500)
                                 };
                             }
-                            7 => {
+                            8 => {
                                 let step: u16 = if cfg.thrust_g <= 300 { 5 } else if cfg.thrust_g <= 1000 { 20 } else { 100 };
                                 cfg.thrust_g = if act.left {
                                     cfg.thrust_g.saturating_sub(step).max(40)
@@ -1133,42 +1144,42 @@ fn main() {
                                     (cfg.thrust_g + step).min(8000)
                                 };
                             }
-                            8 => {
+                            9 => {
                                 cfg.air_drag = if act.left {
                                     cfg.air_drag.saturating_sub(2).max(5)
                                 } else {
                                     (cfg.air_drag + 2).min(100)
                                 };
                             }
-                            9 => {
+                            10 => {
                                 cfg.rotor_grip = if act.left {
                                     cfg.rotor_grip.saturating_sub(2)
                                 } else {
                                     (cfg.rotor_grip + 2).min(100)
                                 };
                             }
-                            10 => {
+                            11 => {
                                 cfg.motor_lag_ms = if act.left {
                                     cfg.motor_lag_ms.saturating_sub(1).max(5)
                                 } else {
                                     (cfg.motor_lag_ms + 1).min(45)
                                 };
                             }
-                            11 => {
+                            12 => {
                                 cfg.thr_mid = if act.left {
                                     cfg.thr_mid.saturating_sub(2).max(20)
                                 } else {
                                     (cfg.thr_mid + 2).min(70)
                                 };
                             }
-                            12 => {
+                            13 => {
                                 cfg.thr_expo = if act.left {
                                     cfg.thr_expo.saturating_sub(5)
                                 } else {
                                     (cfg.thr_expo + 5).min(80)
                                 };
                             }
-                            13 if act.select => {
+                            14 if act.select => {
                                 cfg.reset_drone_tuning();
                                 cfg.apply_quad_stock_camera();
                             }

@@ -640,11 +640,11 @@ impl QuadState {
     }
 
     /// Betaflight throttle mid + expo curve (flattens sensitivity around `thr_mid`)
-    /// with a clean bottom-stop taper so low-stick throttle cuts never spike phantom lift.
+    /// with a smooth C1 bottom-stop taper up to 16% stick so low-stick cuts never create a floaty shelf.
     #[inline]
     pub fn apply_throttle_expo(raw: f32, mid_pct: u8, expo_pct: u8) -> f32 {
         let x = clampf(raw, 0.0, 1.0);
-        if x <= 0.008 {
+        if x <= 0.010 {
             return 0.0;
         }
         let e = (expo_pct as f32 / 100.0).clamp(0.0, 0.80);
@@ -658,9 +658,10 @@ impl QuadState {
             let u = (x - mid) / (1.0 - mid); // 0..1
             mid + (1.0 - mid) * ((1.0 - e) * u + e * u * u * u)
         };
-        if x < 0.08 {
-            let t = ((x - 0.008) / 0.072).clamp(0.0, 1.0);
-            curved * (0.35 * t + 0.65 * t * t)
+        if x < 0.16 {
+            let t = ((x - 0.010) / 0.150).clamp(0.0, 1.0);
+            let g = 0.25 * t * (2.0 - t) + 0.75 * t * t * (3.0 - 2.0 * t);
+            curved * g
         } else {
             curved
         }
@@ -974,8 +975,10 @@ impl QuadState {
         let batt_on = cfg.battery_pack != BatteryPack::Off;
         let (pack_mah, pack_batt_g, pack_sag) = cfg.battery_pack.specs(&params);
 
-        // Direct physical Drone Tuning values ("The Zone"-style real units)
-        let weight_g = (cfg.weight_g as f32).max(15.0);
+        // Direct physical Drone Tuning values ("The Zone"-style real units, preserving sub-gram battery steps)
+        let base_exact_g = params.dry_mass_g + pack_batt_g + cfg.vtx_antenna.weight_delta_g() as f32;
+        let user_weight_delta_g = cfg.weight_g as f32 - base_exact_g.round();
+        let weight_g = (base_exact_g + user_weight_delta_g).max(15.0);
         let thrust_g = (cfg.thrust_g as f32).max(40.0);
         let ref_auw_g = (params.dry_mass_g + params.ref_batt_g).max(15.0);
         let mass_ratio = (weight_g / ref_auw_g).clamp(0.35, 3.0);
@@ -995,16 +998,16 @@ impl QuadState {
         } else {
             0.0
         };
-        // Ultralight 65mm whoop factor (26g Whoop65 = 0.83, 28g Mobula6 HD = 0.50, >=31g = 0.0)
+        // Ultralight 65mm whoop factor (26g Whoop65 = 0.82, 28g Mobula6 HD = 0.45, >=30.5g = 0.0)
         // so 65mm builds feel noticeably nimbler and less weighted in contrast to 75mm builds.
         let light_whoop = if is_whoop {
-            ((31.0 - weight_g) / 6.0).clamp(0.0, 1.0)
+            ((30.5 - weight_g) / 5.5).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let whoop_weight_scale = (weight_g / 33.0).clamp(0.72, 1.85);
         let inertia_mult = if is_whoop {
-            whoop_weight_scale.powf(0.70) * (1.0 + 0.38 * pack_heavy_over + 1.25 * batt_overload)
+            whoop_weight_scale.powf(0.70) * (1.0 + 0.38 * pack_heavy_over + 1.50 * batt_overload)
         } else {
             mass_ratio * (1.0 + 0.90 * batt_over)
         };
@@ -1145,7 +1148,10 @@ impl QuadState {
                 let target_vy = if climb > 0.05 {
                     3.2 * climb
                 } else if climb < -0.05 {
-                    2.8 * climb
+                    let h_agl = (self.pos.y - r_y).max(0.0);
+                    let flare = (h_agl / 0.85).clamp(0.45, 1.0);
+                    let sink_spd = (3.6 + 1.4 * ((weight_g - 26.0) / 14.0).clamp(0.0, 1.4)) * flare;
+                    sink_spd * climb
                 } else {
                     0.0
                 };
@@ -1166,14 +1172,14 @@ impl QuadState {
 
         // DShot Damped Light active regenerative braking spools props down crisply on throttle chop
         let eff_tau = if target_thr < self.motor_thr {
-            eff_motor_tau * 0.65
+            eff_motor_tau * 0.38
         } else {
             eff_motor_tau
         };
         let alpha = dt / (eff_tau + dt);
         self.motor_thr += (target_thr - self.motor_thr) * alpha;
-        if (target_thr <= 0.005 || !self.armed || (self.turtle_active && !turtle_cmd))
-            && self.motor_thr < 0.012
+        if (target_thr <= 0.008 || !self.armed || (self.turtle_active && !turtle_cmd))
+            && self.motor_thr < 0.015
         {
             self.motor_thr = 0.0;
         }
@@ -1190,11 +1196,21 @@ impl QuadState {
         let active_span = (hover_motor_est * 0.88 - cut_floor).max(0.08);
         let raw_prop = ((self.motor_thr - cut_floor) / active_span).clamp(0.0, 1.0);
         let active_prop = raw_prop * raw_prop * (3.0 - 2.0 * raw_prop);
-        // Sub-hover descent depth (`0.0` at/above hover, `1.0` at 0% throttle) so lowering throttle
-        // below hover immediately sheds float and drops crisply instead of hanging until 0.0% stick.
-        let hover_frac = (self.motor_thr / (hover_motor_est * 0.92).max(0.12)).clamp(0.0, 1.0);
+        // Sub-hover descent depth (`0.0` at/above hover, `1.0` at 0% throttle) scaled for tilt and sag
+        // so chopping throttle out of pitched/banked flight immediately sheds float while leaving
+        // steady upright hover and powered banked turns untouched.
+        let sag_est_cut = if batt_on {
+            (self.cell_voltage / 4.15).clamp(0.72, 1.03)
+        } else {
+            1.0
+        };
+        let level_motor_est = (1.0 / (twr_est * sag_est_cut * up.y.clamp(0.65, 1.0)).max(1.15))
+            .powf(1.0 / thr_exp)
+            .clamp(hover_motor_est, 0.52);
+        let cut_ref = (level_motor_est * 0.90).max(0.12);
+        let hover_frac = (self.motor_thr / cut_ref).clamp(0.0, 1.0);
         let raw_cut = 1.0 - hover_frac;
-        let cut_depth = raw_cut * (0.45 + 0.55 * raw_cut);
+        let cut_depth = raw_cut * (0.72 + 0.28 * raw_cut);
         let active_prop_est = active_prop;
         let airflow_cool = if self.on_ground {
             active_prop_est * 2.5
@@ -1672,9 +1688,9 @@ impl QuadState {
             } else {
                 0.72 + 0.28 * (self.motor_thr / 0.38).clamp(0.0, 1.0)
             };
-            let inertia_div = inertia_mult.powf(0.85)
+            let inertia_div = inertia_mult.powf(0.78)
                 * if is_whoop {
-                    disc_loading.powf(0.32) * (1.0 + 1.00 * batt_overload)
+                    disc_loading.powf(0.24) * (1.0 + 1.10 * batt_overload)
                 } else {
                     1.0
                 };
@@ -1692,11 +1708,11 @@ impl QuadState {
                 0.65
             };
             let decel_mult = if self.armed {
-                ((0.88 + 0.06 * light_whoop)
-                    / (inertia_mult.powf(0.65)
-                        * disc_loading.powf(0.25)
-                        * (1.0 + 1.20 * batt_overload)))
-                .clamp(0.38, 0.95)
+                ((0.90 + 0.05 * light_whoop)
+                    / (inertia_mult.powf(0.58)
+                        * disc_loading.powf(0.22)
+                        * (1.0 + 0.90 * batt_overload)))
+                .clamp(0.42, 0.96)
             } else {
                 1.0
             };
@@ -1806,7 +1822,7 @@ impl QuadState {
             // Decouple off-throttle horizontal drag from vertical freefall speed so fast drops
             // never act as an artificial horizontal airbrake, while keeping full 3D intake drag under power.
             let horiz_flow_spd =
-                (horiz_sq + (0.22 + 0.78 * active_prop) * self.vel.y * self.vel.y).sqrt();
+                (horiz_sq + (0.10 + 0.90 * active_prop) * self.vel.y * self.vel.y).sqrt();
 
             // Aerodynamic drag & shrouded-duct ram-intake momentum drag (`m_dot / m`):
             // - Passive frame drag on throttle cut lets battery mass sling along a clean ballistic arc.
@@ -1869,9 +1885,9 @@ impl QuadState {
             let k_vert = drag_coeff
                 * flat_exposure
                 * if is_whoop {
-                    0.30 + 0.98 * power_vert + 0.16 * light_whoop * (1.0 - power_vert)
+                    0.65 + 0.63 * power_vert + 0.18 * light_whoop * (1.0 - power_vert)
                 } else {
-                    0.24 + 0.95 * power_vert
+                    0.72 * (ref_auw_g / 95.0).powf(0.45) + 0.55 * power_vert
                 };
             let drag_y = -self.vel.y * (k_vert * eff_vert_spd);
             let drag_accel = Vec3::new(
@@ -1887,7 +1903,7 @@ impl QuadState {
             let eff_grip = (cfg.rotor_grip as f32) / 100.0;
             let grip_mass_div = inertia_mult
                 * if is_whoop {
-                    disc_loading.powf(0.42) * (1.0 + 1.15 * batt_overload)
+                    disc_loading.powf(0.42) * (1.0 + 1.45 * batt_overload)
                 } else {
                     1.0
                 };
@@ -1909,9 +1925,15 @@ impl QuadState {
                 0.0
             };
             let horiz_grip_scale = 1.0 - 0.14 * lat_orbit;
+            let raw_grip_y = -v_plane.y * h_rate * 0.20 * (1.0 - cut_depth);
+            let grip_y = if cut_depth > 0.05 {
+                raw_grip_y.min(0.0)
+            } else {
+                raw_grip_y
+            };
             let mut grip_accel = Vec3::new(
                 -v_plane.x * h_rate * horiz_grip_scale,
-                -v_plane.y * h_rate * 0.20,
+                grip_y,
                 -v_plane.z * h_rate * horiz_grip_scale,
             );
 
@@ -1956,19 +1978,26 @@ impl QuadState {
             };
 
             // Smooth sub-hover & zero-throttle drop weight authority (`cut_depth`) layered over planted 1.80g gravity
-            let base_cut_bonus = 0.22 - 0.22 * light_whoop;
-            let ln_w = (weight_g / 26.0).max(1.0).ln();
-            let abs_mass_sink = if ln_w <= 1.00 {
-                0.74 * ln_w
+            let base_cut_bonus = 0.34 - 0.24 * light_whoop;
+            let ln_w = (weight_g / 25.5).max(1.0).ln();
+            let abs_mass_sink = if ln_w <= 1.42 {
+                1.06 * ln_w
             } else {
-                0.74 * 1.00 + 0.13 * (ln_w - 1.00)
+                1.06 * 1.42 + 0.38 * (ln_w - 1.42)
             };
-            let batt_mass_sink = 0.44 * pack_heavy_over + 0.24 * batt_over + 0.68 * batt_overload;
-            let cut_sink_bonus = (base_cut_bonus + abs_mass_sink + batt_mass_sink).min(1.30);
-            // Preserve real parabolic upward fling when punching out & chopping throttle (`vel.y > 0`),
-            // ramping smoothly into full weighted sink pull as the quad crests the apex (`vel.y <= 0`).
-            let fall_gate = (1.0 - (self.vel.y / 6.0).clamp(0.0, 1.0)).powi(2);
-            let sink_mult = 1.0 + cut_sink_bonus * cut_depth * (0.35 + 0.65 * fall_gate);
+            let pack_480_plus = if is_whoop {
+                ((pack_batt_g - 10.2) / 6.7).max(0.0)
+            } else {
+                0.0
+            };
+            let batt_mass_sink = 0.34 * pack_heavy_over
+                + 0.56 * pack_480_plus * (0.60 + 0.40 * pack_480_plus)
+                + 0.32 * batt_over
+                + 0.20 * batt_overload;
+            let cut_sink_bonus = (base_cut_bonus + abs_mass_sink + batt_mass_sink).min(2.85);
+            // Shed upward float immediately on throttle cut while preserving a subtle apex ramp
+            let fall_gate = (1.0 - (self.vel.y / 10.0).clamp(0.0, 1.0)).powi(2);
+            let sink_mult = 1.0 + cut_sink_bonus * cut_depth * (0.90 + 0.10 * fall_gate);
             let gravity_accel = Vec3::new(0.0, -GRAVITY * sink_mult, 0.0);
 
             let total_accel = thrust_accel
@@ -3423,8 +3452,8 @@ mod tests {
             peak_y = peak_y.max(q_punch.pos.y);
         }
         assert!(
-            peak_y - y_at_cut > 5.0,
-            "Punchout -> 0% throttle should carry >5m ballistic coast upward, got +{:.2}m",
+            peak_y - y_at_cut > 3.0 && peak_y - y_at_cut < 5.2,
+            "Punchout -> 0% throttle should carry crisp non-floaty ballistic coast upward (3.0..5.2m), got +{:.2}m",
             peak_y - y_at_cut
         );
     }
@@ -4604,47 +4633,133 @@ mod tests {
         };
 
         let (drop_w65, ay_w65) = measure_post_flight_drop(QuadClass::Whoop65, Some(BatteryPack::Stock), 12.0);
+        let (drop_mob6, _) = measure_post_flight_drop(QuadClass::Mobula6FreestyleHD, Some(BatteryPack::Stock), 12.0);
+        let (drop_air_t300, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::Tattu300), 13.0);
+        let (drop_air_w300, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::WeBleed300), 13.0);
+        let (drop_air_g340, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::Gnb340), 13.0);
         let (drop_air_stock, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::Stock), 13.0);
+        let (drop_air_t450, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::Tattu450), 13.0);
+        let (drop_air_w450, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::WeBleed450), 13.0);
         let (drop_air_480, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::LavaII480), 13.0);
+        let (drop_air_g530, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::Gnb530), 13.0);
         let (drop_air_580, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::LavaII580), 13.0);
         let (drop_air_680, _) = measure_post_flight_drop(QuadClass::Air75II, Some(BatteryPack::LavaII680), 13.0);
+        let (drop_mob7, _) = measure_post_flight_drop(QuadClass::Mobula7FreestyleHD, Some(BatteryPack::Stock), 13.0);
+        let (drop_m75, _) = measure_post_flight_drop(QuadClass::Meteor75ProII, Some(BatteryPack::Stock), 13.0);
         let (drop_m75_680, _) = measure_post_flight_drop(QuadClass::Meteor75ProII, Some(BatteryPack::LavaII680), 13.0);
         let (drop_tp3, _) = measure_post_flight_drop(QuadClass::Toothpick3, None, 18.0);
         let (drop_r5, ay_r5) = measure_post_flight_drop(QuadClass::Racer5, None, 22.0);
         let (drop_f5, ay_f5) = measure_post_flight_drop(QuadClass::Freestyle5, None, 22.0);
 
-        // 1. Zero nose-down upward glider float: even 27g Whoop65 accelerates downward >14.5 m/s² immediately
+        // 1. Zero nose-down upward glider float: even 26.5g Whoop65 accelerates downward >14.5 m/s² immediately
         assert!(
-            ay_w65 < -14.5 && drop_w65 > 6.5,
-            "Even 27g 65mm Whoop must drop fast without float on throttle cut after flying: ay0={ay_w65:.2} m/s², drop_1s={drop_w65:.2}m"
+            ay_w65 < -14.5 && drop_w65 > 8.5,
+            "Even 26.5g 65mm Whoop must drop fast without float on throttle cut after flying: ay0={ay_w65:.2} m/s², drop_1s={drop_w65:.2}m"
         );
 
-        // 2. Added battery weight strictly increases post-flight throttle-cut drop speed
+        // 2. Added battery weight strictly increases post-flight throttle-cut drop speed across all 75mm packs
+        let air_packs = [
+            ("Tattu300", drop_air_t300),
+            ("WeBleed300", drop_air_w300),
+            ("Gnb340", drop_air_g340),
+            ("Stock", drop_air_stock),
+            ("Tattu450", drop_air_t450),
+            ("WeBleed450", drop_air_w450),
+            ("LavaII480", drop_air_480),
+            ("Gnb530", drop_air_g530),
+            ("LavaII580", drop_air_580),
+            ("LavaII680", drop_air_680),
+        ];
+        for w in air_packs.windows(2) {
+            assert!(
+                w[0].1 < w[1].1,
+                "Air75 II drop must strictly increase with pack weight: {}={:.2}m < {}={:.2}m",
+                w[0].0,
+                w[0].1,
+                w[1].0,
+                w[1].1
+            );
+        }
         assert!(
-            drop_air_stock < drop_air_480
-                && drop_air_480 < drop_air_580
-                && drop_air_580 < drop_air_680
-                && drop_air_680 > drop_air_stock + 1.2,
-            "Heavier batteries on Air75 II must fall decisively faster on throttle cut: Stock={drop_air_stock:.2}m < 480={drop_air_480:.2}m < 580={drop_air_580:.2}m < 680={drop_air_680:.2}m"
+            drop_air_480 > 14.5
+                && drop_air_580 > 16.8
+                && drop_air_680 > 20.5
+                && drop_air_680 > drop_air_stock + 5.0,
+            "480-680mAh packs on Air75 II must fall decisively faster: Stock={drop_air_stock:.2}m 480={drop_air_480:.2}m 580={drop_air_580:.2}m 680={drop_air_680:.2}m"
         );
 
         // 3. Bigger / heavier drones fall substantially faster on throttle cut
         assert!(
-            drop_w65 > 7.2
-                && drop_air_stock > drop_w65 + 1.2
-                && drop_w65 < drop_air_stock
+            drop_w65 < drop_mob6
+                && drop_mob6 < drop_air_stock
+                && drop_air_stock < drop_mob7
+                && drop_mob7 < drop_m75
+                && drop_m75 < drop_m75_680
                 && drop_air_680 < drop_m75_680
-                && drop_m75_680 > drop_air_680 + 0.4
                 && drop_m75_680 < drop_tp3
                 && drop_tp3 < drop_r5
                 && drop_r5 < drop_f5
-                && drop_f5 > 13.5
-                && ay_r5 < -28.0
-                && ay_f5 < -28.5,
-            "Bigger drones must fall progressively faster on throttle cut: w65={drop_w65:.2}m < air={drop_air_stock:.2}m < m75_680={drop_m75_680:.2}m < tp3={drop_tp3:.2}m < r5={drop_r5:.2}m < f5={drop_f5:.2}m (ay_f5={ay_f5:.2})"
+                && drop_f5 > 24.0
+                && ay_r5 < -40.0
+                && ay_f5 < -40.0,
+            "Bigger drones must fall progressively faster on throttle cut: w65={drop_w65:.2}m < mob6={drop_mob6:.2}m < air={drop_air_stock:.2}m < mob7={drop_mob7:.2}m < m75={drop_m75:.2}m < m75_680={drop_m75_680:.2}m < tp3={drop_tp3:.2}m < r5={drop_r5:.2}m < f5={drop_f5:.2}m (ay_f5={ay_f5:.2})"
         );
 
-        // 4. Physical gimbal resting near bottom stop (4% stick) on a high-TWR 5-inch Racer still drops hard
+        // 4. Manual extra weight slider increases drop speed monotonically
+        let measure_extra_weight_drop = |extra_g: u16| -> f32 {
+            let mut cfg = Config::default();
+            cfg.set_quad(QuadClass::Air75II);
+            cfg.set_battery_pack(BatteryPack::LavaII580);
+            cfg.weight_g += extra_g;
+            let mut q = QuadState::spawn(track, &cfg);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 50.0, 0.0);
+            q.rot = Quat::from_axis_angle(Vec3::RIGHT, 32.0_f32.to_radians());
+            q.vel = Vec3::new(0.0, 0.0, 13.0);
+            q.motor_thr = 0.42;
+            for _ in 0..240 {
+                q.step(zero, &mut cfg, track);
+            }
+            50.0 - q.pos.y
+        };
+        let drop_ew0 = measure_extra_weight_drop(0);
+        let drop_ew5 = measure_extra_weight_drop(5);
+        let drop_ew15 = measure_extra_weight_drop(15);
+        assert!(
+            drop_ew0 < drop_ew5 && drop_ew5 < drop_ew15,
+            "Manual extra weight must drop faster: +0g={drop_ew0:.2}m < +5g={drop_ew5:.2}m < +15g={drop_ew15:.2}m"
+        );
+
+        // 5. Post-punch upward climb (vy = +8.0 m/s) throttle cut sheds hang quickly without floating
+        let measure_punch_cut = |pack: BatteryPack| -> (f32, f32) {
+            let mut cfg = Config::default();
+            cfg.set_quad(QuadClass::Air75II);
+            cfg.set_battery_pack(pack);
+            let mut q = QuadState::spawn(track, &cfg);
+            q.armed = true;
+            q.on_ground = false;
+            q.pos = Vec3::new(0.0, 50.0, 0.0);
+            q.rot = Quat::from_axis_angle(Vec3::RIGHT, 20.0_f32.to_radians());
+            q.vel = Vec3::new(0.0, 8.0, 10.0);
+            q.motor_thr = 0.42;
+            let mut hang_t = 0.0_f32;
+            for i in 0..240 {
+                q.step(zero, &mut cfg, track);
+                if q.vel.y > 0.0 {
+                    hang_t = (i + 1) as f32 * PHYSICS_DT;
+                }
+            }
+            (hang_t, 50.0 - q.pos.y)
+        };
+        let (hang_480, net_drop_480) = measure_punch_cut(BatteryPack::LavaII480);
+        let (hang_680, net_drop_680) = measure_punch_cut(BatteryPack::LavaII680);
+        assert!(
+            hang_480 < 0.30 && hang_680 < 0.23 && hang_680 < hang_480 && net_drop_680 > net_drop_480,
+            "Post-punch cut must shed hang fast: 480=(hang {hang_480:.2}s, net {net_drop_480:.2}m), 680=(hang {hang_680:.2}s, net {net_drop_680:.2}m)"
+        );
+
+        // 6. Physical gimbal resting near bottom stop (4% stick) on a high-TWR 5-inch Racer still drops hard
         let mut cfg_r5 = Config::default();
         cfg_r5.set_quad(QuadClass::Racer5);
         let mut qr5 = QuadState::spawn(track, &cfg_r5);
@@ -4659,8 +4774,8 @@ mod tests {
             qr5.step(near_zero, &mut cfg_r5, track);
         }
         assert!(
-            50.0 - qr5.pos.y > 11.5,
-            "5-inch Racer at 4% bottom-gimbal cut must still drop fast (>11.5m in 1s), got {:.2}m",
+            50.0 - qr5.pos.y > 18.0,
+            "5-inch Racer at 4% bottom-gimbal cut must still drop fast (>18.0m in 1s), got {:.2}m",
             50.0 - qr5.pos.y
         );
     }
